@@ -4,6 +4,20 @@ All notable changes to the **YAZA Programming Language**, **YazaBase SQL Engine*
 
 ---
 
+## [v1.2.0] — 2026-11-29
+
+### Language Ergonomics & HTTP JSON Responses
+- Added typed JSON object literals that encode nested objects, arrays, strings, booleans, numbers, and null values without hand-escaping JSON text. `http_response_json(status, { ... })` now accepts a typed object literal directly.
+- Added list literal inference for supported contextual cases, including empty list construction, while preserving diagnostics for missing or inconsistent element types.
+- Added prefix `?` propagation for compatible `Result`-returning functions, with compile-time checks for operand, return type, and error-type compatibility.
+- Added focused debug, optimized, sanitizer, and negative-diagnostic validation for the new syntax and HTTP response helper.
+
+### Release & Compatibility
+- Bumped the YAZA compiler, standalone YazaBase CLI, YazaBase C API, PostgreSQL wire server banner, and VS Code extension to `1.2.0`.
+- Updated release documentation and installer-facing version references. Performance figures from v1.1.1 remain historical baselines; this release does not claim new benchmark results.
+
+---
+
 ## [v1.1.1] — 2026-11-27
 
 ### Performance & Runtime Optimizations

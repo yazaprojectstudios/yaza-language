@@ -4,6 +4,7 @@ set -eu
 SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 PROJECT_DIR=$(CDPATH= cd -- "$SCRIPT_DIR/.." && pwd)
 COMPILER=${YAZA_LLVM_COMPILER:-"$PROJECT_DIR/build/yaza-llvm"}
+VERSION=$(cat "$PROJECT_DIR/VERSION")
 
 if [ ! -x "$COMPILER" ]; then
   printf 'error: compiler binary not found at %s\n' "$COMPILER" >&2
@@ -18,7 +19,7 @@ trap cleanup EXIT INT TERM
 
 printf '==> 1. Testing --help and --version\n'
 "$COMPILER" --help | grep -q "YAZA LLVM"
-"$COMPILER" --version | grep -q "YAZA LLVM 1.1.1"
+"$COMPILER" --version | grep -q "YAZA LLVM $VERSION"
 printf '  [PASS] --help and --version verified\n'
 
 printf '==> 2. Testing check subcommand\n'

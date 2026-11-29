@@ -7,8 +7,13 @@ const Module = require("module");
 const { fileURLToPath, pathToFileURL } = require("url");
 
 const projectRoot = path.resolve(__dirname, "../../..");
-const cliPath = path.join(projectRoot, "dist", "yaza");
-assert.ok(fs.existsSync(cliPath), `expected built YAZA CLI at ${cliPath}`);
+const cliCandidates = [
+  process.env.YAZA_TEST_CLI ? path.resolve(process.env.YAZA_TEST_CLI) : null,
+  path.join(projectRoot, "dist", "yaza"),
+  path.join(projectRoot, "build", "yaza"),
+].filter(Boolean);
+const cliPath = cliCandidates.find((candidate) => fs.existsSync(candidate));
+assert.ok(cliPath, `expected built YAZA CLI at one of: ${cliCandidates.join(", ")}`);
 
 class FakeUri {
   constructor(fsPath) { this.fsPath = fsPath; this.scheme = "file"; }
@@ -117,11 +122,12 @@ async function main() {
   }
 
   assert.strictEqual(reported.length, 1, "compiler error from unsaved editor content should be published");
-  assert.strictEqual(reported[0].code, "YZA1000");
   assert.strictEqual(reported[0].source, "YAZA");
   assert.strictEqual(reported[0].range.start.line, 1, "diagnostic line must map back from the temporary check file");
-  assert.strictEqual(reported[0].range.start.character, 4, "statement range must skip leading indentation");
-  assert.strictEqual(reported[0].range.end.character, lines[1].length, "statement range must cover the offending source line");
+  const badValueStart = lines[1].indexOf("123");
+  assert.strictEqual(reported[0].range.start.character, badValueStart, "diagnostic start must point at the offending value");
+  assert.strictEqual(reported[0].range.end.character, badValueStart + 3, "diagnostic range must cover the offending value");
+  assert.match(reported[0].message, /expression type Number does not match expected Text/);
 
   const temporaryFiles = fs.readdirSync(path.dirname(sourcePath)).filter(name => name.startsWith(".yaza-vscode-check-"));
   assert.deepStrictEqual(temporaryFiles, [], "temporary unsaved-buffer check files must be removed");

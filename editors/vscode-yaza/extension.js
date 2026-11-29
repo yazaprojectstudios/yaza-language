@@ -173,7 +173,7 @@ function parsePlaintextCompilerError(stderr, document) {
   const clean = String(stderr || "").trim();
   if (!clean) return undefined;
   const lineMatch = clean.match(/\(line\s+(\d+),\s*column\s+(\d+)(?:\s*\(through\s+(\d+)\))?\)/i)
-    || clean.match(/\bline\s+(\d+)\b(?:,\s*|\s+)column\s+(\d+)\b/i);
+    || clean.match(/\bline\s+(\d+)\b(?:,\s*|\s+)column\s+(\d+)\b(?:\s*\(through\s+(\d+)\))?/i);
   let line = 0;
   let startChar = 0;
   let endChar = 1;
