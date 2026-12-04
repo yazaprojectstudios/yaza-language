@@ -14,6 +14,9 @@
 #endif
 
 #define YAZA_REACTOR_MAX_SERVERS 64U
+#define YAZA_REACTOR_MAX_PROFILES 64U
+#define YAZA_REACTOR_MAX_GROUPS 128U
+#define YAZA_REACTOR_MAX_ROUTES 256U
 #define YAZA_REACTOR_DEFAULT_HEADER_MAX 16384LL
 #define YAZA_REACTOR_MAX_HEADER_CEILING (256LL * 1024LL)
 #define YAZA_REACTOR_DEFAULT_BODY_MAX (16LL * 1024LL * 1024LL)
@@ -29,6 +32,46 @@ typedef enum YazaReactorConnState {
     YAZA_RCONN_WAITING_APP = 3,
     YAZA_RCONN_WRITING = 4
 } YazaReactorConnState;
+
+typedef struct YazaReactorProfile {
+    int in_use;
+    char name[64];
+    int64_t max_body_bytes;
+    int64_t read_timeout_ms;
+    int64_t max_in_flight;
+    int64_t retry_after_sec;
+    int64_t req_arena_budget;
+    int64_t render_arena_budget;
+    int64_t work_units;
+    _Atomic int64_t in_flight;
+    _Atomic uint64_t rejected_413;
+    _Atomic uint64_t rejected_503;
+} YazaReactorProfile;
+
+typedef struct YazaReactorRouteGroup {
+    int in_use;
+    int64_t max_in_flight;
+    int64_t max_body_bytes;
+    int64_t read_timeout_ms;
+    int64_t retry_after_sec;
+    int64_t req_arena_budget;
+    int64_t render_arena_budget;
+    int64_t work_units;
+    _Atomic int64_t in_flight;
+    _Atomic uint64_t rejected_503;
+} YazaReactorRouteGroup;
+
+typedef struct YazaReactorRouteRule {
+    int in_use;
+    char methods_pipe[64]; /* normalized "|GET|HEAD|" or "" when any_method=1 */
+    int any_method;
+    char pattern[256];
+    size_t pattern_len;
+    int is_prefix;
+    int32_t profile_idx;
+    int32_t group_idx;
+    uint32_t specificity;
+} YazaReactorRouteRule;
 
 typedef struct YazaReactorConn {
     int in_use;
@@ -56,6 +99,15 @@ typedef struct YazaReactorConn {
     int64_t keepalive_served;
     int64_t started_read_ms;
     int64_t last_active_ms;
+
+    int32_t eff_profile_idx;
+    int32_t eff_group_idx;
+    int64_t eff_max_body_bytes;
+    int64_t eff_read_timeout_ms;
+    int64_t eff_retry_after_sec;
+    int64_t eff_req_arena_budget;
+    int64_t eff_render_arena_budget;
+    int64_t eff_work_units;
 } YazaReactorConn;
 
 typedef struct YazaReactorReqSlot {
@@ -66,6 +118,11 @@ typedef struct YazaReactorReqSlot {
     uint64_t conn_gen;
     int is_head;
     int close_conn;
+    int32_t profile_idx;
+    int32_t group_idx;
+    int64_t req_arena_budget;
+    int64_t render_arena_budget;
+    int64_t work_units;
     char peer_ip[64];
     unsigned char *raw_bytes;
     size_t raw_len;
@@ -115,11 +172,24 @@ typedef struct YazaReactorServerV1 {
     uint32_t reactor_count;
 
     int64_t max_body_bytes;
+    int64_t max_effective_body_bytes;
     int64_t max_header_bytes;
     int64_t max_in_flight;
     int64_t read_timeout_ms;
     int64_t idle_timeout_ms;
     int64_t max_keepalive;
+
+    int32_t default_profile_idx;
+    int64_t default_retry_after_sec;
+    int64_t default_req_arena_budget;
+    int64_t default_render_arena_budget;
+    int64_t default_work_units;
+    uint32_t profile_count;
+    YazaReactorProfile profiles[YAZA_REACTOR_MAX_PROFILES];
+    uint32_t group_count;
+    YazaReactorRouteGroup groups[YAZA_REACTOR_MAX_GROUPS];
+    uint32_t route_count;
+    YazaReactorRouteRule routes[YAZA_REACTOR_MAX_ROUTES];
 
     _Atomic int32_t started;
     _Atomic int32_t stopping;
@@ -589,15 +659,154 @@ static YazaChunkStatus yaza_reactor_decode_chunked(const unsigned char *src, siz
     }
 }
 
+static int yaza_reactor_canonicalize_target(const char *raw, size_t raw_len, char *out_path, size_t out_cap) {
+    if (raw == NULL || raw_len == 0 || out_cap < 2) return 0;
+    /* Support RFC 9112 asterisk-form OPTIONS * */
+    if (raw_len == 1 && raw[0] == '*') {
+        out_path[0] = '/';
+        out_path[1] = '\0';
+        return 1;
+    }
+    /* Require origin-form leading '/' and strip query string '?' */
+    if (raw[0] != '/') return 0;
+    size_t path_end = raw_len;
+    for (size_t i = 0; i < raw_len; i++) {
+        unsigned char ch = (unsigned char)raw[i];
+        if (ch == '\0' || ch == '#' || ch < 0x20U || ch == 0x7fU) return 0;
+        if (ch == '?') {
+            path_end = i;
+            break;
+        }
+    }
+    /* Reject path traversal / slash smuggling in path component */
+    for (size_t i = 0; i < path_end; i++) {
+        unsigned char ch = (unsigned char)raw[i];
+        if (ch == '\\') return 0;
+        if (ch == '%' && i + 2 < path_end) {
+            unsigned char a = (unsigned char)raw[i + 1];
+            unsigned char b = (unsigned char)raw[i + 2];
+            if ((a == '2' && (b == 'f' || b == 'F' || b == 'e' || b == 'E')) ||
+                (a == '5' && (b == 'c' || b == 'C')) ||
+                (a == '0' && b == '0')) {
+                return 0;
+            }
+        }
+    }
+    size_t out_len = 0;
+    int prev_slash = 0;
+    for (size_t i = 0; i < path_end; i++) {
+        char ch = raw[i];
+        if (ch == '/') {
+            if (prev_slash) continue;
+            prev_slash = 1;
+        } else {
+            prev_slash = 0;
+        }
+        if (out_len + 1 >= out_cap) return 0;
+        out_path[out_len++] = ch;
+    }
+    if (out_len == 0) out_path[out_len++] = '/';
+    out_path[out_len] = '\0';
+    /* Reject dot segments (/.. or /../ or /.) */
+    size_t seg_start = 1;
+    for (size_t i = 1; i <= out_len; i++) {
+        if (i == out_len || out_path[i] == '/') {
+            size_t slen = i - seg_start;
+            if (slen == 2 && out_path[seg_start] == '.' && out_path[seg_start + 1] == '.') return 0;
+            if (slen == 1 && out_path[seg_start] == '.') return 0;
+            seg_start = i + 1;
+        }
+    }
+    return 1;
+}
+
+static int yaza_reactor_rule_matches_method(const YazaReactorRouteRule *rule, const char *method, size_t method_len) {
+    if (rule->any_method) return 1;
+    if (method_len == 0 || method_len > 32) return 0;
+    char needle[40];
+    needle[0] = '|';
+    for (size_t i = 0; i < method_len; i++) {
+        unsigned char ch = (unsigned char)method[i];
+        if (ch >= 'a' && ch <= 'z') ch = (unsigned char)(ch - ('a' - 'A'));
+        needle[1 + i] = (char)ch;
+    }
+    needle[1 + method_len] = '|';
+    needle[2 + method_len] = '\0';
+    return strstr(rule->methods_pipe, needle) != NULL;
+}
+
+static void yaza_reactor_resolve_route_policy(YazaReactorServerV1 *srv, const char *method, size_t method_len,
+                                              const char *norm_path, size_t path_len, YazaReactorConn *c) {
+    int32_t chosen_profile = srv->default_profile_idx;
+    int32_t chosen_group = -1;
+    uint32_t best_score = 0;
+    int matched = 0;
+
+    for (uint32_t i = 0; i < srv->route_count; i++) {
+        const YazaReactorRouteRule *r = &srv->routes[i];
+        if (!r->in_use) continue;
+        if (!yaza_reactor_rule_matches_method(r, method, method_len)) continue;
+        if (r->is_prefix) {
+            if (path_len < r->pattern_len) continue;
+            if (r->pattern_len > 0 && memcmp(norm_path, r->pattern, r->pattern_len) != 0) continue;
+        } else {
+            if (path_len != r->pattern_len) continue;
+            if (memcmp(norm_path, r->pattern, r->pattern_len) != 0) continue;
+        }
+        if (!matched || r->specificity > best_score) {
+            matched = 1;
+            best_score = r->specificity;
+            chosen_profile = r->profile_idx;
+            chosen_group = r->group_idx;
+        }
+    }
+
+    c->eff_profile_idx = chosen_profile;
+    c->eff_group_idx = chosen_group;
+    c->eff_max_body_bytes = srv->max_body_bytes;
+    c->eff_read_timeout_ms = srv->read_timeout_ms;
+    c->eff_retry_after_sec = srv->default_retry_after_sec > 0 ? srv->default_retry_after_sec : 1;
+    c->eff_req_arena_budget = srv->default_req_arena_budget;
+    c->eff_render_arena_budget = srv->default_render_arena_budget;
+    c->eff_work_units = srv->default_work_units;
+
+    if (chosen_profile >= 0 && (uint32_t)chosen_profile < srv->profile_count && srv->profiles[chosen_profile].in_use) {
+        const YazaReactorProfile *p = &srv->profiles[chosen_profile];
+        if (p->max_body_bytes >= 0) c->eff_max_body_bytes = p->max_body_bytes;
+        if (p->read_timeout_ms > 0) c->eff_read_timeout_ms = p->read_timeout_ms;
+        if (p->retry_after_sec > 0) c->eff_retry_after_sec = p->retry_after_sec;
+        if (p->req_arena_budget > 0) c->eff_req_arena_budget = p->req_arena_budget;
+        if (p->render_arena_budget > 0) c->eff_render_arena_budget = p->render_arena_budget;
+        if (p->work_units > 0) c->eff_work_units = p->work_units;
+    }
+    if (chosen_group >= 0 && (uint32_t)chosen_group < srv->group_count && srv->groups[chosen_group].in_use) {
+        const YazaReactorRouteGroup *g = &srv->groups[chosen_group];
+        if (g->max_body_bytes >= 0) c->eff_max_body_bytes = g->max_body_bytes;
+        if (g->read_timeout_ms > 0) c->eff_read_timeout_ms = g->read_timeout_ms;
+        if (g->retry_after_sec > 0) c->eff_retry_after_sec = g->retry_after_sec;
+        if (g->req_arena_budget > 0) c->eff_req_arena_budget = g->req_arena_budget;
+        if (g->render_arena_budget > 0) c->eff_render_arena_budget = g->render_arena_budget;
+        if (g->work_units > 0) c->eff_work_units = g->work_units;
+    }
+}
+
 static int yaza_reactor_enqueue_request(YazaReactorLoop *loop, int32_t conn_idx,
                                         unsigned char *raw, size_t raw_len,
                                         int is_head, int close_conn) {
     YazaReactorServerV1 *srv = loop->srv;
     YazaReactorConn *c = &loop->conns[conn_idx];
+    int32_t pidx = c->eff_profile_idx;
+    int32_t gidx = c->eff_group_idx;
 
-    /* Early bounded admission control before pushing into ready queue. */
+    /* Early bounded admission control before acquiring queue lock. */
     int64_t inflight = atomic_load_explicit(&srv->in_flight, memory_order_relaxed);
     if (inflight >= srv->max_in_flight) {
+        if (pidx >= 0 && (uint32_t)pidx < srv->profile_count) {
+            atomic_fetch_add_explicit(&srv->profiles[pidx].rejected_503, 1, memory_order_relaxed);
+        }
+        if (gidx >= 0 && (uint32_t)gidx < srv->group_count) {
+            atomic_fetch_add_explicit(&srv->groups[gidx].rejected_503, 1, memory_order_relaxed);
+        }
         return 0;
     }
 
@@ -605,9 +814,37 @@ static int yaza_reactor_enqueue_request(YazaReactorLoop *loop, int32_t conn_idx,
     if (atomic_load_explicit(&srv->stopping, memory_order_acquire) != 0 ||
         atomic_load_explicit(&srv->in_flight, memory_order_acquire) >= srv->max_in_flight ||
         (int64_t)srv->q_len >= srv->max_in_flight) {
+        if (pidx >= 0 && (uint32_t)pidx < srv->profile_count) {
+            atomic_fetch_add_explicit(&srv->profiles[pidx].rejected_503, 1, memory_order_relaxed);
+        }
+        if (gidx >= 0 && (uint32_t)gidx < srv->group_count) {
+            atomic_fetch_add_explicit(&srv->groups[gidx].rejected_503, 1, memory_order_relaxed);
+        }
         pthread_mutex_unlock(&srv->req_mutex);
         return 0;
     }
+    if (pidx >= 0 && (uint32_t)pidx < srv->profile_count && srv->profiles[pidx].in_use) {
+        YazaReactorProfile *prof = &srv->profiles[pidx];
+        if (prof->max_in_flight > 0 &&
+            atomic_load_explicit(&prof->in_flight, memory_order_acquire) >= prof->max_in_flight) {
+            atomic_fetch_add_explicit(&prof->rejected_503, 1, memory_order_relaxed);
+            pthread_mutex_unlock(&srv->req_mutex);
+            return 0;
+        }
+    }
+    if (gidx >= 0 && (uint32_t)gidx < srv->group_count && srv->groups[gidx].in_use) {
+        YazaReactorRouteGroup *grp = &srv->groups[gidx];
+        if (grp->max_in_flight > 0 &&
+            atomic_load_explicit(&grp->in_flight, memory_order_acquire) >= grp->max_in_flight) {
+            atomic_fetch_add_explicit(&grp->rejected_503, 1, memory_order_relaxed);
+            if (pidx >= 0 && (uint32_t)pidx < srv->profile_count) {
+                atomic_fetch_add_explicit(&srv->profiles[pidx].rejected_503, 1, memory_order_relaxed);
+            }
+            pthread_mutex_unlock(&srv->req_mutex);
+            return 0;
+        }
+    }
+
     uint32_t chosen = UINT32_MAX;
     for (size_t i = 0; i < srv->req_slots_cap; i++) {
         if (!srv->req_slots[i].in_use) {
@@ -631,6 +868,11 @@ static int yaza_reactor_enqueue_request(YazaReactorLoop *loop, int32_t conn_idx,
     slot->conn_gen = c->gen;
     slot->is_head = is_head;
     slot->close_conn = close_conn;
+    slot->profile_idx = pidx;
+    slot->group_idx = gidx;
+    slot->req_arena_budget = c->eff_req_arena_budget;
+    slot->render_arena_budget = c->eff_render_arena_budget;
+    slot->work_units = c->eff_work_units;
     memcpy(slot->peer_ip, c->peer_ip, sizeof(slot->peer_ip));
     slot->raw_bytes = raw;
     slot->raw_len = raw_len;
@@ -644,6 +886,12 @@ static int yaza_reactor_enqueue_request(YazaReactorLoop *loop, int32_t conn_idx,
     }
     srv->q_len += 1;
     atomic_fetch_add_explicit(&srv->in_flight, 1, memory_order_acq_rel);
+    if (pidx >= 0 && (uint32_t)pidx < srv->profile_count && srv->profiles[pidx].in_use) {
+        atomic_fetch_add_explicit(&srv->profiles[pidx].in_flight, 1, memory_order_acq_rel);
+    }
+    if (gidx >= 0 && (uint32_t)gidx < srv->group_count && srv->groups[gidx].in_use) {
+        atomic_fetch_add_explicit(&srv->groups[gidx].in_flight, 1, memory_order_acq_rel);
+    }
     (void)pthread_cond_signal(&srv->req_not_empty);
     pthread_mutex_unlock(&srv->req_mutex);
     return 1;
@@ -726,6 +974,20 @@ static void yaza_reactor_try_parse_conn(YazaReactorLoop *loop, int32_t conn_idx)
         c->expect_continue = 0;
         c->client_close = 0;
         c->content_length = 0;
+        c->eff_profile_idx = srv->default_profile_idx;
+        c->eff_group_idx = -1;
+        c->eff_max_body_bytes = srv->max_body_bytes;
+        c->eff_read_timeout_ms = srv->read_timeout_ms;
+        c->eff_retry_after_sec = srv->default_retry_after_sec > 0 ? srv->default_retry_after_sec : 1;
+        c->eff_req_arena_budget = srv->default_req_arena_budget;
+        c->eff_render_arena_budget = srv->default_render_arena_budget;
+        c->eff_work_units = srv->default_work_units;
+
+        char norm_path[2048];
+        norm_path[0] = '/';
+        norm_path[1] = '\0';
+        const char *req_method = NULL;
+        size_t req_method_len = 0;
 
         int has_cl = 0;
         int has_te = 0;
@@ -779,8 +1041,30 @@ static void yaza_reactor_try_parse_conn(YazaReactorLoop *loop, int32_t conn_idx)
                     if (yaza_reactor_contains_ci(val, vlen, "100-continue")) c->expect_continue = 1;
                 }
             } else if (first) {
+                const char *sp1 = (const char *)memchr(line, ' ', llen);
+                const char *sp2 = sp1 ? (const char *)memchr(sp1 + 1, ' ', llen - (size_t)(sp1 + 1 - line)) : NULL;
+                if (sp1 == NULL || sp2 == NULL || sp1 == line || sp2 == sp1 + 1) {
+                    atomic_fetch_add_explicit(&srv->rejected_400, 1, memory_order_relaxed);
+                    yaza_reactor_send_canned_error(loop, conn_idx, 400, "Bad Request",
+                        NULL, "{\"error\":\"malformed HTTP request line\"}");
+                    return;
+                }
+                req_method = line;
+                req_method_len = (size_t)(sp1 - line);
+                const char *target = sp1 + 1;
+                size_t target_len = (size_t)(sp2 - target);
+                const char *ver = sp2 + 1;
+                size_t ver_len = llen - (size_t)(ver - line);
+                if (req_method_len == 0 || req_method_len > 16 || ver_len != 8 ||
+                    memcmp(ver, "HTTP/1.", 7) != 0 || (ver[7] != '0' && ver[7] != '1') ||
+                    !yaza_reactor_canonicalize_target(target, target_len, norm_path, sizeof(norm_path))) {
+                    atomic_fetch_add_explicit(&srv->rejected_400, 1, memory_order_relaxed);
+                    yaza_reactor_send_canned_error(loop, conn_idx, 400, "Bad Request",
+                        NULL, "{\"error\":\"invalid HTTP request target or version\"}");
+                    return;
+                }
                 /* HTTP/1.0 closes by default unless Keep-Alive requested. */
-                if (yaza_reactor_contains_ci(line, llen, "HTTP/1.0") &&
+                if (ver[7] == '0' &&
                     !yaza_reactor_contains_ci((const char *)c->rbuf, hend, "Connection: keep-alive")) {
                     c->client_close = 1;
                 }
@@ -794,10 +1078,16 @@ static void yaza_reactor_try_parse_conn(YazaReactorLoop *loop, int32_t conn_idx)
                 NULL, "{\"error\":\"conflicting Content-Length and Transfer-Encoding\"}");
             return;
         }
-        if (c->content_length > srv->max_body_bytes) {
+        if (req_method != NULL) {
+            yaza_reactor_resolve_route_policy(srv, req_method, req_method_len, norm_path, strlen(norm_path), c);
+        }
+        if (c->content_length > c->eff_max_body_bytes || (c->chunked && c->eff_max_body_bytes == 0)) {
             atomic_fetch_add_explicit(&srv->rejected_413, 1, memory_order_relaxed);
+            if (c->eff_profile_idx >= 0 && (uint32_t)c->eff_profile_idx < srv->profile_count) {
+                atomic_fetch_add_explicit(&srv->profiles[c->eff_profile_idx].rejected_413, 1, memory_order_relaxed);
+            }
             yaza_reactor_send_canned_error(loop, conn_idx, 413, "Payload Too Large",
-                NULL, "{\"error\":\"request body exceeds configured limit\"}");
+                NULL, "{\"error\":\"request body exceeds configured endpoint limit\"}");
             return;
         }
         if (c->expect_continue && !c->sent_100) {
@@ -820,12 +1110,15 @@ static void yaza_reactor_try_parse_conn(YazaReactorLoop *loop, int32_t conn_idx)
             size_t chunk_consumed = 0;
             YazaChunkStatus st = yaza_reactor_decode_chunked(
                 c->rbuf + c->hdr_end, c->rlen - c->hdr_end,
-                srv->max_body_bytes, &chunk_consumed, &decoded_body, &decoded_len);
+                c->eff_max_body_bytes, &chunk_consumed, &decoded_body, &decoded_len);
             if (st == YAZA_CHUNK_NEED_MORE) return;
             if (st == YAZA_CHUNK_TOO_LARGE) {
                 atomic_fetch_add_explicit(&srv->rejected_413, 1, memory_order_relaxed);
+                if (c->eff_profile_idx >= 0 && (uint32_t)c->eff_profile_idx < srv->profile_count) {
+                    atomic_fetch_add_explicit(&srv->profiles[c->eff_profile_idx].rejected_413, 1, memory_order_relaxed);
+                }
                 yaza_reactor_send_canned_error(loop, conn_idx, 413, "Payload Too Large",
-                    NULL, "{\"error\":\"chunked request body exceeds configured limit\"}");
+                    NULL, "{\"error\":\"chunked request body exceeds configured endpoint limit\"}");
                 return;
             }
             if (st == YAZA_CHUNK_BAD) {
@@ -866,8 +1159,11 @@ static void yaza_reactor_try_parse_conn(YazaReactorLoop *loop, int32_t conn_idx)
         if (!yaza_reactor_enqueue_request(loop, conn_idx, req_wire, req_wire_len, c->is_head, should_close)) {
             free(req_wire);
             atomic_fetch_add_explicit(&srv->rejected_503, 1, memory_order_relaxed);
+            int64_t retry_sec = c->eff_retry_after_sec > 0 ? c->eff_retry_after_sec : 1;
+            char retry_hdr[64];
+            snprintf(retry_hdr, sizeof(retry_hdr), "Retry-After: %lld\r\n", (long long)retry_sec);
             yaza_reactor_send_canned_error(loop, conn_idx, 503, "Service Unavailable",
-                "Retry-After: 1\r\n", "{\"error\":\"server overloaded; max_in_flight reached\"}");
+                retry_hdr, "{\"error\":\"bulkhead overloaded; max_in_flight reached\"}");
             return;
         }
 
@@ -887,13 +1183,20 @@ static void yaza_reactor_handle_readable(YazaReactorLoop *loop, int32_t conn_idx
     }
     c->last_active_ms = now;
 
-    size_t max_allowed = (size_t)loop->srv->max_header_bytes + (size_t)loop->srv->max_body_bytes + 65536U;
     for (;;) {
+        size_t body_cap = (c->state == YAZA_RCONN_READING_BODY)
+            ? (size_t)(c->eff_max_body_bytes >= 0 ? c->eff_max_body_bytes : 0)
+            : (size_t)(loop->srv->max_effective_body_bytes >= 0 ? loop->srv->max_effective_body_bytes : 0);
+        size_t max_allowed = (size_t)loop->srv->max_header_bytes + body_cap + 65536U;
         if (c->rcap - c->rlen < 4096U) {
             size_t new_cap = c->rcap == 0 ? 16384U : c->rcap * 2U;
             if (new_cap > max_allowed) new_cap = max_allowed;
             if (new_cap <= c->rlen) {
                 atomic_fetch_add_explicit(&loop->srv->rejected_413, 1, memory_order_relaxed);
+                if (c->state == YAZA_RCONN_READING_BODY && c->eff_profile_idx >= 0 &&
+                    (uint32_t)c->eff_profile_idx < loop->srv->profile_count) {
+                    atomic_fetch_add_explicit(&loop->srv->profiles[c->eff_profile_idx].rejected_413, 1, memory_order_relaxed);
+                }
                 yaza_reactor_send_canned_error(loop, conn_idx, 413, "Payload Too Large",
                     NULL, "{\"error\":\"request exceeds maximum buffer limit\"}");
                 return;
@@ -957,6 +1260,14 @@ static void yaza_reactor_handle_writable(YazaReactorLoop *loop, int32_t conn_idx
     c->is_head = 0;
     c->client_close = 0;
     c->content_length = 0;
+    c->eff_profile_idx = loop->srv->default_profile_idx;
+    c->eff_group_idx = -1;
+    c->eff_max_body_bytes = loop->srv->max_body_bytes;
+    c->eff_read_timeout_ms = loop->srv->read_timeout_ms;
+    c->eff_retry_after_sec = loop->srv->default_retry_after_sec > 0 ? loop->srv->default_retry_after_sec : 1;
+    c->eff_req_arena_budget = loop->srv->default_req_arena_budget;
+    c->eff_render_arena_budget = loop->srv->default_render_arena_budget;
+    c->eff_work_units = loop->srv->default_work_units;
     c->started_read_ms = now;
     c->last_active_ms = now;
     (void)yaza_reactor_event_add_fd(loop, c->fd, conn_idx, 1, 0);
@@ -1069,7 +1380,10 @@ static void yaza_reactor_sweep_timeouts(YazaReactorLoop *loop) {
                     yaza_reactor_close_conn(loop, (int32_t)i);
                 }
             } else {
-                if (now - c->started_read_ms >= srv->read_timeout_ms) {
+                int64_t eff_rt = (c->state == YAZA_RCONN_READING_BODY && c->eff_read_timeout_ms > 0)
+                    ? c->eff_read_timeout_ms
+                    : srv->read_timeout_ms;
+                if (now - c->started_read_ms >= eff_rt) {
                     atomic_fetch_add_explicit(&srv->rejected_408, 1, memory_order_relaxed);
                     yaza_reactor_send_canned_error(loop, (int32_t)i, 408, "Request Timeout",
                         NULL, "{\"error\":\"request read deadline exceeded\"}");
@@ -1238,11 +1552,14 @@ int32_t yaza_reactor_v1_server_create(const YazaTextV1 *host, int64_t port, int6
     srv->backlog = eff_backlog;
     srv->reactor_count = rcount;
     srv->max_body_bytes = YAZA_REACTOR_DEFAULT_BODY_MAX;
+    srv->max_effective_body_bytes = YAZA_REACTOR_DEFAULT_BODY_MAX;
     srv->max_header_bytes = YAZA_REACTOR_DEFAULT_HEADER_MAX;
     srv->max_in_flight = 128;
     srv->read_timeout_ms = YAZA_REACTOR_DEFAULT_READ_TIMEOUT_MS;
     srv->idle_timeout_ms = YAZA_REACTOR_DEFAULT_IDLE_TIMEOUT_MS;
     srv->max_keepalive = YAZA_REACTOR_DEFAULT_MAX_KEEPALIVE;
+    srv->default_profile_idx = -1;
+    srv->default_retry_after_sec = 1;
     srv->req_slots_cap = 4096;
     srv->next_req_gen = 1;
     srv->req_slots = (YazaReactorReqSlot *)calloc(srv->req_slots_cap, sizeof(YazaReactorReqSlot));
@@ -1322,7 +1639,13 @@ int32_t yaza_reactor_v1_server_set_limits(int64_t srv_handle, int64_t max_body_b
         return 0;
     }
     if (max_body_bytes >= 0) {
-        srv->max_body_bytes = max_body_bytes > YAZA_REACTOR_MAX_BODY_CEILING ? YAZA_REACTOR_MAX_BODY_CEILING : max_body_bytes;
+        int64_t capped = max_body_bytes > YAZA_REACTOR_MAX_BODY_CEILING ? YAZA_REACTOR_MAX_BODY_CEILING : max_body_bytes;
+        srv->max_body_bytes = capped;
+        if (capped > srv->max_effective_body_bytes) {
+            srv->max_effective_body_bytes = capped;
+        } else if (srv->profile_count == 0 && srv->group_count == 0) {
+            srv->max_effective_body_bytes = capped;
+        }
     }
     if (max_header_bytes > 0) {
         srv->max_header_bytes = max_header_bytes > YAZA_REACTOR_MAX_HEADER_CEILING ? YAZA_REACTOR_MAX_HEADER_CEILING : max_header_bytes;
@@ -1342,6 +1665,220 @@ int32_t yaza_reactor_v1_server_set_limits(int64_t srv_handle, int64_t max_body_b
     if (read_timeout_ms > 0) srv->read_timeout_ms = read_timeout_ms;
     if (idle_timeout_ms > 0) srv->idle_timeout_ms = idle_timeout_ms;
     if (max_keepalive > 0) srv->max_keepalive = max_keepalive;
+    return 1;
+}
+
+int32_t yaza_reactor_v1_server_set_default_profile(int64_t srv_handle, int64_t profile_idx,
+                                                   int64_t req_arena_budget, int64_t render_arena_budget,
+                                                   int64_t work_units, int64_t retry_after_sec, char **out_error) {
+    if (out_error == NULL) return 0;
+    *out_error = NULL;
+    YazaReactorServerV1 *srv = yaza_reactor_acquire_srv(srv_handle, out_error, "invalid reactor server handle");
+    if (srv == NULL) return 0;
+    if (atomic_load_explicit(&srv->started, memory_order_acquire) != 0) {
+        *out_error = (char *)"cannot change reactor default profile after start";
+        return 0;
+    }
+    if (profile_idx >= 0) {
+        if ((uint32_t)profile_idx >= srv->profile_count || !srv->profiles[profile_idx].in_use) {
+            *out_error = (char *)"invalid default profile index";
+            return 0;
+        }
+        srv->default_profile_idx = (int32_t)profile_idx;
+    } else {
+        srv->default_profile_idx = -1;
+    }
+    if (req_arena_budget > 0) srv->default_req_arena_budget = req_arena_budget;
+    if (render_arena_budget > 0) srv->default_render_arena_budget = render_arena_budget;
+    if (work_units > 0) srv->default_work_units = work_units;
+    if (retry_after_sec > 0) srv->default_retry_after_sec = retry_after_sec;
+    return 1;
+}
+
+int32_t yaza_reactor_v1_server_add_profile(int64_t srv_handle, const YazaTextV1 *name, int64_t max_body_bytes,
+                                           int64_t read_timeout_ms, int64_t max_in_flight, int64_t retry_after_sec,
+                                           int64_t req_arena_budget, int64_t render_arena_budget,
+                                           int64_t *out_profile_idx, char **out_error) {
+    if (out_error == NULL) return 0;
+    *out_error = NULL;
+    if (out_profile_idx == NULL) {
+        *out_error = (char *)"missing profile index output pointer";
+        return 0;
+    }
+    *out_profile_idx = -1;
+    YazaReactorServerV1 *srv = yaza_reactor_acquire_srv(srv_handle, out_error, "invalid reactor server handle");
+    if (srv == NULL) return 0;
+    if (atomic_load_explicit(&srv->started, memory_order_acquire) != 0) {
+        *out_error = (char *)"cannot add endpoint profile after reactor start";
+        return 0;
+    }
+    if (srv->profile_count >= YAZA_REACTOR_MAX_PROFILES) {
+        *out_error = (char *)"maximum reactor endpoint profile capacity reached";
+        return 0;
+    }
+    if (name == NULL || name->data == NULL || name->length <= 0 || name->length >= 64) {
+        *out_error = (char *)"endpoint profile name must be 1..63 bytes";
+        return 0;
+    }
+    char pname[64];
+    memcpy(pname, name->data, (size_t)name->length);
+    pname[name->length] = '\0';
+    for (uint32_t i = 0; i < srv->profile_count; i++) {
+        if (srv->profiles[i].in_use && strcmp(srv->profiles[i].name, pname) == 0) {
+            *out_error = (char *)"duplicate endpoint profile name";
+            return 0;
+        }
+    }
+    uint32_t idx = srv->profile_count++;
+    YazaReactorProfile *p = &srv->profiles[idx];
+    memset(p, 0, sizeof(*p));
+    p->in_use = 1;
+    memcpy(p->name, pname, strlen(pname) + 1);
+    if (max_body_bytes >= 0) {
+        p->max_body_bytes = max_body_bytes > YAZA_REACTOR_MAX_BODY_CEILING ? YAZA_REACTOR_MAX_BODY_CEILING : max_body_bytes;
+        if (p->max_body_bytes > srv->max_effective_body_bytes) {
+            srv->max_effective_body_bytes = p->max_body_bytes;
+        }
+    } else {
+        p->max_body_bytes = -1;
+    }
+    p->read_timeout_ms = read_timeout_ms > 0 ? read_timeout_ms : 0;
+    p->max_in_flight = max_in_flight > 0 ? (max_in_flight > 65536 ? 65536 : max_in_flight) : 0;
+    p->retry_after_sec = retry_after_sec > 0 ? retry_after_sec : 1;
+    p->req_arena_budget = req_arena_budget > 0 ? req_arena_budget : 0;
+    p->render_arena_budget = render_arena_budget > 0 ? render_arena_budget : 0;
+    p->work_units = 0;
+    atomic_init(&p->in_flight, 0);
+    atomic_init(&p->rejected_413, 0);
+    atomic_init(&p->rejected_503, 0);
+    *out_profile_idx = (int64_t)idx;
+    return 1;
+}
+
+int32_t yaza_reactor_v1_server_set_profile_work_units(int64_t srv_handle, int64_t profile_idx,
+                                                      int64_t work_units, char **out_error) {
+    if (out_error == NULL) return 0;
+    *out_error = NULL;
+    YazaReactorServerV1 *srv = yaza_reactor_acquire_srv(srv_handle, out_error, "invalid reactor server handle");
+    if (srv == NULL) return 0;
+    if (atomic_load_explicit(&srv->started, memory_order_acquire) != 0) {
+        *out_error = (char *)"cannot modify endpoint profile after reactor start";
+        return 0;
+    }
+    if (profile_idx < 0 || (uint32_t)profile_idx >= srv->profile_count || !srv->profiles[profile_idx].in_use) {
+        *out_error = (char *)"invalid endpoint profile index";
+        return 0;
+    }
+    if (work_units > 0) srv->profiles[profile_idx].work_units = work_units;
+    return 1;
+}
+
+int32_t yaza_reactor_v1_server_add_route_group(int64_t srv_handle, int64_t max_in_flight, int64_t max_body_bytes,
+                                               int64_t read_timeout_ms, int64_t retry_after_sec,
+                                               int64_t req_arena_budget, int64_t render_arena_budget,
+                                               int64_t work_units, int64_t *out_group_idx, char **out_error) {
+    if (out_error == NULL) return 0;
+    *out_error = NULL;
+    if (out_group_idx == NULL) {
+        *out_error = (char *)"missing group index output pointer";
+        return 0;
+    }
+    *out_group_idx = -1;
+    YazaReactorServerV1 *srv = yaza_reactor_acquire_srv(srv_handle, out_error, "invalid reactor server handle");
+    if (srv == NULL) return 0;
+    if (atomic_load_explicit(&srv->started, memory_order_acquire) != 0) {
+        *out_error = (char *)"cannot add route group after reactor start";
+        return 0;
+    }
+    if (srv->group_count >= YAZA_REACTOR_MAX_GROUPS) {
+        *out_error = (char *)"maximum reactor route group capacity reached";
+        return 0;
+    }
+    uint32_t idx = srv->group_count++;
+    YazaReactorRouteGroup *g = &srv->groups[idx];
+    memset(g, 0, sizeof(*g));
+    g->in_use = 1;
+    g->max_in_flight = max_in_flight > 0 ? (max_in_flight > 65536 ? 65536 : max_in_flight) : 0;
+    if (max_body_bytes >= 0) {
+        g->max_body_bytes = max_body_bytes > YAZA_REACTOR_MAX_BODY_CEILING ? YAZA_REACTOR_MAX_BODY_CEILING : max_body_bytes;
+        if (g->max_body_bytes > srv->max_effective_body_bytes) {
+            srv->max_effective_body_bytes = g->max_body_bytes;
+        }
+    } else {
+        g->max_body_bytes = -1;
+    }
+    g->read_timeout_ms = read_timeout_ms > 0 ? read_timeout_ms : 0;
+    g->retry_after_sec = retry_after_sec > 0 ? retry_after_sec : 0;
+    g->req_arena_budget = req_arena_budget > 0 ? req_arena_budget : 0;
+    g->render_arena_budget = render_arena_budget > 0 ? render_arena_budget : 0;
+    g->work_units = work_units > 0 ? work_units : 0;
+    atomic_init(&g->in_flight, 0);
+    atomic_init(&g->rejected_503, 0);
+    *out_group_idx = (int64_t)idx;
+    return 1;
+}
+
+int32_t yaza_reactor_v1_server_bind_route(int64_t srv_handle, const YazaTextV1 *methods_pipe,
+                                          const YazaTextV1 *path_pattern, int64_t is_prefix,
+                                          int64_t profile_idx, int64_t group_idx, char **out_error) {
+    if (out_error == NULL) return 0;
+    *out_error = NULL;
+    YazaReactorServerV1 *srv = yaza_reactor_acquire_srv(srv_handle, out_error, "invalid reactor server handle");
+    if (srv == NULL) return 0;
+    if (atomic_load_explicit(&srv->started, memory_order_acquire) != 0) {
+        *out_error = (char *)"cannot bind routes after reactor start";
+        return 0;
+    }
+    if (srv->route_count >= YAZA_REACTOR_MAX_ROUTES) {
+        *out_error = (char *)"maximum reactor route table capacity reached";
+        return 0;
+    }
+    if (profile_idx < 0 || (uint32_t)profile_idx >= srv->profile_count || !srv->profiles[profile_idx].in_use) {
+        *out_error = (char *)"invalid profile index for route binding";
+        return 0;
+    }
+    if (group_idx >= 0 && ((uint32_t)group_idx >= srv->group_count || !srv->groups[group_idx].in_use)) {
+        *out_error = (char *)"invalid group index for route binding";
+        return 0;
+    }
+    if (path_pattern == NULL || path_pattern->data == NULL || path_pattern->length <= 0 || path_pattern->length >= 256) {
+        *out_error = (char *)"route path pattern must be 1..255 bytes";
+        return 0;
+    }
+    YazaReactorRouteRule *r = &srv->routes[srv->route_count++];
+    memset(r, 0, sizeof(*r));
+    r->in_use = 1;
+    memcpy(r->pattern, path_pattern->data, (size_t)path_pattern->length);
+    r->pattern[path_pattern->length] = '\0';
+    r->pattern_len = (size_t)path_pattern->length;
+    r->is_prefix = is_prefix != 0 ? 1 : 0;
+    r->profile_idx = (int32_t)profile_idx;
+    r->group_idx = group_idx >= 0 ? (int32_t)group_idx : -1;
+
+    if (methods_pipe == NULL || methods_pipe->data == NULL || methods_pipe->length <= 0 ||
+        (methods_pipe->length == 1 && methods_pipe->data[0] == '*')) {
+        r->any_method = 1;
+        r->methods_pipe[0] = '\0';
+    } else if (methods_pipe->length >= 60) {
+        srv->route_count--;
+        *out_error = (char *)"route method mask too long";
+        return 0;
+    } else {
+        r->any_method = 0;
+        size_t out_i = 0;
+        r->methods_pipe[out_i++] = '|';
+        for (size_t i = 0; i < (size_t)methods_pipe->length; i++) {
+            unsigned char ch = (unsigned char)methods_pipe->data[i];
+            if (ch >= 'a' && ch <= 'z') ch = (unsigned char)(ch - ('a' - 'A'));
+            r->methods_pipe[out_i++] = (char)ch;
+        }
+        r->methods_pipe[out_i++] = '|';
+        r->methods_pipe[out_i] = '\0';
+    }
+    uint32_t method_bonus = r->any_method ? 1U : 2U;
+    r->specificity = r->is_prefix
+        ? ((uint32_t)r->pattern_len * 4U + method_bonus)
+        : (1000000U + (uint32_t)r->pattern_len * 4U + method_bonus);
     return 1;
 }
 
@@ -1543,6 +2080,43 @@ int32_t yaza_reactor_v1_req_peer_ip_bytes(int64_t req_id, YazaBytesV1 *out_bytes
     return 1;
 }
 
+static int32_t yaza_reactor_req_read_i64_meta(int64_t req_id, int field_kind, int64_t *out_val, char **out_error) {
+    if (out_error == NULL || out_val == NULL) return 0;
+    *out_error = NULL;
+    *out_val = 0;
+    YazaReactorServerV1 *srv = NULL;
+    uint32_t req_idx = 0;
+    uint64_t req_gen = 0;
+    if (!yaza_reactor_decode_req(req_id, &srv, &req_idx, &req_gen)) {
+        *out_error = (char *)"invalid reactor request handle";
+        return 0;
+    }
+    pthread_mutex_lock(&srv->req_mutex);
+    if (req_idx >= srv->req_slots_cap || !srv->req_slots[req_idx].in_use || srv->req_slots[req_idx].gen != req_gen) {
+        pthread_mutex_unlock(&srv->req_mutex);
+        *out_error = (char *)"stale or already completed reactor request";
+        return 0;
+    }
+    const YazaReactorReqSlot *slot = &srv->req_slots[req_idx];
+    if (field_kind == 0) *out_val = slot->req_arena_budget;
+    else if (field_kind == 1) *out_val = slot->render_arena_budget;
+    else *out_val = slot->work_units;
+    pthread_mutex_unlock(&srv->req_mutex);
+    return 1;
+}
+
+int32_t yaza_reactor_v1_req_arena_budget(int64_t req_id, int64_t *out_bytes, char **out_error) {
+    return yaza_reactor_req_read_i64_meta(req_id, 0, out_bytes, out_error);
+}
+
+int32_t yaza_reactor_v1_req_render_budget(int64_t req_id, int64_t *out_bytes, char **out_error) {
+    return yaza_reactor_req_read_i64_meta(req_id, 1, out_bytes, out_error);
+}
+
+int32_t yaza_reactor_v1_req_work_units(int64_t req_id, int64_t *out_units, char **out_error) {
+    return yaza_reactor_req_read_i64_meta(req_id, 2, out_units, out_error);
+}
+
 int32_t yaza_reactor_v1_req_respond(int64_t req_id, const YazaBytesV1 *wire_bytes,
                                     int64_t close_conn, char **out_error) {
     if (out_error == NULL) return 0;
@@ -1563,6 +2137,12 @@ int32_t yaza_reactor_v1_req_respond(int64_t req_id, const YazaBytesV1 *wire_byte
     YazaReactorReqSlot slot = srv->req_slots[req_idx];
     free(srv->req_slots[req_idx].raw_bytes);
     memset(&srv->req_slots[req_idx], 0, sizeof(YazaReactorReqSlot));
+    if (slot.group_idx >= 0 && (uint32_t)slot.group_idx < srv->group_count && srv->groups[slot.group_idx].in_use) {
+        atomic_fetch_sub_explicit(&srv->groups[slot.group_idx].in_flight, 1, memory_order_acq_rel);
+    }
+    if (slot.profile_idx >= 0 && (uint32_t)slot.profile_idx < srv->profile_count && srv->profiles[slot.profile_idx].in_use) {
+        atomic_fetch_sub_explicit(&srv->profiles[slot.profile_idx].in_flight, 1, memory_order_acq_rel);
+    }
     int64_t left = atomic_fetch_sub_explicit(&srv->in_flight, 1, memory_order_acq_rel) - 1;
     if (left <= 0) {
         (void)pthread_cond_broadcast(&srv->req_drained);
@@ -1730,8 +2310,14 @@ int32_t yaza_reactor_v1_server_metrics_prom(int64_t srv_handle, YazaBytesV1 *out
     YazaReactorServerV1 *srv = yaza_reactor_acquire_srv(srv_handle, out_error, "invalid reactor server handle");
     if (srv == NULL) return 0;
 
-    char buf[1024];
-    int n = snprintf(buf, sizeof(buf),
+    size_t cap = 2048U + (size_t)srv->profile_count * 384U;
+    char *buf = (char *)malloc(cap);
+    if (buf == NULL) {
+        *out_error = (char *)"out of memory formatting reactor metrics";
+        return 0;
+    }
+    size_t pos = 0;
+    int n = snprintf(buf, cap,
         "# TYPE yaza_reactor_threads gauge\n"
         "yaza_reactor_threads %u\n"
         "# TYPE yaza_reactor_active_connections gauge\n"
@@ -1761,17 +2347,41 @@ int32_t yaza_reactor_v1_server_metrics_prom(int64_t srv_handle, YazaBytesV1 *out
         (unsigned long long)atomic_load_explicit(&srv->rejected_413, memory_order_relaxed),
         (unsigned long long)atomic_load_explicit(&srv->rejected_431, memory_order_relaxed),
         (unsigned long long)atomic_load_explicit(&srv->rejected_503, memory_order_relaxed));
-    if (n <= 0) {
+    if (n <= 0 || (size_t)n >= cap) {
+        free(buf);
         *out_error = (char *)"failed to format reactor metrics";
         return 0;
     }
-    unsigned char *mem = (unsigned char *)yaza_rt_v1_try_alloc((uint64_t)n);
+    pos = (size_t)n;
+    if (srv->profile_count > 0) {
+        int h1 = snprintf(buf + pos, cap - pos,
+            "# TYPE yaza_reactor_profile_in_flight gauge\n");
+        if (h1 > 0 && pos + (size_t)h1 < cap) pos += (size_t)h1;
+        for (uint32_t i = 0; i < srv->profile_count; i++) {
+            const YazaReactorProfile *p = &srv->profiles[i];
+            if (!p->in_use) continue;
+            int w = snprintf(buf + pos, cap - pos,
+                "yaza_reactor_profile_in_flight{profile=\"%s\"} %lld\n"
+                "yaza_reactor_profile_rejected_total{profile=\"%s\",code=\"413\"} %llu\n"
+                "yaza_reactor_profile_rejected_total{profile=\"%s\",code=\"503\"} %llu\n",
+                p->name,
+                (long long)atomic_load_explicit(&p->in_flight, memory_order_relaxed),
+                p->name,
+                (unsigned long long)atomic_load_explicit(&p->rejected_413, memory_order_relaxed),
+                p->name,
+                (unsigned long long)atomic_load_explicit(&p->rejected_503, memory_order_relaxed));
+            if (w > 0 && pos + (size_t)w < cap) pos += (size_t)w;
+        }
+    }
+    unsigned char *mem = (unsigned char *)yaza_rt_v1_try_alloc((uint64_t)pos);
     if (mem == NULL) {
+        free(buf);
         *out_error = (char *)"reactor metrics exceeded arena quota";
         return 0;
     }
-    memcpy(mem, buf, (size_t)n);
+    memcpy(mem, buf, pos);
+    free(buf);
     out_bytes->data = mem;
-    out_bytes->length = (uint64_t)n;
+    out_bytes->length = (uint64_t)pos;
     return 1;
 }

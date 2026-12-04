@@ -240,11 +240,26 @@ int32_t yaza_reactor_v1_server_create(const YazaTextV1 *host, int64_t port, int6
     int64_t reactor_threads, int64_t *out_handle, char **out_error);
 int32_t yaza_reactor_v1_server_set_limits(int64_t srv_handle, int64_t max_body_bytes, int64_t max_header_bytes,
     int64_t max_in_flight, int64_t read_timeout_ms, int64_t idle_timeout_ms, int64_t max_keepalive, char **out_error);
+int32_t yaza_reactor_v1_server_set_default_profile(int64_t srv_handle, int64_t profile_idx,
+    int64_t req_arena_budget, int64_t render_arena_budget, int64_t work_units, int64_t retry_after_sec, char **out_error);
+int32_t yaza_reactor_v1_server_add_profile(int64_t srv_handle, const YazaTextV1 *name, int64_t max_body_bytes,
+    int64_t read_timeout_ms, int64_t max_in_flight, int64_t retry_after_sec,
+    int64_t req_arena_budget, int64_t render_arena_budget, int64_t *out_profile_idx, char **out_error);
+int32_t yaza_reactor_v1_server_set_profile_work_units(int64_t srv_handle, int64_t profile_idx,
+    int64_t work_units, char **out_error);
+int32_t yaza_reactor_v1_server_add_route_group(int64_t srv_handle, int64_t max_in_flight, int64_t max_body_bytes,
+    int64_t read_timeout_ms, int64_t retry_after_sec, int64_t req_arena_budget,
+    int64_t render_arena_budget, int64_t work_units, int64_t *out_group_idx, char **out_error);
+int32_t yaza_reactor_v1_server_bind_route(int64_t srv_handle, const YazaTextV1 *methods_pipe,
+    const YazaTextV1 *path_pattern, int64_t is_prefix, int64_t profile_idx, int64_t group_idx, char **out_error);
 int32_t yaza_reactor_v1_server_start(int64_t srv_handle, char **out_error);
 int32_t yaza_reactor_v1_server_port(int64_t srv_handle, int64_t *out_port, char **out_error);
 int32_t yaza_reactor_v1_server_next_request(int64_t srv_handle, int64_t timeout_ms, int64_t *out_req_id, char **out_error);
 int32_t yaza_reactor_v1_req_raw(int64_t req_id, YazaBytesV1 *out_bytes, char **out_error);
 int32_t yaza_reactor_v1_req_peer_ip_bytes(int64_t req_id, YazaBytesV1 *out_bytes, char **out_error);
+int32_t yaza_reactor_v1_req_arena_budget(int64_t req_id, int64_t *out_bytes, char **out_error);
+int32_t yaza_reactor_v1_req_render_budget(int64_t req_id, int64_t *out_bytes, char **out_error);
+int32_t yaza_reactor_v1_req_work_units(int64_t req_id, int64_t *out_units, char **out_error);
 int32_t yaza_reactor_v1_req_respond(int64_t req_id, const YazaBytesV1 *wire_bytes, int64_t close_conn, char **out_error);
 int32_t yaza_reactor_v1_server_stop(int64_t srv_handle, int64_t drain_timeout_ms, char **out_error);
 int32_t yaza_reactor_v1_server_metrics_prom(int64_t srv_handle, YazaBytesV1 *out_bytes, char **out_error);
