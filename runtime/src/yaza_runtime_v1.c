@@ -68,6 +68,7 @@ static int yaza_stat64(const char *path, yaza_stat_t *st) { return _stat64(path,
 #include <limits.h>
 #include <pthread.h>
 #include <sys/socket.h>
+#include <netdb.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <arpa/inet.h>
@@ -630,13 +631,32 @@ static int yaza_rt_v1_acquire_scope_slot(void) {
     }
 }
 
+static inline void yaza_rt_v1_cpu_relax(void) {
+#if defined(__aarch64__) || defined(_M_ARM64)
+    __asm__ __volatile__("yield");
+#elif defined(__x86_64__) || defined(__i386__)
+    __builtin_ia32_pause();
+#else
+    (void)sched_yield();
+#endif
+}
+
+static _Atomic int32_t yaza_rt_v1_shutdown_flag = 0;
+
 static void yaza_rt_v1_lock(_Atomic bool *lock) {
+    uint32_t spins = 0;
     for (;;) {
         bool unlocked = false;
         if (atomic_compare_exchange_weak_explicit(lock, &unlocked, true, memory_order_acquire, memory_order_relaxed)) {
             return;
         }
         while (atomic_load_explicit(lock, memory_order_relaxed)) {
+            spins += 1U;
+            if ((spins & 63U) == 0U) {
+                (void)sched_yield();
+            } else {
+                yaza_rt_v1_cpu_relax();
+            }
         }
     }
 }
@@ -5856,6 +5876,9 @@ static size_t yaza_vfs_v1_test_limit_io_chunk(size_t requested) {
 #ifndef O_CLOEXEC
 #define O_CLOEXEC 0x800000
 #endif
+#ifndef LOCK_SH
+#define LOCK_SH 1
+#endif
 #ifndef LOCK_EX
 #define LOCK_EX 2
 #endif
@@ -6024,12 +6047,13 @@ static int yaza_vfs_v1_renameat_os(int old_directory, const char *old_path,
 }
 
 static int yaza_vfs_v1_flock_os(int descriptor, int operation) {
-    (void)operation;
     HANDLE h = (HANDLE)_get_osfhandle(descriptor);
     if (h == INVALID_HANDLE_VALUE) { errno = EBADF; return -1; }
     OVERLAPPED ov;
     memset(&ov, 0, sizeof(ov));
-    if (!LockFileEx(h, LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY, 0, 1, 0, &ov)) {
+    DWORD flags = LOCKFILE_FAIL_IMMEDIATELY;
+    if ((operation & 2) != 0) flags |= LOCKFILE_EXCLUSIVE_LOCK;
+    if (!LockFileEx(h, flags, 0, 1, 0, &ov)) {
         DWORD err = GetLastError();
         errno = (err == ERROR_LOCK_VIOLATION) ? EWOULDBLOCK : EIO;
         return -1;
@@ -6080,7 +6104,14 @@ typedef off_t yaza_vfs_off_t;
 #define yaza_vfs_v1_openat_os openat
 #define yaza_vfs_v1_mkdirat_os mkdirat
 #define yaza_vfs_v1_fstat_os fstat
-#define yaza_vfs_v1_fsync_os fsync
+static int yaza_vfs_v1_fsync_os(int descriptor) {
+#if defined(__APPLE__) && defined(F_FULLFSYNC)
+    if (fcntl(descriptor, F_FULLFSYNC) == 0) {
+        return 0;
+    }
+#endif
+    return fsync(descriptor);
+}
 #define yaza_vfs_v1_ftruncate_os ftruncate
 #define yaza_vfs_v1_unlinkat_os unlinkat
 #define yaza_vfs_v1_renameat_os renameat
@@ -6503,7 +6534,8 @@ int32_t yaza_vfs_v1_list_names(int64_t root, YazaBytesV1 *out_bytes, char **out_
     return 1;
 }
 
-int32_t yaza_vfs_v1_lock_exclusive(int64_t root, const YazaTextV1 *name, int64_t *out_handle, char **out_error) {
+static int32_t yaza_vfs_v1_lock_with_mode(int64_t root, const YazaTextV1 *name, int is_exclusive,
+                                         int64_t *out_handle, char **out_error) {
     if (out_error == NULL) return 0;
     *out_error = (char *)"invalid VFS lock arguments";
     if (out_handle == NULL) return 0;
@@ -6586,12 +6618,13 @@ int32_t yaza_vfs_v1_lock_exclusive(int64_t root, const YazaTextV1 *name, int64_t
         *out_error = (char *)"VFS lock file must be a private regular file owned by this user";
         return 0;
     }
-    if (yaza_vfs_v1_flock_descriptor(descriptor, LOCK_EX | LOCK_NB) != 0) {
+    const int flock_op = (is_exclusive ? LOCK_EX : LOCK_SH) | LOCK_NB;
+    if (yaza_vfs_v1_flock_descriptor(descriptor, flock_op) != 0) {
         const int lock_error = errno;
         (void)yaza_vfs_v1_close_os(descriptor);
         yaza_vfs_v1_release(root_slot, root_generation);
         *out_error = (char *)(lock_error == EWOULDBLOCK || lock_error == EAGAIN ?
-            "database is already locked by another owner" : "VFS exclusive lock operation failed");
+            "database is already locked by another owner" : "VFS lock operation failed");
         return 0;
     }
     const int32_t registered = yaza_vfs_v1_register(descriptor, YAZA_VFS_V1_KIND_FILE, 0,
@@ -6599,6 +6632,14 @@ int32_t yaza_vfs_v1_lock_exclusive(int64_t root, const YazaTextV1 *name, int64_t
     yaza_vfs_v1_release(root_slot, root_generation);
     if (!registered) (void)yaza_vfs_v1_close_os(descriptor);
     return registered;
+}
+
+int32_t yaza_vfs_v1_lock_exclusive(int64_t root, const YazaTextV1 *name, int64_t *out_handle, char **out_error) {
+    return yaza_vfs_v1_lock_with_mode(root, name, 1, out_handle, out_error);
+}
+
+int32_t yaza_vfs_v1_lock_shared(int64_t root, const YazaTextV1 *name, int64_t *out_handle, char **out_error) {
+    return yaza_vfs_v1_lock_with_mode(root, name, 0, out_handle, out_error);
 }
 
 int32_t yaza_vfs_v1_file_size(int64_t file, int64_t *out_size, char **out_error) {
@@ -6918,6 +6959,7 @@ typedef struct YazaNetV1Slot {
     uint64_t generation;
     void *tls_ssl;
     void *tls_ctx;
+    pthread_mutex_t *tls_io_mutex;
 } YazaNetV1Slot;
 
 enum {
@@ -6927,8 +6969,19 @@ enum {
 };
 
 static atomic_flag yaza_net_v1_registry_lock = ATOMIC_FLAG_INIT;
-static YazaNetV1Slot yaza_net_v1_slots[YAZA_NET_V1_MAX_HANDLES];
+static YazaNetV1Slot *yaza_net_v1_slots = NULL;
+static uint32_t yaza_net_v1_slots_cap = 0;
 static uint64_t yaza_net_v1_next_generation = 1;
+
+static inline int64_t yaza_net_v1_encode_handle(uint32_t index, uint64_t generation) {
+    return (int64_t)((generation << 16) | (uint64_t)(index & 0xffffU));
+}
+
+static inline void yaza_net_v1_decode_handle(int64_t handle, uint32_t *out_index, uint64_t *out_gen) {
+    const uint64_t token = (uint64_t)handle;
+    *out_index = (uint32_t)(token & 0xffffU);
+    *out_gen = token >> 16;
+}
 
 typedef struct YazaNetTlsV1Api {
     int ready;
@@ -7041,13 +7094,17 @@ static int yaza_net_v1_tls_ensure(void) {
     return yaza_net_tls_v1.ready;
 }
 
-static void yaza_net_v1_tls_cleanup(void *ssl, void *ctx) {
+static void yaza_net_v1_tls_cleanup(void *ssl, void *ctx, pthread_mutex_t *tls_io_mutex) {
     if (ssl != NULL && yaza_net_tls_v1.ready) {
         (void)yaza_net_tls_v1.SSL_shutdown(ssl);
         yaza_net_tls_v1.SSL_free(ssl);
     }
     if (ctx != NULL && yaza_net_tls_v1.ready) {
         yaza_net_tls_v1.SSL_CTX_free(ctx);
+    }
+    if (tls_io_mutex != NULL) {
+        (void)pthread_mutex_destroy(tls_io_mutex);
+        free(tls_io_mutex);
     }
 }
 
@@ -7064,6 +7121,7 @@ static void yaza_net_v1_reset_slot_locked(YazaNetV1Slot *slot) {
     slot->peer_generation = 0;
     slot->tls_ssl = NULL;
     slot->tls_ctx = NULL;
+    slot->tls_io_mutex = NULL;
 }
 
 #if defined(_WIN32)
@@ -7073,6 +7131,7 @@ static void yaza_net_v1_wsa_init(void) {
     (void)WSAStartup(MAKEWORD(2, 2), &wsa);
 }
 static void yaza_net_v1_ensure_init(void) {
+    yaza_rt_v1_init();
     (void)pthread_once(&yaza_net_v1_wsa_once, yaza_net_v1_wsa_init);
 }
 static int yaza_net_v1_close_sock(yaza_net_sock_t s) {
@@ -7103,7 +7162,9 @@ static int yaza_net_v1_poll_one(yaza_net_sock_t s, short events, int timeout_ms)
     return WSAPoll(&pfd, 1, timeout_ms);
 }
 #else
-static void yaza_net_v1_ensure_init(void) {}
+static void yaza_net_v1_ensure_init(void) {
+    yaza_rt_v1_init();
+}
 static int yaza_net_v1_close_sock(yaza_net_sock_t s) {
     return close(s);
 }
@@ -7134,7 +7195,14 @@ static int yaza_net_v1_poll_one(yaza_net_sock_t s, short events, int timeout_ms)
 #endif
 
 static void yaza_net_v1_lock(void) {
+    uint32_t spins = 0;
     while (atomic_flag_test_and_set_explicit(&yaza_net_v1_registry_lock, memory_order_acquire)) {
+        spins += 1U;
+        if ((spins & 63U) == 0U) {
+            (void)sched_yield();
+        } else {
+            yaza_rt_v1_cpu_relax();
+        }
     }
 }
 
@@ -7143,10 +7211,34 @@ static void yaza_net_v1_unlock(void) {
 }
 
 static uint64_t yaza_net_v1_alloc_generation_locked(void) {
-    if (yaza_net_v1_next_generation > ((1ULL << 55) - 1ULL) || yaza_net_v1_next_generation == 0) {
+    if (yaza_net_v1_next_generation > ((1ULL << 46) - 1ULL) || yaza_net_v1_next_generation == 0) {
         yaza_net_v1_next_generation = 1;
     }
     return yaza_net_v1_next_generation++;
+}
+
+static uint32_t yaza_net_v1_alloc_slot_locked(void) {
+    if (yaza_net_v1_slots == NULL) {
+        uint32_t init_cap = 1024U;
+        YazaNetV1Slot *arr = (YazaNetV1Slot *)calloc(init_cap, sizeof(YazaNetV1Slot));
+        if (arr == NULL) return YAZA_NET_V1_MAX_HANDLES;
+        for (uint32_t i = 0; i < init_cap; i++) yaza_net_v1_reset_slot_locked(&arr[i]);
+        yaza_net_v1_slots = arr;
+        yaza_net_v1_slots_cap = init_cap;
+    }
+    for (uint32_t i = 0; i < yaza_net_v1_slots_cap; i++) {
+        if (yaza_net_v1_slots[i].kind == YAZA_NET_V1_KIND_FREE) return i;
+    }
+    if (yaza_net_v1_slots_cap >= YAZA_NET_V1_MAX_HANDLES) return YAZA_NET_V1_MAX_HANDLES;
+    uint32_t new_cap = yaza_net_v1_slots_cap * 2U;
+    if (new_cap > YAZA_NET_V1_MAX_HANDLES) new_cap = YAZA_NET_V1_MAX_HANDLES;
+    YazaNetV1Slot *narr = (YazaNetV1Slot *)realloc(yaza_net_v1_slots, (size_t)new_cap * sizeof(YazaNetV1Slot));
+    if (narr == NULL) return YAZA_NET_V1_MAX_HANDLES;
+    for (uint32_t i = yaza_net_v1_slots_cap; i < new_cap; i++) yaza_net_v1_reset_slot_locked(&narr[i]);
+    uint32_t chosen = yaza_net_v1_slots_cap;
+    yaza_net_v1_slots = narr;
+    yaza_net_v1_slots_cap = new_cap;
+    return chosen;
 }
 
 static int yaza_net_v1_acquire(int64_t handle, uint32_t expected_kind, const char *err_msg,
@@ -7155,14 +7247,15 @@ static int yaza_net_v1_acquire(int64_t handle, uint32_t expected_kind, const cha
         *out_error = (char *)err_msg;
         return 0;
     }
-    const uint64_t token = (uint64_t)handle;
-    const uint32_t index = (uint32_t)(token & 0xffU);
-    const uint64_t generation = token >> 8;
-    if (index >= YAZA_NET_V1_MAX_HANDLES) {
+    uint32_t index = 0;
+    uint64_t generation = 0;
+    yaza_net_v1_decode_handle(handle, &index, &generation);
+    yaza_net_v1_lock();
+    if (yaza_net_v1_slots == NULL || index >= yaza_net_v1_slots_cap) {
+        yaza_net_v1_unlock();
         *out_error = (char *)err_msg;
         return 0;
     }
-    yaza_net_v1_lock();
     YazaNetV1Slot *slot = &yaza_net_v1_slots[index];
     if (slot->kind != expected_kind || slot->closing || slot->generation != generation ||
         slot->descriptor == YAZA_NET_INVALID_SOCKET) {
@@ -7181,22 +7274,48 @@ static void yaza_net_v1_release(uint32_t index) {
     yaza_net_sock_t fd_to_close = YAZA_NET_INVALID_SOCKET;
     void *tls_ssl_to_free = NULL;
     void *tls_ctx_to_free = NULL;
+    pthread_mutex_t *tls_mutex_to_free = NULL;
     yaza_net_v1_lock();
-    YazaNetV1Slot *slot = &yaza_net_v1_slots[index];
-    if (slot->active_operations > 0U) {
-        slot->active_operations -= 1U;
-    }
-    if (slot->closing && slot->active_operations == 0U) {
-        fd_to_close = slot->descriptor;
-        tls_ssl_to_free = slot->tls_ssl;
-        tls_ctx_to_free = slot->tls_ctx;
-        yaza_net_v1_reset_slot_locked(slot);
+    if (yaza_net_v1_slots != NULL && index < yaza_net_v1_slots_cap) {
+        YazaNetV1Slot *slot = &yaza_net_v1_slots[index];
+        if (slot->active_operations > 0U) {
+            slot->active_operations -= 1U;
+        }
+        if (slot->closing && slot->active_operations == 0U) {
+            fd_to_close = slot->descriptor;
+            tls_ssl_to_free = slot->tls_ssl;
+            tls_ctx_to_free = slot->tls_ctx;
+            tls_mutex_to_free = slot->tls_io_mutex;
+            yaza_net_v1_reset_slot_locked(slot);
+        }
     }
     yaza_net_v1_unlock();
     if (fd_to_close != YAZA_NET_INVALID_SOCKET) {
-        yaza_net_v1_tls_cleanup(tls_ssl_to_free, tls_ctx_to_free);
+        yaza_net_v1_tls_cleanup(tls_ssl_to_free, tls_ctx_to_free, tls_mutex_to_free);
         (void)yaza_net_v1_close_sock(fd_to_close);
     }
+}
+
+static int yaza_net_v1_prepare_host_node(const YazaTextV1 *host, const char *default_node, char *out_buf, size_t out_cap) {
+    if (host == NULL || host->data == NULL || host->length == 0) {
+        snprintf(out_buf, out_cap, "%s", default_node);
+        return 1;
+    }
+    if (host->length >= out_cap || memchr(host->data, '\0', (size_t)host->length) != NULL) {
+        return 0;
+    }
+    size_t len = (size_t)host->length;
+    if (len >= 2 && host->data[0] == '[' && host->data[len - 1] == ']') {
+        memcpy(out_buf, host->data + 1, len - 2);
+        out_buf[len - 2] = '\0';
+        return out_buf[0] != '\0';
+    }
+    memcpy(out_buf, host->data, len);
+    out_buf[len] = '\0';
+    if (strcmp(out_buf, "*") == 0) {
+        snprintf(out_buf, out_cap, "%s", default_node);
+    }
+    return 1;
 }
 
 int32_t yaza_net_v1_listen(const YazaTextV1 *host, int64_t port, int64_t backlog, int64_t *out_handle, char **out_error) {
@@ -7210,76 +7329,69 @@ int32_t yaza_net_v1_listen(const YazaTextV1 *host, int64_t port, int64_t backlog
         *out_error = (char *)"network listen port must be between 1 and 65535";
         return 0;
     }
-    int listen_backlog = (int)backlog;
-    if (listen_backlog <= 0) listen_backlog = 128;
-    if (listen_backlog > 1024) listen_backlog = 1024;
+    int64_t clamped_backlog = backlog <= 0 ? 128 : (backlog > 4096 ? 4096 : backlog);
+    int listen_backlog = (int)clamped_backlog;
 
-    if (host != NULL && host->length > 0 &&
-        (host->data == NULL || host->length >= 256 ||
-         memchr(host->data, '\0', (size_t)host->length) != NULL)) {
+    char host_buf[256];
+    if (!yaza_net_v1_prepare_host_node(host, "0.0.0.0", host_buf, sizeof(host_buf))) {
         *out_error = (char *)"network listen host address is invalid or too long";
         return 0;
     }
 
     yaza_net_v1_ensure_init();
-    yaza_net_sock_t fd = socket(AF_INET, SOCK_STREAM, 0);
-    if (fd == YAZA_NET_INVALID_SOCKET) {
-        *out_error = (char *)"network socket creation failed";
+    char port_str[16];
+    snprintf(port_str, sizeof(port_str), "%lld", (long long)port);
+    struct addrinfo hints;
+    memset(&hints, 0, sizeof(hints));
+    hints.ai_family = AF_UNSPEC;
+    hints.ai_socktype = SOCK_STREAM;
+    hints.ai_flags = AI_PASSIVE;
+    struct addrinfo *res = NULL;
+    if (getaddrinfo(host_buf, port_str, &hints, &res) != 0 || res == NULL) {
+        *out_error = (char *)"network listen host address resolution failed";
         return 0;
     }
-    yaza_net_v1_set_cloexec(fd);
 
-    int opt = 1;
-    (void)setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, (const char *)&opt, sizeof(opt));
-#if defined(SO_NOSIGPIPE)
-    (void)setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, (const char *)&opt, sizeof(opt));
+    yaza_net_sock_t fd = YAZA_NET_INVALID_SOCKET;
+    int last_was_bind_fail = 0;
+    for (struct addrinfo *ai = res; ai != NULL; ai = ai->ai_next) {
+        yaza_net_sock_t cand = socket(ai->ai_family, ai->ai_socktype, ai->ai_protocol);
+        if (cand == YAZA_NET_INVALID_SOCKET) continue;
+        yaza_net_v1_set_cloexec(cand);
+        int opt = 1;
+        (void)setsockopt(cand, SOL_SOCKET, SO_REUSEADDR, (const char *)&opt, sizeof(opt));
+#if defined(SO_REUSEPORT)
+        (void)setsockopt(cand, SOL_SOCKET, SO_REUSEPORT, (const char *)&opt, sizeof(opt));
 #endif
-    yaza_net_v1_set_nonblocking(fd);
-
-    struct sockaddr_in addr;
-    memset(&addr, 0, sizeof(addr));
-    addr.sin_family = AF_INET;
-    addr.sin_port = htons((uint16_t)port);
-
-    char host_buf[256];
-    if (host != NULL && host->data != NULL && host->length > 0) {
-        memcpy(host_buf, host->data, (size_t)host->length);
-        host_buf[host->length] = '\0';
-        if (strcmp(host_buf, "0.0.0.0") == 0 || strcmp(host_buf, "*") == 0) {
-            addr.sin_addr.s_addr = htonl(INADDR_ANY);
-        } else if (strcmp(host_buf, "127.0.0.1") == 0 || strcmp(host_buf, "localhost") == 0) {
-            addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-        } else {
-            if (inet_pton(AF_INET, host_buf, &addr.sin_addr) <= 0) {
-                (void)yaza_net_v1_close_sock(fd);
-                *out_error = (char *)"network listen host address is invalid IPv4";
-                return 0;
-            }
+#if defined(SO_NOSIGPIPE)
+        (void)setsockopt(cand, SOL_SOCKET, SO_NOSIGPIPE, (const char *)&opt, sizeof(opt));
+#endif
+        if (ai->ai_family == AF_INET6) {
+            int v6only = (strcmp(host_buf, "::") == 0) ? 0 : 1;
+            (void)setsockopt(cand, IPPROTO_IPV6, IPV6_V6ONLY, (const char *)&v6only, sizeof(v6only));
         }
-    } else {
-        addr.sin_addr.s_addr = htonl(INADDR_ANY);
+        yaza_net_v1_set_nonblocking(cand);
+        if (bind(cand, ai->ai_addr, (socklen_t)ai->ai_addrlen) != 0) {
+            last_was_bind_fail = 1;
+            (void)yaza_net_v1_close_sock(cand);
+            continue;
+        }
+        if (listen(cand, listen_backlog) != 0) {
+            last_was_bind_fail = 0;
+            (void)yaza_net_v1_close_sock(cand);
+            continue;
+        }
+        fd = cand;
+        break;
     }
-
-    if (bind(fd, (struct sockaddr *)&addr, sizeof(addr)) != 0) {
-        (void)yaza_net_v1_close_sock(fd);
-        *out_error = (char *)"network listen bind failed";
-        return 0;
-    }
-
-    if (listen(fd, listen_backlog) != 0) {
-        (void)yaza_net_v1_close_sock(fd);
-        *out_error = (char *)"network listen failed";
+    freeaddrinfo(res);
+    if (fd == YAZA_NET_INVALID_SOCKET) {
+        *out_error = (char *)(last_was_bind_fail ? "network listen bind failed" : "network listen failed");
         return 0;
     }
 
     yaza_net_v1_lock();
-    uint32_t chosen = YAZA_NET_V1_MAX_HANDLES;
-    for (uint32_t i = 0; i < YAZA_NET_V1_MAX_HANDLES; i++) {
-        if (yaza_net_v1_slots[i].kind == YAZA_NET_V1_KIND_FREE) {
-            chosen = i;
-            break;
-        }
-    }
+    uint32_t chosen = yaza_net_v1_alloc_slot_locked();
     if (chosen >= YAZA_NET_V1_MAX_HANDLES) {
         yaza_net_v1_unlock();
         (void)yaza_net_v1_close_sock(fd);
@@ -7292,7 +7404,7 @@ int32_t yaza_net_v1_listen(const YazaTextV1 *host, int64_t port, int64_t backlog
     slot->descriptor = fd;
     slot->kind = YAZA_NET_V1_KIND_LISTENER;
     slot->generation = gen;
-    *out_handle = (int64_t)((gen << 8) | (uint64_t)chosen);
+    *out_handle = yaza_net_v1_encode_handle(chosen, gen);
     yaza_net_v1_unlock();
     return 1;
 }
@@ -7308,87 +7420,75 @@ int32_t yaza_net_v1_connect(const YazaTextV1 *host, int64_t port, int64_t timeou
         *out_error = (char *)"network connect port must be between 1 and 65535";
         return 0;
     }
-    if (host != NULL && host->length > 0 &&
-        (host->data == NULL || host->length >= 256 ||
-         memchr(host->data, '\0', (size_t)host->length) != NULL)) {
+    char host_buf[256];
+    if (!yaza_net_v1_prepare_host_node(host, "127.0.0.1", host_buf, sizeof(host_buf))) {
         *out_error = (char *)"network connect host address is invalid or too long";
         return 0;
     }
-    int effective_timeout = (int)timeout_ms;
-    if (effective_timeout <= 0) effective_timeout = 5000;
+    int64_t clamped_to = timeout_ms <= 0 ? 5000 : (timeout_ms > 60000 ? 60000 : timeout_ms);
+    int effective_timeout = (int)clamped_to;
 
     yaza_net_v1_ensure_init();
-    yaza_net_sock_t fd = socket(AF_INET, SOCK_STREAM, 0);
-    if (fd == YAZA_NET_INVALID_SOCKET) {
-        *out_error = (char *)"network socket creation failed";
+    char port_str[16];
+    snprintf(port_str, sizeof(port_str), "%lld", (long long)port);
+    struct addrinfo hints;
+    memset(&hints, 0, sizeof(hints));
+    hints.ai_family = AF_UNSPEC;
+    hints.ai_socktype = SOCK_STREAM;
+    struct addrinfo *res = NULL;
+    if (getaddrinfo(host_buf, port_str, &hints, &res) != 0 || res == NULL) {
+        *out_error = (char *)"network connect host resolution failed";
         return 0;
     }
-    yaza_net_v1_set_cloexec(fd);
 
+    yaza_net_sock_t fd = YAZA_NET_INVALID_SOCKET;
+    int timed_out = 0;
+    for (struct addrinfo *ai = res; ai != NULL; ai = ai->ai_next) {
+        yaza_net_sock_t cand = socket(ai->ai_family, ai->ai_socktype, ai->ai_protocol);
+        if (cand == YAZA_NET_INVALID_SOCKET) continue;
+        yaza_net_v1_set_cloexec(cand);
+        int opt = 1;
+        (void)setsockopt(cand, IPPROTO_TCP, TCP_NODELAY, (const char *)&opt, sizeof(opt));
+        (void)setsockopt(cand, SOL_SOCKET, SO_KEEPALIVE, (const char *)&opt, sizeof(opt));
 #if defined(SO_NOSIGPIPE)
-    int opt = 1;
-    (void)setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, (const char *)&opt, sizeof(opt));
+        (void)setsockopt(cand, SOL_SOCKET, SO_NOSIGPIPE, (const char *)&opt, sizeof(opt));
 #endif
-    yaza_net_v1_set_nonblocking(fd);
+        yaza_net_v1_set_nonblocking(cand);
 
-    struct sockaddr_in addr;
-    memset(&addr, 0, sizeof(addr));
-    addr.sin_family = AF_INET;
-    addr.sin_port = htons((uint16_t)port);
-
-    char host_buf[256];
-    if (host != NULL && host->data != NULL && host->length > 0) {
-        memcpy(host_buf, host->data, (size_t)host->length);
-        host_buf[host->length] = '\0';
-        if (strcmp(host_buf, "127.0.0.1") == 0 || strcmp(host_buf, "localhost") == 0) {
-            addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-        } else {
-            if (inet_pton(AF_INET, host_buf, &addr.sin_addr) <= 0) {
-                (void)yaza_net_v1_close_sock(fd);
-                *out_error = (char *)"network connect host address is invalid IPv4";
-                return 0;
-            }
+        int rc = connect(cand, ai->ai_addr, (socklen_t)ai->ai_addrlen);
+        if (rc == 0) {
+            fd = cand;
+            break;
         }
-    } else {
-        addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-    }
-
-    int rc = connect(fd, (struct sockaddr *)&addr, sizeof(addr));
-    if (rc != 0) {
 #if defined(_WIN32)
         const int in_progress = (WSAGetLastError() == WSAEWOULDBLOCK || WSAGetLastError() == WSAEINPROGRESS);
 #else
         const int in_progress = (errno == EINPROGRESS);
 #endif
         if (in_progress) {
-            int pr = yaza_net_v1_poll_one(fd, POLLOUT, effective_timeout);
+            int pr = yaza_net_v1_poll_one(cand, POLLOUT, effective_timeout);
             if (pr <= 0) {
-                (void)yaza_net_v1_close_sock(fd);
-                *out_error = pr == 0 ? (char *)"network connect timed out" : (char *)"network connect poll failed";
-                return 0;
+                if (pr == 0) timed_out = 1;
+                (void)yaza_net_v1_close_sock(cand);
+                continue;
             }
             int sock_err = 0;
             socklen_t err_len = sizeof(sock_err);
-            if (getsockopt(fd, SOL_SOCKET, SO_ERROR, (char *)&sock_err, &err_len) != 0 || sock_err != 0) {
-                (void)yaza_net_v1_close_sock(fd);
-                *out_error = (char *)"network connection refused or unreachable";
-                return 0;
+            if (getsockopt(cand, SOL_SOCKET, SO_ERROR, (char *)&sock_err, &err_len) == 0 && sock_err == 0) {
+                fd = cand;
+                break;
             }
-        } else {
-            (void)yaza_net_v1_close_sock(fd);
-            *out_error = (char *)"network connect failed immediately";
-            return 0;
         }
+        (void)yaza_net_v1_close_sock(cand);
+    }
+    freeaddrinfo(res);
+    if (fd == YAZA_NET_INVALID_SOCKET) {
+        *out_error = (char *)(timed_out ? "network connect timed out" : "network connection refused or unreachable");
+        return 0;
     }
 
     yaza_net_v1_lock();
-    uint32_t chosen = YAZA_NET_V1_MAX_HANDLES;
-    for (uint32_t i = 0; i < YAZA_NET_V1_MAX_HANDLES; i++) {
-        if (yaza_net_v1_slots[i].kind == YAZA_NET_V1_KIND_FREE) {
-            chosen = i;
-            break;
-        }
-    }
+    uint32_t chosen = yaza_net_v1_alloc_slot_locked();
     if (chosen >= YAZA_NET_V1_MAX_HANDLES) {
         yaza_net_v1_unlock();
         (void)yaza_net_v1_close_sock(fd);
@@ -7401,7 +7501,7 @@ int32_t yaza_net_v1_connect(const YazaTextV1 *host, int64_t port, int64_t timeou
     slot->descriptor = fd;
     slot->kind = YAZA_NET_V1_KIND_CONNECTION;
     slot->generation = gen;
-    *out_handle = (int64_t)((gen << 8) | (uint64_t)chosen);
+    *out_handle = yaza_net_v1_encode_handle(chosen, gen);
     yaza_net_v1_unlock();
     return 1;
 }
@@ -7420,54 +7520,61 @@ int32_t yaza_net_v1_accept(int64_t listener, int64_t timeout_ms, int64_t *out_ha
         return 0;
     }
 
-    if (timeout_ms >= 0) {
-        int poll_timeout = timeout_ms > 60000 ? 60000 : (int)timeout_ms;
-        int pr = yaza_net_v1_poll_one(server_fd, POLLIN, poll_timeout);
+    yaza_net_sock_t client_fd = YAZA_NET_INVALID_SOCKET;
+    int64_t eff_ms = timeout_ms < 0 ? -1 : (timeout_ms > 60000 ? 60000 : timeout_ms);
+    int64_t deadline = eff_ms > 0 ? (yaza_rt_v1_monotonic_ms() + eff_ms) : 0;
+
+    for (;;) {
+        struct sockaddr_storage client_addr;
+        socklen_t client_len = sizeof(client_addr);
+        client_fd = accept(server_fd, (struct sockaddr *)&client_addr, &client_len);
+        if (client_fd != YAZA_NET_INVALID_SOCKET) break;
+        if (yaza_net_v1_last_eintr()) continue;
+        if (!yaza_net_v1_last_wouldblock()) {
+            yaza_net_v1_release(index);
+            *out_error = (char *)"network accept failed";
+            return 0;
+        }
+        int poll_ms = -1;
+        if (eff_ms == 0) {
+            yaza_net_v1_release(index);
+            *out_error = (char *)"network accept timed out";
+            return 0;
+        }
+        if (eff_ms > 0) {
+            int64_t rem = deadline - yaza_rt_v1_monotonic_ms();
+            if (rem <= 0) {
+                yaza_net_v1_release(index);
+                *out_error = (char *)"network accept timed out";
+                return 0;
+            }
+            poll_ms = (int)rem;
+        }
+        int pr = yaza_net_v1_poll_one(server_fd, POLLIN, poll_ms);
         if (pr == 0) {
             yaza_net_v1_release(index);
             *out_error = (char *)"network accept timed out";
             return 0;
         }
-        if (pr < 0) {
+        if (pr < 0 && !yaza_net_v1_last_eintr()) {
             yaza_net_v1_release(index);
-            if (yaza_net_v1_last_eintr()) {
-                *out_error = (char *)"network accept interrupted";
-            } else {
-                *out_error = (char *)"network accept poll failed";
-            }
+            *out_error = (char *)"network accept poll failed";
             return 0;
         }
     }
-
-    struct sockaddr_in client_addr;
-    socklen_t client_len = sizeof(client_addr);
-    yaza_net_sock_t client_fd = accept(server_fd, (struct sockaddr *)&client_addr, &client_len);
     yaza_net_v1_release(index);
-    if (client_fd == YAZA_NET_INVALID_SOCKET) {
-        if (yaza_net_v1_last_wouldblock()) {
-            *out_error = (char *)"network accept timed out";
-        } else {
-            *out_error = (char *)"network accept failed";
-        }
-        return 0;
-    }
     yaza_net_v1_set_cloexec(client_fd);
 
     int opt = 1;
     (void)setsockopt(client_fd, IPPROTO_TCP, TCP_NODELAY, (const char *)&opt, sizeof(opt));
+    (void)setsockopt(client_fd, SOL_SOCKET, SO_KEEPALIVE, (const char *)&opt, sizeof(opt));
 #if defined(SO_NOSIGPIPE)
     (void)setsockopt(client_fd, SOL_SOCKET, SO_NOSIGPIPE, (const char *)&opt, sizeof(opt));
 #endif
     yaza_net_v1_set_nonblocking(client_fd);
 
     yaza_net_v1_lock();
-    uint32_t chosen = YAZA_NET_V1_MAX_HANDLES;
-    for (uint32_t i = 0; i < YAZA_NET_V1_MAX_HANDLES; i++) {
-        if (yaza_net_v1_slots[i].kind == YAZA_NET_V1_KIND_FREE) {
-            chosen = i;
-            break;
-        }
-    }
+    uint32_t chosen = yaza_net_v1_alloc_slot_locked();
     if (chosen >= YAZA_NET_V1_MAX_HANDLES) {
         yaza_net_v1_unlock();
         (void)yaza_net_v1_close_sock(client_fd);
@@ -7480,7 +7587,7 @@ int32_t yaza_net_v1_accept(int64_t listener, int64_t timeout_ms, int64_t *out_ha
     client_slot->descriptor = client_fd;
     client_slot->kind = YAZA_NET_V1_KIND_CONNECTION;
     client_slot->generation = gen;
-    *out_handle = (int64_t)((gen << 8) | (uint64_t)chosen);
+    *out_handle = yaza_net_v1_encode_handle(chosen, gen);
     yaza_net_v1_unlock();
     return 1;
 }
@@ -7508,7 +7615,7 @@ int32_t yaza_net_v1_read(int64_t connection, int64_t max_bytes, int64_t timeout_
         max_bytes = (int64_t)YAZA_NET_V1_MAX_TRANSFER_BYTES;
     }
 
-    unsigned char stack_buf[65536];
+    unsigned char stack_buf[16384];
     unsigned char *temp_buf = stack_buf;
     if ((uint64_t)max_bytes > sizeof(stack_buf)) {
         temp_buf = (unsigned char *)malloc((size_t)max_bytes);
@@ -7521,21 +7628,43 @@ int32_t yaza_net_v1_read(int64_t connection, int64_t max_bytes, int64_t timeout_
 
     yaza_net_v1_lock();
     void *tls_ssl = yaza_net_v1_slots[index].tls_ssl;
+    pthread_mutex_t *tls_io_mutex = yaza_net_v1_slots[index].tls_io_mutex;
     yaza_net_v1_unlock();
+
+    int64_t eff_ms = timeout_ms < 0 ? -1 : (timeout_ms > 60000 ? 60000 : timeout_ms);
+    int64_t deadline = eff_ms > 0 ? (yaza_rt_v1_monotonic_ms() + eff_ms) : 0;
 
     ssize_t bytes_read = -1;
     if (tls_ssl != NULL && yaza_net_tls_v1.ready) {
         int read_cap = max_bytes > (int64_t)INT_MAX ? INT_MAX : (int)max_bytes;
         for (;;) {
+            if (tls_io_mutex != NULL) (void)pthread_mutex_lock(tls_io_mutex);
             int n = yaza_net_tls_v1.SSL_read(tls_ssl, temp_buf, read_cap);
+            int ssl_err = (n >= 0) ? 0 : yaza_net_tls_v1.SSL_get_error(tls_ssl, n);
+            if (tls_io_mutex != NULL) (void)pthread_mutex_unlock(tls_io_mutex);
             if (n >= 0) {
                 bytes_read = (ssize_t)n;
                 break;
             }
-            int ssl_err = yaza_net_tls_v1.SSL_get_error(tls_ssl, n);
             if (ssl_err == YAZA_SSL_ERROR_WANT_READ || ssl_err == YAZA_SSL_ERROR_WANT_WRITE) {
+                if (eff_ms == 0) {
+                    if (temp_buf != stack_buf) free(temp_buf);
+                    yaza_net_v1_release(index);
+                    *out_error = (char *)"network read timed out";
+                    return 0;
+                }
+                int poll_timeout = -1;
+                if (eff_ms > 0) {
+                    int64_t rem = deadline - yaza_rt_v1_monotonic_ms();
+                    if (rem <= 0) {
+                        if (temp_buf != stack_buf) free(temp_buf);
+                        yaza_net_v1_release(index);
+                        *out_error = (char *)"network read timed out";
+                        return 0;
+                    }
+                    poll_timeout = (int)rem;
+                }
                 short ev = (ssl_err == YAZA_SSL_ERROR_WANT_READ) ? POLLIN : POLLOUT;
-                int poll_timeout = timeout_ms < 0 ? -1 : (timeout_ms > 60000 ? 60000 : (int)timeout_ms);
                 int pr = yaza_net_v1_poll_one(fd, ev, poll_timeout);
                 if (pr == 0) {
                     if (temp_buf != stack_buf) free(temp_buf);
@@ -7558,23 +7687,6 @@ int32_t yaza_net_v1_read(int64_t connection, int64_t max_bytes, int64_t timeout_
         }
     } else {
         for (;;) {
-            if (timeout_ms >= 0) {
-                int poll_timeout = timeout_ms > 60000 ? 60000 : (int)timeout_ms;
-                int pr = yaza_net_v1_poll_one(fd, POLLIN, poll_timeout);
-                if (pr == 0) {
-                    if (temp_buf != stack_buf) free(temp_buf);
-                    yaza_net_v1_release(index);
-                    *out_error = (char *)"network read timed out";
-                    return 0;
-                }
-                if (pr < 0) {
-                    if (yaza_net_v1_last_eintr()) continue;
-                    if (temp_buf != stack_buf) free(temp_buf);
-                    yaza_net_v1_release(index);
-                    *out_error = (char *)"network read poll failed";
-                    return 0;
-                }
-            }
 #if defined(_WIN32)
             bytes_read = (ssize_t)recv(fd, (char *)temp_buf, (int)max_bytes, 0);
 #else
@@ -7583,13 +7695,34 @@ int32_t yaza_net_v1_read(int64_t connection, int64_t max_bytes, int64_t timeout_
             if (bytes_read >= 0) break;
             if (yaza_net_v1_last_eintr()) continue;
             if (yaza_net_v1_last_wouldblock()) {
-                if (timeout_ms < 0) {
-                    int pr = yaza_net_v1_poll_one(fd, POLLIN, -1);
-                    if (pr > 0 || (pr < 0 && yaza_net_v1_last_eintr())) continue;
+                if (eff_ms == 0) {
+                    if (temp_buf != stack_buf) free(temp_buf);
+                    yaza_net_v1_release(index);
+                    *out_error = (char *)"network read timed out";
+                    return 0;
                 }
+                int poll_timeout = -1;
+                if (eff_ms > 0) {
+                    int64_t rem = deadline - yaza_rt_v1_monotonic_ms();
+                    if (rem <= 0) {
+                        if (temp_buf != stack_buf) free(temp_buf);
+                        yaza_net_v1_release(index);
+                        *out_error = (char *)"network read timed out";
+                        return 0;
+                    }
+                    poll_timeout = (int)rem;
+                }
+                int pr = yaza_net_v1_poll_one(fd, POLLIN, poll_timeout);
+                if (pr == 0) {
+                    if (temp_buf != stack_buf) free(temp_buf);
+                    yaza_net_v1_release(index);
+                    *out_error = (char *)"network read timed out";
+                    return 0;
+                }
+                if (pr > 0 || (pr < 0 && yaza_net_v1_last_eintr())) continue;
                 if (temp_buf != stack_buf) free(temp_buf);
                 yaza_net_v1_release(index);
-                *out_error = (char *)"network read timed out";
+                *out_error = (char *)"network read poll failed";
                 return 0;
             }
             if (temp_buf != stack_buf) free(temp_buf);
@@ -7648,7 +7781,11 @@ int32_t yaza_net_v1_write(int64_t connection, const YazaBytesV1 *bytes, int64_t 
 
     yaza_net_v1_lock();
     void *tls_ssl = yaza_net_v1_slots[index].tls_ssl;
+    pthread_mutex_t *tls_io_mutex = yaza_net_v1_slots[index].tls_io_mutex;
     yaza_net_v1_unlock();
+
+    int64_t eff_ms = timeout_ms < 0 ? -1 : (timeout_ms > 60000 ? 60000 : timeout_ms);
+    int64_t deadline = eff_ms > 0 ? (yaza_rt_v1_monotonic_ms() + eff_ms) : 0;
 
     size_t total_written = 0;
     const size_t total_to_write = (size_t)bytes->length;
@@ -7658,15 +7795,33 @@ int32_t yaza_net_v1_write(int64_t connection, const YazaBytesV1 *bytes, int64_t 
         if (chunk > (size_t)INT_MAX) chunk = (size_t)INT_MAX;
 
         if (tls_ssl != NULL && yaza_net_tls_v1.ready) {
+            if (tls_io_mutex != NULL) (void)pthread_mutex_lock(tls_io_mutex);
             int n = yaza_net_tls_v1.SSL_write(tls_ssl, bytes->data + total_written, (int)chunk);
+            int ssl_err = (n > 0) ? 0 : yaza_net_tls_v1.SSL_get_error(tls_ssl, n);
+            if (tls_io_mutex != NULL) (void)pthread_mutex_unlock(tls_io_mutex);
             if (n > 0) {
                 total_written += (size_t)n;
                 continue;
             }
-            int ssl_err = yaza_net_tls_v1.SSL_get_error(tls_ssl, n);
             if (ssl_err == YAZA_SSL_ERROR_WANT_READ || ssl_err == YAZA_SSL_ERROR_WANT_WRITE) {
+                if (eff_ms == 0) {
+                    yaza_net_v1_release(index);
+                    *out_error = (char *)"network write timed out";
+                    *out_written = (int64_t)total_written;
+                    return 0;
+                }
+                int poll_timeout = -1;
+                if (eff_ms > 0) {
+                    int64_t rem = deadline - yaza_rt_v1_monotonic_ms();
+                    if (rem <= 0) {
+                        yaza_net_v1_release(index);
+                        *out_error = (char *)"network write timed out";
+                        *out_written = (int64_t)total_written;
+                        return 0;
+                    }
+                    poll_timeout = (int)rem;
+                }
                 short ev = (ssl_err == YAZA_SSL_ERROR_WANT_READ) ? POLLIN : POLLOUT;
-                int poll_timeout = timeout_ms < 0 ? -1 : (timeout_ms > 60000 ? 60000 : (int)timeout_ms);
                 int pr = yaza_net_v1_poll_one(fd, ev, poll_timeout);
                 if (pr == 0) {
                     yaza_net_v1_release(index);
@@ -7688,24 +7843,6 @@ int32_t yaza_net_v1_write(int64_t connection, const YazaBytesV1 *bytes, int64_t 
             return 0;
         }
 
-        if (timeout_ms >= 0) {
-            int poll_timeout = timeout_ms > 60000 ? 60000 : (int)timeout_ms;
-            int pr = yaza_net_v1_poll_one(fd, POLLOUT, poll_timeout);
-            if (pr == 0) {
-                yaza_net_v1_release(index);
-                *out_error = (char *)"network write timed out";
-                *out_written = (int64_t)total_written;
-                return 0;
-            }
-            if (pr < 0) {
-                if (yaza_net_v1_last_eintr()) continue;
-                yaza_net_v1_release(index);
-                *out_error = (char *)"network write poll failed";
-                *out_written = (int64_t)total_written;
-                return 0;
-            }
-        }
-
 #if defined(_WIN32)
         ssize_t n = (ssize_t)send(fd, (const char *)(bytes->data + total_written), (int)chunk, MSG_NOSIGNAL);
 #else
@@ -7714,12 +7851,35 @@ int32_t yaza_net_v1_write(int64_t connection, const YazaBytesV1 *bytes, int64_t 
         if (n < 0) {
             if (yaza_net_v1_last_eintr()) continue;
             if (yaza_net_v1_last_wouldblock()) {
-                if (timeout_ms < 0) {
-                    int pr = yaza_net_v1_poll_one(fd, POLLOUT, -1);
-                    if (pr > 0 || (pr < 0 && yaza_net_v1_last_eintr())) continue;
-                } else {
-                    continue;
+                if (eff_ms == 0) {
+                    yaza_net_v1_release(index);
+                    *out_error = (char *)"network write timed out";
+                    *out_written = (int64_t)total_written;
+                    return 0;
                 }
+                int poll_timeout = -1;
+                if (eff_ms > 0) {
+                    int64_t rem = deadline - yaza_rt_v1_monotonic_ms();
+                    if (rem <= 0) {
+                        yaza_net_v1_release(index);
+                        *out_error = (char *)"network write timed out";
+                        *out_written = (int64_t)total_written;
+                        return 0;
+                    }
+                    poll_timeout = (int)rem;
+                }
+                int pr = yaza_net_v1_poll_one(fd, POLLOUT, poll_timeout);
+                if (pr == 0) {
+                    yaza_net_v1_release(index);
+                    *out_error = (char *)"network write timed out";
+                    *out_written = (int64_t)total_written;
+                    return 0;
+                }
+                if (pr > 0 || (pr < 0 && yaza_net_v1_last_eintr())) continue;
+                yaza_net_v1_release(index);
+                *out_error = (char *)"network write poll failed";
+                *out_written = (int64_t)total_written;
+                return 0;
             }
             yaza_net_v1_release(index);
             *out_error = (char *)"network write failed";
@@ -7744,15 +7904,16 @@ int32_t yaza_net_v1_close(int64_t handle, char **out_error) {
     if (out_error == NULL) return 0;
     *out_error = (char *)"invalid network close arguments";
     if (handle <= 0) return 0;
-    const uint64_t token = (uint64_t)handle;
-    const uint32_t index = (uint32_t)(token & 0xffU);
-    const uint64_t generation = token >> 8;
-    if (index >= YAZA_NET_V1_MAX_HANDLES) {
+    uint32_t index = 0;
+    uint64_t generation = 0;
+    yaza_net_v1_decode_handle(handle, &index, &generation);
+
+    yaza_net_v1_lock();
+    if (yaza_net_v1_slots == NULL || index >= yaza_net_v1_slots_cap) {
+        yaza_net_v1_unlock();
         *out_error = (char *)"invalid network handle";
         return 0;
     }
-
-    yaza_net_v1_lock();
     YazaNetV1Slot *slot = &yaza_net_v1_slots[index];
     if (slot->kind == YAZA_NET_V1_KIND_FREE || slot->closing || slot->generation != generation ||
         slot->descriptor == YAZA_NET_INVALID_SOCKET) {
@@ -7770,10 +7931,11 @@ int32_t yaza_net_v1_close(int64_t handle, char **out_error) {
     }
     void *tls_ssl_to_free = slot->tls_ssl;
     void *tls_ctx_to_free = slot->tls_ctx;
+    pthread_mutex_t *tls_mutex_to_free = slot->tls_io_mutex;
     yaza_net_v1_reset_slot_locked(slot);
     yaza_net_v1_unlock();
 
-    yaza_net_v1_tls_cleanup(tls_ssl_to_free, tls_ctx_to_free);
+    yaza_net_v1_tls_cleanup(tls_ssl_to_free, tls_ctx_to_free, tls_mutex_to_free);
     if (yaza_net_v1_close_sock(fd) != 0) {
         *out_error = (char *)"network close reported operating-system error";
         return 0;
@@ -7842,15 +8004,16 @@ int32_t yaza_net_v1_pair_create(int64_t *out_handle, char **out_error) {
     }
 
     yaza_net_v1_lock();
-    uint32_t slot_a = YAZA_NET_V1_MAX_HANDLES;
+    uint32_t slot_a = yaza_net_v1_alloc_slot_locked();
     uint32_t slot_b = YAZA_NET_V1_MAX_HANDLES;
-    for (uint32_t i = 0; i < YAZA_NET_V1_MAX_HANDLES; i++) {
-        if (yaza_net_v1_slots[i].kind == YAZA_NET_V1_KIND_FREE) {
-            if (slot_a == YAZA_NET_V1_MAX_HANDLES) slot_a = i;
-            else if (slot_b == YAZA_NET_V1_MAX_HANDLES) { slot_b = i; break; }
+    if (slot_a < YAZA_NET_V1_MAX_HANDLES) {
+        yaza_net_v1_slots[slot_a].kind = YAZA_NET_V1_KIND_CONNECTION; /* reserve before 2nd alloc */
+        slot_b = yaza_net_v1_alloc_slot_locked();
+        if (slot_b >= YAZA_NET_V1_MAX_HANDLES) {
+            yaza_net_v1_slots[slot_a].kind = YAZA_NET_V1_KIND_FREE;
         }
     }
-    if (slot_a == YAZA_NET_V1_MAX_HANDLES || slot_b == YAZA_NET_V1_MAX_HANDLES) {
+    if (slot_a >= YAZA_NET_V1_MAX_HANDLES || slot_b >= YAZA_NET_V1_MAX_HANDLES) {
         yaza_net_v1_unlock();
         (void)yaza_net_v1_close_sock(fds[0]);
         (void)yaza_net_v1_close_sock(fds[1]);
@@ -7877,7 +8040,7 @@ int32_t yaza_net_v1_pair_create(int64_t *out_handle, char **out_error) {
     sb->peer_slot = slot_a;
     sb->peer_generation = gen_a;
 
-    *out_handle = (int64_t)((gen_a << 8) | (uint64_t)slot_a);
+    *out_handle = yaza_net_v1_encode_handle(slot_a, gen_a);
     yaza_net_v1_unlock();
     return 1;
 }
@@ -7893,25 +8056,88 @@ int32_t yaza_net_v1_pair_peer(int64_t handle, int64_t *out_peer_handle, char **o
         *out_error = (char *)"invalid network handle";
         return 0;
     }
-    const uint64_t token = (uint64_t)handle;
-    const uint32_t index = (uint32_t)(token & 0xffU);
-    const uint64_t generation = token >> 8;
-    if (index >= YAZA_NET_V1_MAX_HANDLES) {
+    uint32_t index = 0;
+    uint64_t generation = 0;
+    yaza_net_v1_decode_handle(handle, &index, &generation);
+
+    yaza_net_v1_lock();
+    if (yaza_net_v1_slots == NULL || index >= yaza_net_v1_slots_cap) {
+        yaza_net_v1_unlock();
         *out_error = (char *)"invalid network handle";
         return 0;
     }
-
-    yaza_net_v1_lock();
     YazaNetV1Slot *slot = &yaza_net_v1_slots[index];
     if (slot->kind != YAZA_NET_V1_KIND_CONNECTION || slot->closing || slot->generation != generation ||
         slot->descriptor == YAZA_NET_INVALID_SOCKET ||
-        slot->peer_slot >= YAZA_NET_V1_MAX_HANDLES || slot->peer_generation == 0) {
+        slot->peer_slot >= yaza_net_v1_slots_cap || slot->peer_generation == 0) {
         yaza_net_v1_unlock();
         *out_error = (char *)"invalid or closed network handle";
         return 0;
     }
-    *out_peer_handle = (int64_t)((slot->peer_generation << 8) | (uint64_t)slot->peer_slot);
+    *out_peer_handle = yaza_net_v1_encode_handle(slot->peer_slot, slot->peer_generation);
     yaza_net_v1_unlock();
+    return 1;
+}
+
+int32_t yaza_net_v1_peer_ip_bytes(int64_t connection, YazaBytesV1 *out_bytes, char **out_error) {
+    if (out_error == NULL || out_bytes == NULL) return 0;
+    out_bytes->data = NULL;
+    out_bytes->length = 0;
+    *out_error = NULL;
+    uint32_t index = 0;
+    yaza_net_sock_t fd = YAZA_NET_INVALID_SOCKET;
+    if (!yaza_net_v1_acquire(connection, YAZA_NET_V1_KIND_CONNECTION, "invalid or closed network connection",
+                             &index, &fd, out_error)) {
+        return 0;
+    }
+    yaza_net_v1_lock();
+    const uint32_t peer_slot = yaza_net_v1_slots[index].peer_slot;
+    const uint64_t peer_gen = yaza_net_v1_slots[index].peer_generation;
+    yaza_net_v1_unlock();
+    char buf[64];
+    buf[0] = '\0';
+    if (peer_slot < YAZA_NET_V1_MAX_HANDLES && peer_gen != 0) {
+        yaza_net_v1_release(index);
+        snprintf(buf, sizeof(buf), "127.0.0.1");
+    } else {
+        struct sockaddr_storage addr;
+        socklen_t addr_len = sizeof(addr);
+        memset(&addr, 0, sizeof(addr));
+        int rc = getpeername(fd, (struct sockaddr *)&addr, &addr_len);
+        yaza_net_v1_release(index);
+        if (rc != 0) {
+            *out_error = (char *)"network peer lookup failed";
+            return 0;
+        }
+        if (addr.ss_family == AF_UNIX) {
+            snprintf(buf, sizeof(buf), "127.0.0.1");
+        } else if (addr.ss_family == AF_INET) {
+            const struct sockaddr_in *in4 = (const struct sockaddr_in *)&addr;
+            if (inet_ntop(AF_INET, &in4->sin_addr, buf, sizeof(buf)) == NULL) buf[0] = '\0';
+        } else if (addr.ss_family == AF_INET6) {
+            const struct sockaddr_in6 *in6 = (const struct sockaddr_in6 *)&addr;
+            if (IN6_IS_ADDR_V4MAPPED(&in6->sin6_addr)) {
+                struct in_addr mapped;
+                memcpy(&mapped, &in6->sin6_addr.s6_addr[12], 4);
+                if (inet_ntop(AF_INET, &mapped, buf, sizeof(buf)) == NULL) buf[0] = '\0';
+            } else {
+                if (inet_ntop(AF_INET6, &in6->sin6_addr, buf, sizeof(buf)) == NULL) buf[0] = '\0';
+            }
+        }
+    }
+    size_t len = strlen(buf);
+    if (len == 0) {
+        *out_error = (char *)"network peer address unknown";
+        return 0;
+    }
+    unsigned char *mem = (unsigned char *)yaza_rt_v1_try_alloc((uint64_t)len);
+    if (mem == NULL) {
+        *out_error = (char *)"network peer IP allocation exceeded active arena";
+        return 0;
+    }
+    memcpy(mem, buf, len);
+    out_bytes->data = mem;
+    out_bytes->length = (uint64_t)len;
     return 1;
 }
 
@@ -8150,18 +8376,33 @@ int32_t yaza_net_v1_tls_client_with_ca(int64_t connection, const YazaTextV1 *hos
     }
     yaza_net_tls_v1.X509_free(peer_cert);
 
-    yaza_net_v1_lock();
-    YazaNetV1Slot *slot = &yaza_net_v1_slots[index];
-    if (slot->closing) {
-        yaza_net_v1_unlock();
+    pthread_mutex_t *tls_io_mutex = (pthread_mutex_t *)malloc(sizeof(pthread_mutex_t));
+    if (tls_io_mutex == NULL || pthread_mutex_init(tls_io_mutex, NULL) != 0) {
+        free(tls_io_mutex);
         yaza_net_tls_v1.SSL_free(ssl);
         yaza_net_tls_v1.SSL_CTX_free(ctx);
         yaza_net_v1_release(index);
-        *out_error = (char *)"network connection closed during TLS handshake";
+        *out_error = (char *)"TLS synchronization mutex initialization failed";
+        return 0;
+    }
+
+    yaza_net_v1_lock();
+    YazaNetV1Slot *slot = &yaza_net_v1_slots[index];
+    if (slot->closing || slot->tls_ssl != NULL) {
+        int was_closing = slot->closing;
+        yaza_net_v1_unlock();
+        (void)pthread_mutex_destroy(tls_io_mutex);
+        free(tls_io_mutex);
+        yaza_net_tls_v1.SSL_free(ssl);
+        yaza_net_tls_v1.SSL_CTX_free(ctx);
+        yaza_net_v1_release(index);
+        *out_error = (char *)(was_closing ? "network connection closed during TLS handshake"
+                                          : "TLS is already active on this connection");
         return 0;
     }
     slot->tls_ssl = ssl;
     slot->tls_ctx = ctx;
+    slot->tls_io_mutex = tls_io_mutex;
     yaza_net_v1_unlock();
     yaza_net_v1_release(index);
     return 1;
@@ -8613,7 +8854,11 @@ int32_t yaza_rt_v1_thread_spawn(YazaThreadEntryV1 entry, void *context, YazaThre
     if (thread == NULL) return ENOMEM;
     thread->entry = entry;
     thread->context = context;
-    const int status = pthread_create(&thread->native_thread, NULL, yaza_rt_v1_thread_entry, thread);
+    pthread_attr_t attr;
+    const int has_attr = (pthread_attr_init(&attr) == 0);
+    if (has_attr) (void)pthread_attr_setstacksize(&attr, 2U * 1024U * 1024U);
+    const int status = pthread_create(&thread->native_thread, has_attr ? &attr : NULL, yaza_rt_v1_thread_entry, thread);
+    if (has_attr) (void)pthread_attr_destroy(&attr);
     if (status != 0) {
         free(thread);
         return status;
@@ -8791,6 +9036,10 @@ int32_t yaza_rt_v1_yield(void) {
     return 1;
 }
 
+#define YAZA_RT_MAGIC_MUTEX 0x594d5458U
+#define YAZA_RT_MAGIC_ATOMIC 0x5941544dU
+#define YAZA_RT_MAGIC_CHANNEL 0x5943484eU
+
 struct YazaTaskV1 {
     pthread_t thread;
     pthread_mutex_t join_mutex;
@@ -8806,16 +9055,19 @@ struct YazaTaskV1 {
 };
 
 typedef struct YazaRtMutexHandle {
+    uint32_t magic;
     pthread_mutex_t native_mutex;
     struct YazaRtMutexHandle *next;
 } YazaRtMutexHandle;
 
 typedef struct YazaRtAtomicHandle {
+    uint32_t magic;
     _Atomic int64_t value;
     struct YazaRtAtomicHandle *next;
 } YazaRtAtomicHandle;
 
 typedef struct YazaRtChannelHandle {
+    uint32_t magic;
     pthread_mutex_t lock;
     pthread_cond_t not_empty;
     pthread_cond_t not_full;
@@ -8913,8 +9165,27 @@ YazaTaskV1 *yaza_rt_v1_task_spawn(YazaTaskThunkV1 thunk, void *context, uint64_t
     task->result_has_pointers = result_has_pointers;
     task->started = 1;
 
-    const int status = pthread_create(&task->thread, NULL, yaza_rt_v1_task_worker_entry, task);
+    pthread_attr_t attr;
+    const int has_attr = (pthread_attr_init(&attr) == 0);
+    if (has_attr) (void)pthread_attr_setstacksize(&attr, 2U * 1024U * 1024U);
+    pthread_mutex_lock(&yaza_rt_v1_async_registry_lock);
+    task->registry_next = yaza_rt_v1_task_registry_head;
+    yaza_rt_v1_task_registry_head = task;
+    pthread_mutex_unlock(&yaza_rt_v1_async_registry_lock);
+
+    const int status = pthread_create(&task->thread, has_attr ? &attr : NULL, yaza_rt_v1_task_worker_entry, task);
+    if (has_attr) (void)pthread_attr_destroy(&attr);
     if (status != 0) {
+        pthread_mutex_lock(&yaza_rt_v1_async_registry_lock);
+        struct YazaTaskV1 **link = &yaza_rt_v1_task_registry_head;
+        while (*link != NULL) {
+            if (*link == task) {
+                *link = task->registry_next;
+                break;
+            }
+            link = &(*link)->registry_next;
+        }
+        pthread_mutex_unlock(&yaza_rt_v1_async_registry_lock);
         (void)pthread_mutex_destroy(&task->join_mutex);
         free(task->result_buffer);
         free(context);
@@ -8922,11 +9193,6 @@ YazaTaskV1 *yaza_rt_v1_task_spawn(YazaTaskThunkV1 thunk, void *context, uint64_t
         yaza_rt_v1_fail("failed to spawn worker thread for task");
         return NULL;
     }
-
-    pthread_mutex_lock(&yaza_rt_v1_async_registry_lock);
-    task->registry_next = yaza_rt_v1_task_registry_head;
-    yaza_rt_v1_task_registry_head = task;
-    pthread_mutex_unlock(&yaza_rt_v1_async_registry_lock);
     return task;
 }
 
@@ -8953,7 +9219,28 @@ void yaza_rt_v1_task_await(YazaTaskV1 *task, void *out_result, uint64_t result_s
         const uint64_t copy_bytes = result_size < task->result_size ? result_size : task->result_size;
         memcpy(out_result, task->result_buffer, (size_t)copy_bytes);
     }
+    const int reclaim_now = !task->result_has_pointers;
     pthread_mutex_unlock(&task->join_mutex);
+
+    if (reclaim_now) {
+        pthread_mutex_lock(&yaza_rt_v1_async_registry_lock);
+        struct YazaTaskV1 **link = &yaza_rt_v1_task_registry_head;
+        int unlinked = 0;
+        while (*link != NULL) {
+            if (*link == task) {
+                *link = task->registry_next;
+                unlinked = 1;
+                break;
+            }
+            link = &(*link)->registry_next;
+        }
+        pthread_mutex_unlock(&yaza_rt_v1_async_registry_lock);
+        if (unlinked) {
+            free(task->result_buffer);
+            (void)pthread_mutex_destroy(&task->join_mutex);
+            free(task);
+        }
+    }
 }
 
 int64_t yaza_rt_v1_mutex_handle_create(void) {
@@ -8968,6 +9255,7 @@ int64_t yaza_rt_v1_mutex_handle_create(void) {
         yaza_rt_v1_fail("failed to initialize Mutex");
         return 0;
     }
+    handle->magic = YAZA_RT_MAGIC_MUTEX;
     pthread_mutex_lock(&yaza_rt_v1_async_registry_lock);
     handle->next = yaza_rt_v1_mutex_registry_head;
     yaza_rt_v1_mutex_registry_head = handle;
@@ -8978,12 +9266,14 @@ int64_t yaza_rt_v1_mutex_handle_create(void) {
 int32_t yaza_rt_v1_mutex_handle_lock(int64_t handle_val) {
     if (handle_val == 0) return 0;
     YazaRtMutexHandle *handle = (YazaRtMutexHandle *)(intptr_t)handle_val;
+    if (handle->magic != YAZA_RT_MAGIC_MUTEX) return 0;
     return pthread_mutex_lock(&handle->native_mutex) == 0 ? 1 : 0;
 }
 
 int32_t yaza_rt_v1_mutex_handle_unlock(int64_t handle_val) {
     if (handle_val == 0) return 0;
     YazaRtMutexHandle *handle = (YazaRtMutexHandle *)(intptr_t)handle_val;
+    if (handle->magic != YAZA_RT_MAGIC_MUTEX) return 0;
     return pthread_mutex_unlock(&handle->native_mutex) == 0 ? 1 : 0;
 }
 
@@ -9003,6 +9293,7 @@ int32_t yaza_rt_v1_mutex_handle_destroy(int64_t handle_val) {
     }
     pthread_mutex_unlock(&yaza_rt_v1_async_registry_lock);
     if (!found) return 0;
+    target->magic = 0;
     (void)pthread_mutex_destroy(&target->native_mutex);
     free(target);
     return 1;
@@ -9015,6 +9306,7 @@ int64_t yaza_rt_v1_atomic_handle_create(int64_t initial) {
         yaza_rt_v1_fail("out of memory creating AtomicNumber");
         return 0;
     }
+    handle->magic = YAZA_RT_MAGIC_ATOMIC;
     atomic_init(&handle->value, initial);
     pthread_mutex_lock(&yaza_rt_v1_async_registry_lock);
     handle->next = yaza_rt_v1_atomic_registry_head;
@@ -9026,12 +9318,14 @@ int64_t yaza_rt_v1_atomic_handle_create(int64_t initial) {
 int64_t yaza_rt_v1_atomic_handle_load(int64_t handle_val) {
     if (handle_val == 0) return 0;
     YazaRtAtomicHandle *handle = (YazaRtAtomicHandle *)(intptr_t)handle_val;
+    if (handle->magic != YAZA_RT_MAGIC_ATOMIC) return 0;
     return atomic_load_explicit(&handle->value, memory_order_seq_cst);
 }
 
 int32_t yaza_rt_v1_atomic_handle_store(int64_t handle_val, int64_t value) {
     if (handle_val == 0) return 0;
     YazaRtAtomicHandle *handle = (YazaRtAtomicHandle *)(intptr_t)handle_val;
+    if (handle->magic != YAZA_RT_MAGIC_ATOMIC) return 0;
     atomic_store_explicit(&handle->value, value, memory_order_seq_cst);
     return 1;
 }
@@ -9039,8 +9333,30 @@ int32_t yaza_rt_v1_atomic_handle_store(int64_t handle_val, int64_t value) {
 int64_t yaza_rt_v1_atomic_handle_add(int64_t handle_val, int64_t delta) {
     if (handle_val == 0) return 0;
     YazaRtAtomicHandle *handle = (YazaRtAtomicHandle *)(intptr_t)handle_val;
+    if (handle->magic != YAZA_RT_MAGIC_ATOMIC) return 0;
     const uint64_t prev = (uint64_t)atomic_fetch_add_explicit(&handle->value, delta, memory_order_seq_cst);
     return (int64_t)(prev + (uint64_t)delta);
+}
+
+int32_t yaza_rt_v1_atomic_handle_destroy(int64_t handle_val) {
+    if (handle_val == 0) return 0;
+    YazaRtAtomicHandle *target = (YazaRtAtomicHandle *)(intptr_t)handle_val;
+    pthread_mutex_lock(&yaza_rt_v1_async_registry_lock);
+    YazaRtAtomicHandle **link = &yaza_rt_v1_atomic_registry_head;
+    int found = 0;
+    while (*link != NULL) {
+        if (*link == target) {
+            *link = target->next;
+            found = 1;
+            break;
+        }
+        link = &(*link)->next;
+    }
+    pthread_mutex_unlock(&yaza_rt_v1_async_registry_lock);
+    if (!found) return 0;
+    target->magic = 0;
+    free(target);
+    return 1;
 }
 
 int64_t yaza_rt_v1_channel_create(int64_t capacity) {
@@ -9081,6 +9397,7 @@ int64_t yaza_rt_v1_channel_create(int64_t capacity) {
         yaza_rt_v1_fail("failed to initialize AsyncChannel condition");
         return 0;
     }
+    ch->magic = YAZA_RT_MAGIC_CHANNEL;
     ch->capacity = effective_capacity;
     pthread_mutex_lock(&yaza_rt_v1_async_registry_lock);
     ch->next = yaza_rt_v1_channel_registry_head;
@@ -9092,6 +9409,7 @@ int64_t yaza_rt_v1_channel_create(int64_t capacity) {
 int32_t yaza_rt_v1_channel_send(int64_t handle_val, int64_t value) {
     if (handle_val == 0) return 0;
     YazaRtChannelHandle *ch = (YazaRtChannelHandle *)(intptr_t)handle_val;
+    if (ch->magic != YAZA_RT_MAGIC_CHANNEL) return 0;
     pthread_mutex_lock(&ch->lock);
     while (ch->count == ch->capacity && !ch->closed) {
         (void)pthread_cond_wait(&ch->not_full, &ch->lock);
@@ -9111,6 +9429,7 @@ int32_t yaza_rt_v1_channel_send(int64_t handle_val, int64_t value) {
 int32_t yaza_rt_v1_channel_recv(int64_t handle_val, int64_t *out_value) {
     if (handle_val == 0 || out_value == NULL) return 0;
     YazaRtChannelHandle *ch = (YazaRtChannelHandle *)(intptr_t)handle_val;
+    if (ch->magic != YAZA_RT_MAGIC_CHANNEL) return 0;
     pthread_mutex_lock(&ch->lock);
     while (ch->count == 0 && !ch->closed) {
         (void)pthread_cond_wait(&ch->not_empty, &ch->lock);
@@ -9130,6 +9449,7 @@ int32_t yaza_rt_v1_channel_recv(int64_t handle_val, int64_t *out_value) {
 int32_t yaza_rt_v1_channel_close(int64_t handle_val) {
     if (handle_val == 0) return 0;
     YazaRtChannelHandle *ch = (YazaRtChannelHandle *)(intptr_t)handle_val;
+    if (ch->magic != YAZA_RT_MAGIC_CHANNEL) return 0;
     pthread_mutex_lock(&ch->lock);
     ch->closed = 1;
     (void)pthread_cond_broadcast(&ch->not_empty);
@@ -9141,6 +9461,7 @@ int32_t yaza_rt_v1_channel_close(int64_t handle_val) {
 int32_t yaza_rt_v1_channel_is_full(int64_t handle_val) {
     if (handle_val == 0) return 0;
     YazaRtChannelHandle *ch = (YazaRtChannelHandle *)(intptr_t)handle_val;
+    if (ch->magic != YAZA_RT_MAGIC_CHANNEL) return 0;
     pthread_mutex_lock(&ch->lock);
     const int32_t full = ch->count >= ch->capacity ? 1 : 0;
     pthread_mutex_unlock(&ch->lock);
@@ -9150,10 +9471,249 @@ int32_t yaza_rt_v1_channel_is_full(int64_t handle_val) {
 int32_t yaza_rt_v1_channel_is_closed(int64_t handle_val) {
     if (handle_val == 0) return 1;
     YazaRtChannelHandle *ch = (YazaRtChannelHandle *)(intptr_t)handle_val;
+    if (ch->magic != YAZA_RT_MAGIC_CHANNEL) return 1;
     pthread_mutex_lock(&ch->lock);
     const int32_t closed = ch->closed;
     pthread_mutex_unlock(&ch->lock);
     return closed;
+}
+
+int32_t yaza_rt_v1_channel_destroy(int64_t handle_val) {
+    if (handle_val == 0) return 0;
+    YazaRtChannelHandle *target = (YazaRtChannelHandle *)(intptr_t)handle_val;
+    pthread_mutex_lock(&yaza_rt_v1_async_registry_lock);
+    YazaRtChannelHandle **link = &yaza_rt_v1_channel_registry_head;
+    int found = 0;
+    while (*link != NULL) {
+        if (*link == target) {
+            *link = target->next;
+            found = 1;
+            break;
+        }
+        link = &(*link)->next;
+    }
+    pthread_mutex_unlock(&yaza_rt_v1_async_registry_lock);
+    if (!found) return 0;
+    target->magic = 0;
+    (void)pthread_cond_destroy(&target->not_empty);
+    (void)pthread_cond_destroy(&target->not_full);
+    (void)pthread_mutex_destroy(&target->lock);
+    free(target->buffer);
+    free(target);
+    return 1;
+}
+
+#if !defined(_WIN32)
+static void yaza_rt_v1_shutdown_signal_handler(int sig) {
+    (void)sig;
+    atomic_store_explicit(&yaza_rt_v1_shutdown_flag, 1, memory_order_release);
+}
+#endif
+
+int32_t yaza_rt_v1_install_shutdown_signals(void) {
+#if defined(_WIN32)
+    return 1;
+#else
+    struct sigaction sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_handler = yaza_rt_v1_shutdown_signal_handler;
+    sigemptyset(&sa.sa_mask);
+    sa.sa_flags = 0;
+    (void)sigaction(SIGINT, &sa, NULL);
+    (void)sigaction(SIGTERM, &sa, NULL);
+    return 1;
+#endif
+}
+
+int32_t yaza_rt_v1_shutdown_requested(void) {
+    return atomic_load_explicit(&yaza_rt_v1_shutdown_flag, memory_order_acquire) != 0 ? 1 : 0;
+}
+
+/* Thread-safe 16-shard TTL cache (256 entries/shard = 4096 entries total). */
+#define YAZA_TTL_SHARDS_V1 16U
+#define YAZA_TTL_SLOTS_PER_SHARD_V1 256U
+#define YAZA_TTL_MAX_KEY_V1 255U
+#define YAZA_TTL_MAX_VAL_V1 16384U
+#define YAZA_TTL_MAX_MS_V1 604800000LL
+
+typedef struct YazaTtlEntryV1 {
+    int used;
+    char *key;
+    size_t key_len;
+    unsigned char *val;
+    size_t val_len;
+    int64_t expires_ms;
+    int64_t last_access_ms;
+} YazaTtlEntryV1;
+
+typedef struct YazaTtlShardV1 {
+    pthread_mutex_t lock;
+    YazaTtlEntryV1 entries[YAZA_TTL_SLOTS_PER_SHARD_V1];
+} YazaTtlShardV1;
+
+static YazaTtlShardV1 yaza_ttl_shards_v1[YAZA_TTL_SHARDS_V1];
+static pthread_once_t yaza_ttl_once_v1 = PTHREAD_ONCE_INIT;
+
+static void yaza_ttl_init_once_v1(void) {
+    for (uint32_t s = 0; s < YAZA_TTL_SHARDS_V1; s++) {
+        (void)pthread_mutex_init(&yaza_ttl_shards_v1[s].lock, NULL);
+    }
+}
+
+static uint32_t yaza_ttl_shard_index_v1(const unsigned char *key, uint64_t len) {
+    uint32_t h = 2166136261U;
+    for (uint64_t i = 0; i < len; i++) {
+        h ^= key[i];
+        h *= 16777619U;
+    }
+    return h & (YAZA_TTL_SHARDS_V1 - 1U);
+}
+
+YazaTextV1 *yaza_rt_v1_ttl_cache_get(const YazaTextV1 *key) {
+    if (key == NULL || key->data == NULL || key->length == 0 || key->length > YAZA_TTL_MAX_KEY_V1) {
+        return NULL;
+    }
+    (void)pthread_once(&yaza_ttl_once_v1, yaza_ttl_init_once_v1);
+    uint32_t si = yaza_ttl_shard_index_v1(key->data, key->length);
+    YazaTtlShardV1 *shard = &yaza_ttl_shards_v1[si];
+    int64_t now = yaza_rt_v1_monotonic_ms();
+
+    unsigned char local_copy[YAZA_TTL_MAX_VAL_V1 + 1U];
+    size_t found_len = 0;
+    int found = 0;
+
+    pthread_mutex_lock(&shard->lock);
+    for (uint32_t i = 0; i < YAZA_TTL_SLOTS_PER_SHARD_V1; i++) {
+        YazaTtlEntryV1 *e = &shard->entries[i];
+        if (!e->used) continue;
+        if (now >= e->expires_ms) {
+            free(e->key);
+            free(e->val);
+            memset(e, 0, sizeof(*e));
+            continue;
+        }
+        if (e->key_len == (size_t)key->length && memcmp(e->key, key->data, e->key_len) == 0) {
+            found_len = e->val_len;
+            if (found_len <= YAZA_TTL_MAX_VAL_V1) {
+                if (found_len > 0) memcpy(local_copy, e->val, found_len);
+                e->last_access_ms = now;
+                found = 1;
+            }
+            break;
+        }
+    }
+    pthread_mutex_unlock(&shard->lock);
+
+    if (!found) return NULL;
+    return yaza_text_v1_copy_to_arena(yaza_arena_v1_current(), local_copy, (uint64_t)found_len);
+}
+
+int32_t yaza_rt_v1_ttl_cache_set(const YazaTextV1 *key, const YazaTextV1 *value, int64_t ttl_ms) {
+    if (key == NULL || key->data == NULL || key->length == 0 || key->length > YAZA_TTL_MAX_KEY_V1 ||
+        value == NULL || value->length > YAZA_TTL_MAX_VAL_V1 || (value->length > 0 && value->data == NULL) ||
+        ttl_ms < 1 || ttl_ms > YAZA_TTL_MAX_MS_V1) {
+        return 0;
+    }
+    (void)pthread_once(&yaza_ttl_once_v1, yaza_ttl_init_once_v1);
+    uint32_t si = yaza_ttl_shard_index_v1(key->data, key->length);
+    YazaTtlShardV1 *shard = &yaza_ttl_shards_v1[si];
+    int64_t now = yaza_rt_v1_monotonic_ms();
+
+    char *kcopy = (char *)malloc((size_t)key->length + 1U);
+    unsigned char *vcopy = (unsigned char *)malloc((size_t)value->length + 1U);
+    if (kcopy == NULL || vcopy == NULL) {
+        free(kcopy);
+        free(vcopy);
+        return 0;
+    }
+    memcpy(kcopy, key->data, (size_t)key->length);
+    kcopy[key->length] = '\0';
+    if (value->length > 0) memcpy(vcopy, value->data, (size_t)value->length);
+    vcopy[value->length] = '\0';
+
+    pthread_mutex_lock(&shard->lock);
+    int match = -1;
+    int spare = -1;
+    int oldest = 0;
+    int64_t oldest_ms = INT64_MAX;
+    for (uint32_t i = 0; i < YAZA_TTL_SLOTS_PER_SHARD_V1; i++) {
+        YazaTtlEntryV1 *e = &shard->entries[i];
+        if (e->used && now >= e->expires_ms) {
+            free(e->key);
+            free(e->val);
+            memset(e, 0, sizeof(*e));
+        }
+        if (!e->used) {
+            if (spare < 0) spare = (int)i;
+            continue;
+        }
+        if (e->key_len == (size_t)key->length && memcmp(e->key, kcopy, e->key_len) == 0) {
+            match = (int)i;
+            break;
+        }
+        if (e->last_access_ms < oldest_ms) {
+            oldest_ms = e->last_access_ms;
+            oldest = (int)i;
+        }
+    }
+    int target = match >= 0 ? match : (spare >= 0 ? spare : oldest);
+    YazaTtlEntryV1 *dst = &shard->entries[target];
+    free(dst->key);
+    free(dst->val);
+    dst->used = 1;
+    dst->key = kcopy;
+    dst->key_len = (size_t)key->length;
+    dst->val = vcopy;
+    dst->val_len = (size_t)value->length;
+    dst->expires_ms = now + ttl_ms;
+    dst->last_access_ms = now;
+    pthread_mutex_unlock(&shard->lock);
+    return 1;
+}
+
+int32_t yaza_rt_v1_ttl_cache_remove(const YazaTextV1 *key) {
+    if (key == NULL || key->data == NULL || key->length == 0 || key->length > YAZA_TTL_MAX_KEY_V1) {
+        return 0;
+    }
+    (void)pthread_once(&yaza_ttl_once_v1, yaza_ttl_init_once_v1);
+    uint32_t si = yaza_ttl_shard_index_v1(key->data, key->length);
+    YazaTtlShardV1 *shard = &yaza_ttl_shards_v1[si];
+    int64_t now = yaza_rt_v1_monotonic_ms();
+    int32_t removed = 0;
+    pthread_mutex_lock(&shard->lock);
+    for (uint32_t i = 0; i < YAZA_TTL_SLOTS_PER_SHARD_V1; i++) {
+        YazaTtlEntryV1 *e = &shard->entries[i];
+        if (!e->used) continue;
+        if (e->key_len == (size_t)key->length && memcmp(e->key, key->data, e->key_len) == 0) {
+            if (now < e->expires_ms) removed = 1;
+            free(e->key);
+            free(e->val);
+            memset(e, 0, sizeof(*e));
+            break;
+        }
+    }
+    pthread_mutex_unlock(&shard->lock);
+    return removed;
+}
+
+int64_t yaza_rt_v1_ttl_cache_clear(void) {
+    (void)pthread_once(&yaza_ttl_once_v1, yaza_ttl_init_once_v1);
+    int64_t count = 0;
+    for (uint32_t s = 0; s < YAZA_TTL_SHARDS_V1; s++) {
+        YazaTtlShardV1 *shard = &yaza_ttl_shards_v1[s];
+        pthread_mutex_lock(&shard->lock);
+        for (uint32_t i = 0; i < YAZA_TTL_SLOTS_PER_SHARD_V1; i++) {
+            YazaTtlEntryV1 *e = &shard->entries[i];
+            if (e->used) {
+                count += 1;
+                free(e->key);
+                free(e->val);
+                memset(e, 0, sizeof(*e));
+            }
+        }
+        pthread_mutex_unlock(&shard->lock);
+    }
+    return count;
 }
 
 static void yaza_rt_v1_cleanup_async_resources(void) {
@@ -9168,39 +9728,44 @@ static void yaza_rt_v1_cleanup_async_resources(void) {
     yaza_rt_v1_channel_registry_head = NULL;
     pthread_mutex_unlock(&yaza_rt_v1_async_registry_lock);
 
+    const pthread_t self_thread = pthread_self();
     while (task != NULL) {
         struct YazaTaskV1 *next = task->registry_next;
-        if (task->started && !task->joined) {
+        const int is_self = task->started && pthread_equal(task->thread, self_thread);
+        pthread_mutex_lock(&task->join_mutex);
+        if (task->started && !task->joined && !is_self) {
             (void)pthread_join(task->thread, NULL);
             task->joined = 1;
         }
-        if (task->task_arena != NULL) {
-            (void)yaza_arena_v1_destroy(task->task_arena);
-            task->task_arena = NULL;
-        }
-        if (task->context != NULL) {
+        pthread_mutex_unlock(&task->join_mutex);
+        if (!is_self) {
+            if (task->task_arena != NULL) {
+                (void)yaza_arena_v1_destroy(task->task_arena);
+                task->task_arena = NULL;
+            }
             free(task->context);
-        }
-        if (task->result_buffer != NULL) {
             free(task->result_buffer);
+            (void)pthread_mutex_destroy(&task->join_mutex);
+            free(task);
         }
-        (void)pthread_mutex_destroy(&task->join_mutex);
-        free(task);
         task = next;
     }
     while (mutex != NULL) {
         YazaRtMutexHandle *next = mutex->next;
+        mutex->magic = 0;
         (void)pthread_mutex_destroy(&mutex->native_mutex);
         free(mutex);
         mutex = next;
     }
     while (atomic_handle != NULL) {
         YazaRtAtomicHandle *next = atomic_handle->next;
+        atomic_handle->magic = 0;
         free(atomic_handle);
         atomic_handle = next;
     }
     while (channel != NULL) {
         YazaRtChannelHandle *next = channel->next;
+        channel->magic = 0;
         (void)pthread_cond_destroy(&channel->not_empty);
         (void)pthread_cond_destroy(&channel->not_full);
         (void)pthread_mutex_destroy(&channel->lock);
@@ -9208,7 +9773,9 @@ static void yaza_rt_v1_cleanup_async_resources(void) {
         free(channel);
         channel = next;
     }
+    (void)yaza_rt_v1_ttl_cache_clear();
 }
 
+#include "yaza_reactor_v1.inc"
 #include "yaza_transport_curl_v1.inc"
 #include "yaza_security_login_v1.inc"
