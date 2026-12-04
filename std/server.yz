@@ -1,0 +1,117 @@
+# High-Throughput Multi-Reactor HTTP/1.1 Server Runtime & Split-Phase Arena Budgeting for YAZA.
+use "std/config/api_config"
+use "std/http"
+use "std/async"
+
+shape HttpServerHandle:
+    id: Number
+    bound_port: Number
+    worker_threads: Number
+    reactor_threads: Number
+    parse_arena_bytes: Number
+    render_arena_bytes: Number
+
+fn server_clamp_budget(value: Number, low: Number, high: Number) -> Number:
+    if value < low:
+        return low
+    if value > high:
+        return high
+    return value
+
+fn server_parse_arena_budget(cfg: ApiServiceConfig) -> Number:
+    # Phase A (Request Parse & Security Checks): bounded by floor .. initial.
+    return server_clamp_budget(cfg.resources.request_arena_floor, 65536, cfg.resources.request_arena_initial)
+
+fn server_render_arena_budget(cfg: ApiServiceConfig) -> Number:
+    # Phase C (Response Formatting): bounded by initial .. ceiling.
+    return server_clamp_budget(cfg.resources.request_arena_initial, 262144, cfg.resources.request_arena_ceiling)
+
+fn server_effective_backlog(cfg: ApiServiceConfig) -> Number:
+    var backlog: Number = cfg.resources.max_in_flight * 4
+    if backlog < 256:
+        set backlog = 256
+    if backlog > 16384:
+        set backlog = 16384
+    return backlog
+
+fn server_start_from_config(cfg: ApiServiceConfig) -> Result[HttpServerHandle, Text]:
+    let _sig: Boolean = async_install_shutdown_signals()
+    let backlog: Number = server_effective_backlog(cfg)
+    let srv_id: Number = rt_http_server_create(cfg.bind_host, cfg.bind_port, backlog, cfg.resources.reactor_threads)?
+    let ok_lim: Result[Boolean, Text] = rt_http_server_set_limits(
+        srv_id,
+        cfg.max_request_body_bytes,
+        cfg.resources.max_header_bytes,
+        cfg.resources.max_in_flight,
+        cfg.resources.read_timeout_ms,
+        cfg.resources.idle_timeout_ms,
+        cfg.resources.max_keepalive_requests
+    )
+    if not result_is_ok(ok_lim):
+        let _st: Result[Boolean, Text] = rt_http_server_stop(srv_id, 0)
+        return err(result_unwrap_error(ok_lim))
+    let ok_start: Result[Boolean, Text] = rt_http_server_start(srv_id)
+    if not result_is_ok(ok_start):
+        let _st2: Result[Boolean, Text] = rt_http_server_stop(srv_id, 0)
+        return err(result_unwrap_error(ok_start))
+    let bound_port: Number = rt_http_server_port(srv_id)?
+    let parse_budget: Number = server_parse_arena_budget(cfg)
+    let render_budget: Number = server_render_arena_budget(cfg)
+    return ok(HttpServerHandle(srv_id, bound_port, cfg.resources.worker_threads, cfg.resources.reactor_threads, parse_budget, render_budget))
+
+fn server_start(host: Text, port: Number, backlog: Number, reactor_threads: Number, max_body_bytes: Number, max_in_flight: Number) -> Result[HttpServerHandle, Text]:
+    let _sig: Boolean = async_install_shutdown_signals()
+    var r_threads: Number = reactor_threads
+    if r_threads < 1:
+        set r_threads = 1
+    var eff_backlog: Number = backlog
+    if eff_backlog < 64:
+        set eff_backlog = 64
+    let srv_id: Number = rt_http_server_create(host, port, eff_backlog, r_threads)?
+    let ok_lim: Result[Boolean, Text] = rt_http_server_set_limits(srv_id, max_body_bytes, 16384, max_in_flight, 15000, 30000, 1000)
+    if not result_is_ok(ok_lim):
+        let _st: Result[Boolean, Text] = rt_http_server_stop(srv_id, 0)
+        return err(result_unwrap_error(ok_lim))
+    let ok_start: Result[Boolean, Text] = rt_http_server_start(srv_id)
+    if not result_is_ok(ok_start):
+        let _st2: Result[Boolean, Text] = rt_http_server_stop(srv_id, 0)
+        return err(result_unwrap_error(ok_start))
+    let bound_port: Number = rt_http_server_port(srv_id)?
+    var workers: Number = async_worker_count()
+    if workers < 1:
+        set workers = 1
+    return ok(HttpServerHandle(srv_id, bound_port, workers, r_threads, 262144, 1048576))
+
+fn server_port(srv: HttpServerHandle) -> Number:
+    return srv.bound_port
+
+fn server_worker_count(srv: HttpServerHandle) -> Number:
+    return srv.worker_threads
+
+fn server_next_request(srv: HttpServerHandle, timeout_ms: Number) -> Result[Number, Text]:
+    return rt_http_server_next_request(srv.id, timeout_ms)
+
+fn server_req_raw(req_id: Number) -> Result[Bytes, Text]:
+    return rt_http_req_raw(req_id)
+
+fn server_req_peer_ip(req_id: Number) -> Text:
+    let res: Result[Bytes, Text] = rt_http_req_peer_ip_bytes(req_id)
+    if not result_is_ok(res):
+        return ""
+    let txt_res: Result[Text, Text] = bytes_try_to_text(result_unwrap(res))
+    if result_is_ok(txt_res):
+        return result_unwrap(txt_res)
+    return ""
+
+fn server_req_respond(req_id: Number, wire: Bytes, close_conn: Boolean) -> Result[Boolean, Text]:
+    var close_flag: Number = 0
+    if close_conn:
+        set close_flag = 1
+    return rt_http_req_respond(req_id, wire, close_flag)
+
+fn server_stop(srv: HttpServerHandle, drain_timeout_ms: Number) -> Result[Boolean, Text]:
+    return rt_http_server_stop(srv.id, drain_timeout_ms)
+
+fn server_metrics_prometheus(srv: HttpServerHandle) -> Result[Text, Text]:
+    let raw: Bytes = rt_http_server_metrics_prom(srv.id)?
+    return bytes_try_to_text(raw)

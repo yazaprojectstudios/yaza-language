@@ -37,38 +37,69 @@ fn static_mime_for_path(filename: Text) -> Option[Text]:
     if text_ends_with(low, ".json"): return some("application/json; charset=utf-8")
     return none
 
-fn static_normalize_child_name(url_path: Text, mount_prefix: Text) -> Result[Text, Text]:
+fn static_validate_segment(seg: Text) -> Boolean:
+    let slen: Number = text_length(seg)
+    if slen == 0 or slen > 128:
+        return false
+    if seg == "." or seg == "..":
+        return false
+    if text_find(seg, "/") >= 0 or text_find(seg, "\\") >= 0 or text_find(seg, "..") >= 0 or text_find(seg, ":") >= 0:
+        return false
+    var i: Number = 0
+    while i < slen:
+        let b: Number = text_byte(seg, i)
+        if b < 32 or b == 127:
+            return false
+        set i = i + 1
+    return true
+
+fn static_normalize_rel_segments(url_path: Text, mount_prefix: Text) -> Result[TextList, Text]:
     if not text_starts_with(url_path, mount_prefix):
         return err("path does not match mount prefix")
     let rel: Text = text_slice(url_path, text_length(mount_prefix), text_length(url_path) - text_length(mount_prefix))
     let rlen: Number = text_length(rel)
-    if rlen == 0 or rlen > 128:
+    if rlen == 0 or rlen > 512:
         return err("invalid static asset filename length")
-    if text_find(rel, "/") >= 0 or text_find(rel, "\\") >= 0 or text_find(rel, "..") >= 0:
+    let segments: TextList = text_list()
+    var pos: Number = 0
+    var seg_start: Number = 0
+    while pos <= rlen:
+        var is_sep: Boolean = pos == rlen
+        if not is_sep and text_byte(rel, pos) == 47:
+            set is_sep = true
+        if is_sep:
+            let seg: Text = text_slice(rel, seg_start, pos - seg_start)
+            if not static_validate_segment(seg):
+                return err("static path segment rejected")
+            list_push(segments, seg)
+            if list_count(segments) > 8:
+                return err("static asset nesting exceeds limit")
+            set seg_start = pos + 1
+        set pos = pos + 1
+    if list_count(segments) == 0:
+        return err("empty static asset path")
+    return ok(segments)
+
+fn static_normalize_child_name(url_path: Text, mount_prefix: Text) -> Result[Text, Text]:
+    let segments: TextList = static_normalize_rel_segments(url_path, mount_prefix)?
+    if list_count(segments) != 1:
         return err("static path traversal rejected")
-    var i: Number = 0
-    while i < rlen:
-        let b: Number = text_byte(rel, i)
-        if b < 32 or b == 127:
-            return err("control byte in static filename")
-        set i = i + 1
-    return ok(rel)
+    return ok(list_get(segments, 0))
 
 fn static_compute_etag(data: Bytes) -> Text:
     # Full SHA-256 content digest ETag so any byte change invalidates cache reliably
     return "\"sha256-" + text_slice(crypto_bytes_to_hex(crypto_sha256(data)), 0, 32) + "\""
 
-fn static_serve_vfs_mode(vfs_root_handle: Number, url_path: Text, mount_prefix: Text, if_none_match: Text, max_bytes: Number, allow_public_mode: Boolean) -> Result[WebResponse, Text]:
-    let filename: Text = static_normalize_child_name(url_path, mount_prefix)?
+fn static_open_and_serve_leaf(dir_fd: Number, filename: Text, if_none_match: Text, max_bytes: Number, allow_public_mode: Boolean) -> Result[WebResponse, Text]:
     let mime_opt: Option[Text] = static_mime_for_path(filename)
     if not option_is_some(mime_opt):
         return err("disallowed static asset extension")
     let mime: Text = option_unwrap(mime_opt)
     var open_res: Result[Number, Text] = err("static asset open failed")
     if allow_public_mode:
-        set open_res = vfs_open_read_public(vfs_root_handle, filename)
+        set open_res = vfs_open_read_public(dir_fd, filename)
     else:
-        set open_res = vfs_open_read(vfs_root_handle, filename)
+        set open_res = vfs_open_read(dir_fd, filename)
     let file_handle: Number = open_res?
     let size_res: Result[Number, Text] = vfs_file_size(file_handle)
     if not result_is_ok(size_res):
@@ -91,15 +122,36 @@ fn static_serve_vfs_mode(vfs_root_handle: Number, url_path: Text, mount_prefix: 
     let cache_ctrl: Text = "public, max-age=300, must-revalidate"
     if if_none_match == etag:
         return ok(web_not_modified(etag, cache_ctrl))
-    return ok(web_static_ok(mime, data, etag, cache_ctrl))
+    var resp: WebResponse = web_static_ok(mime, data, etag, cache_ctrl)
+    if mime == "image/svg+xml":
+        set resp = web_with_content_disposition(resp, filename, true)
+    return ok(resp)
+
+fn static_serve_vfs_mode(vfs_root_handle: Number, url_path: Text, mount_prefix: Text, if_none_match: Text, max_bytes: Number, allow_public_mode: Boolean) -> Result[WebResponse, Text]:
+    let filename: Text = static_normalize_child_name(url_path, mount_prefix)?
+    return static_open_and_serve_leaf(vfs_root_handle, filename, if_none_match, max_bytes, allow_public_mode)
 
 fn static_serve_vfs(vfs_root_handle: Number, url_path: Text, mount_prefix: Text, if_none_match: Text, max_bytes: Number) -> Result[WebResponse, Text]:
     return static_serve_vfs_mode(vfs_root_handle, url_path, mount_prefix, if_none_match, max_bytes, false)
 
 fn static_serve_public_dir(public_dir: Text, url_path: Text, mount_prefix: Text, if_none_match: Text, max_bytes: Number) -> Result[WebResponse, Text]:
-    # Always serve through capability-rooted yaza_vfs_v1 (O_NOFOLLOW + openat + raw Bytes):
-    # immune to ../ traversal, symlinks, and UTF-8/NUL panics for both 0600 and 0644 assets.
-    let root_fd: Number = vfs_root_open(public_dir)?
-    let res: Result[WebResponse, Text] = static_serve_vfs_mode(root_fd, url_path, mount_prefix, if_none_match, max_bytes, true)
-    let _cl: Result[Boolean, Text] = vfs_close(root_fd)
+    # Always traverse every directory segment via capability-rooted yaza_vfs_v1 (O_DIRECTORY + O_NOFOLLOW):
+    # immune to ../ traversal, nested symlink escapes, and UTF-8/NUL panics for both 0600 and 0644 assets.
+    let segments: TextList = static_normalize_rel_segments(url_path, mount_prefix)?
+    let seg_count: Number = list_count(segments)
+    var cur_dir_path: Text = public_dir
+    var cur_fd: Number = vfs_root_open(cur_dir_path)?
+    var si: Number = 0
+    while si < seg_count - 1:
+        let next_dir_path: Text = cur_dir_path + "/" + list_get(segments, si)
+        let next_res: Result[Number, Text] = vfs_root_open(next_dir_path)
+        let _cl_prev: Result[Boolean, Text] = vfs_close(cur_fd)
+        if not result_is_ok(next_res):
+            return err(result_unwrap_error(next_res))
+        set cur_fd = result_unwrap(next_res)
+        set cur_dir_path = next_dir_path
+        set si = si + 1
+    let leaf: Text = list_get(segments, seg_count - 1)
+    let res: Result[WebResponse, Text] = static_open_and_serve_leaf(cur_fd, leaf, if_none_match, max_bytes, true)
+    let _cl: Result[Boolean, Text] = vfs_close(cur_fd)
     return res
