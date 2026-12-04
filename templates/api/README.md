@@ -1,6 +1,6 @@
 # {{project_name}} API
 
-This starter creates an HTTP API project backed by YazaBase. It includes product CRUD routes, health endpoints, environment-based credentials, token authentication, and OpenAPI/Postman generation.
+This starter creates an HTTP API project backed by Multi-Reactor `std/server.yz` (`kqueue`/`epoll`, `reactor_threads = "auto"`, `worker_threads = "auto"`, bounded `arena_scope`) and YazaBase SQL. It includes product CRUD routes, health/metrics endpoints, environment-based credentials, JWT/RBAC authentication, `yaza arch check` policy enforcement, and OpenAPI/Postman generation.
 
 ## Run locally
 

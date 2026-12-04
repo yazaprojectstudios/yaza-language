@@ -22,10 +22,11 @@
    - **LLVM AOT ARM64 Native Core Engine** (zero JIT, zero Garbage Collector) structured with modular MVI/Outbox `src/` modules (`state/`, `actions/`, `domain/`, `effects/`), `"YBIF"` binary state snapshots, task arenas, and embedded `YazaBase` (`--export-request` via `std/db/yazabase_mobile_kv`), connected to `"Welcome to YAZA Mobile"` 100% native Dumb UI (**Kotlin** on Android, **Swift / SwiftUI** on iOS) through the versioned **Thin C ABI Bridge** (`runtime/mobile/include/yaza_mobile_v1.h`, featuring `YAZA_MOBILE_EVENT_V1_ACTION = 4`, `512 KiB` max input payload, explicit buffer ownership, monotonic refcounted handle registry, `0` memory leaks).
    - **CLI Tooling:** `yaza new --mobile <name>`, `yaza init --mobile [dir]`, `yaza mobile doctor`, and `yaza mobile run --target android|ios` produce `v1.1.0` ARM64 artifacts: `android-arm64/libyaza_mobile.so` (`217,264 B`), `ios-arm64/libyaza_mobile.a` (`293,344 B`), and `ios-simulator-arm64/libyaza_mobile.a` (`289,240 B`).
    - **Measured C ABI Bridge Performance (`2026-11-26`):** `0.167 µs` (`create+destroy`, `4.70M ops/s`), `0.291 µs` (`1 B dispatch`, `3.46M ops/s`), `0.792 µs` (`1 KiB snapshot`, `1.24M ops/s`), `15.834 µs` (`32 KiB snapshot`, `61.8K ops/s`) at `2.188 MiB RSS`.
-2. **Arena-SSR MVC, Microservices & HTML-over-the-Wire (`std/web/*`):**
-   - **Zero-GC Per-Request Arena SSR** combined with partial DOM updates via **`X-Yaza-Fragment` + `yaza-live.js`**, compiled type-safe HTML5 `view` syntax, binary `multipart/form-data` upload with magic-byte checks, HTTP 206 seekable streaming, and compile-time layer boundary checks (`yaza arch check`).
+2. **Multi-Reactor HTTP Runtime, Arena-SSR MVC & Distributed Middleware (`std/server`, `std/web/*`, RFC-0012):**
+   - **Multi-Reactor `kqueue`/`epoll` + `SO_REUSEPORT` (`runtime/src/yaza_reactor_v1.inc` & `std/server.yz`):** Non-blocking reactor pool (`reactor_threads = "auto"`) absorbs slow TCP reads, keep-alive reuse, header/body bounds (`431`/`413`), and bounded `max_in_flight` overload shedding (`503 + Retry-After`) independently from `worker_threads` (`"auto"` or explicit).
+   - **Zero-GC Per-Request Arena SSR & Distributed Primitives:** Combined with partial DOM updates (`X-Yaza-Fragment` + `yaza-live.js`), HTML5 `view` syntax, `std/storage/s3.yz` (AWS SigV4 presigned + CRUD), `std/redis/client.yz` (pooled RESP), `std/outbox.yz` (Transactional Outbox + HMAC webhook relay), pooled PostgreSQL (`std/pg/pool.yz`), HTTP 206 media streaming, and `yaza arch check`.
    - **6 Production CLI Project Templates:** `--minimal-api`, `--api`, `--web`, `--mvc` (alias `--fullstack`), `--microservice`, and `--mobile`.
-   - **Measured Loopback Throughput (`2026-11-27`, `-O2`):** **`47,517 req/s`** Full SSR HTML (#1 ahead of Node & Go), **`47,013 req/s`** Arena-SSR Hypermedia Fragment at **`6.83 MiB RSS`** (`247.0 KB` binary), **`87,626 req/s`** (`c=8`) / **`105,475 req/s`** (`c=32`) Quote+HMAC microservice at **`8.77 MiB RSS`**, and **`88,138 req/s`** (`c=8`) / **`102,337 req/s`** (`c=32`) 1-item JSON API (`26 Nov 2026`).
+   - **Measured Post-RFC-0012 Web & SSR Loopback Throughput (`2026-12-04`, `-O2`, Apple M5):** **`65,137 req/s`** (`c=8`) / **`66,827 req/s`** (`c=32`) Multi-Reactor `templates/web` SSR HTML (`8.55 MiB` RSS), **`78,734 req/s`** Multi-Reactor `templates/minimal-api` (`7.33 MiB` RSS), **`50,384 req/s`** Full SSR HTML & **`68,058 req/s`** Hypermedia Fragment at **`6.86 MiB RSS`** (`280.3 KB` binary, [RFC-0012 benchmark report](docs/benchmarks/rfc0012-2026-12-04.md)).
 3. **Security-by-Construction (Default in Runtime & Standard Library):**
    - Verified under `ASan+UBSan`, `TSan` (200k concurrent scopes across 8 workers, `0` data races), macOS `leaks --atExit` (`0 leaks`), and hostile TCP soak:
    - Auto HTML/attribute escaping (`std/web/view.yz`, blocking `svg`/`math`, `srcdoc`, `javascript:`/`data:`, and `on*` event attributes) + `yaza audit --security`.
@@ -167,7 +168,7 @@ libcurl on macOS/Linux; Windows reports that transport unavailable.
 For a lightweight SSR web site without a database layer, use `yaza new --web my_site`.
 
 ### REST API Starter (`--api`)
-Generates a layered architecture with route controllers, YazaBase SQL CRUD, JWT/RBAC middleware, and HTTP/1.1 keep-alive multi-worker loop:
+Generates a layered architecture with Multi-Reactor `std/server.yz` (`reactor_threads = "auto"`, `worker_threads = "auto"`), route controllers, YazaBase SQL CRUD (`root_open`/`lock_exclusive` ID sequencing), JWT/RBAC middleware, and bounded `request_budget` + `render_budget` arenas:
 
 ```sh
 yaza new --api store_api
@@ -179,7 +180,8 @@ yaza db set-user ./data admin 'AdminPass_2026_Secure'
 export YAZABASE_USER=admin
 export YAZABASE_PASSWORD='AdminPass_2026_Secure'
 
-# Verify types & run built-in self-test
+# Verify layer boundaries, types & run built-in self-test
+yaza arch check
 yaza check
 yaza build --release src/main.yz -o store_api
 YAZA_SELF_TEST=1 ./store_api
@@ -192,7 +194,7 @@ yaza run --watch
 ```
 
 ### Cloud-Native Microservice Starter (`--microservice`)
-Scaffolds a Hexagonal (Ports & Adapters) architecture with domain entities, event dispatchers, Kubernetes `/healthz`, `/readyz`, and Prometheus `/metrics` probes:
+Scaffolds a Hexagonal (Ports & Adapters) architecture enforced by `yaza arch check`, Multi-Reactor `std/server.yz`, durable Transactional Outbox (`outbox_events` + `std/outbox.yz` HMAC webhook relay), Kubernetes `/healthz`, `/readyz`, and Prometheus `/metrics` probes:
 
 ```sh
 yaza new --microservice order_service
@@ -258,40 +260,54 @@ arena_scope 1048576:
 
 ---
 
-## Hardware-Aware Resource Profiles (`yaza.toml`)
+## Hardware-Aware Resource & Web Configuration (`yaza.toml`)
 
-The fullstack template reads `yaza.toml`. The current server applies
-`max_in_flight` and `workers`; it parses and validates the arena budget fields
-but does not apply them to allocation yet. `yaza config` shows parsed values.
+All 5 server templates (`minimal-api`, `web`, `api`, `microservice`, `fullstack`) parse and actively wire `yaza.toml` via `std/config/api_config.yz` (schema v2) and `std/server.yz` (`server_start_from_config`). `yaza config` displays all resolved settings and their sources (`explicit`, `profile_default`, `hardware_auto`, or `env`).
 
 ```toml
+[api]
+bind = "127.0.0.1:8080"
+max_request_body_bytes = 16777216
+default_response_format = "json"
+allowed_response_formats = ["json", "yaza", "ybif"]
+
+[web]
+public_dir = "./public"
+uploads_dir = "./uploads"
+session_cookie = "yaza_session"
+session_ttl_seconds = 3600
+
 [api.resources]
 # Built-in profiles: "low_memory" | "balanced" (default) | "throughput"
 profile = "balanced"
-# workers = "auto"            # available CPUs, capped by max_in_flight
-# max_in_flight = 32
-# arena_mode = "adaptive"     # parsed, not yet applied by this server
-# process_arena_limit = "512MiB"
-# request_arena_floor = "256KiB"
-# request_arena_initial = "1MiB"
-# request_arena_ceiling = "64MiB"
-# max_query_work_units = 100000000
+arena_mode = "adaptive"
+process_arena_limit = "512MiB"
+request_arena_floor = "256KiB"
+request_arena_initial = "1MiB"
+request_arena_ceiling = "64MiB"
+max_in_flight = 32
+worker_threads = "auto"           # CPU cores capped by max_in_flight (compute / SQL / SSR)
+reactor_threads = "auto"          # CPU/2 clamped 2..8 (kqueue/epoll non-blocking I/O)
+event_loop = "async_edge_triggered"
+io_vectorization = true
+read_timeout_ms = 15000
+idle_timeout_ms = 30000
+max_header_bytes = 16384
+max_keepalive_requests = 1000
 ```
 
-| Parameter | `low_memory` (Fixed) | `balanced` (Adaptive, Default) | `throughput` (Adaptive) | Purpose |
+| Parameter | `low_memory` (Fixed) | `balanced` (Adaptive, Default) | `throughput` (Adaptive) | Active Runtime Effect (`RFC-0012`) |
 | :--- | :--- | :--- | :--- | :--- |
-| **Process Cap** | `128 MiB` | `512 MiB` | `2 GiB` | Parsed profile value; not yet enforced by fullstack |
-| **Req Arena Initial**| `256 KiB` | `1 MiB` | `4 MiB` | Parsed profile value; not yet applied by fullstack |
-| **Req Arena Floor**  | `64 KiB`  | `256 KiB`| `1 MiB` | Parsed profile value; not yet applied by fullstack |
-| **Req Arena Ceiling**| `8 MiB`   | `64 MiB` | `256 MiB` | Parsed profile value; not yet applied by fullstack |
-| **Max In-Flight**    | `8`       | `32`     | `128` | Concurrency slots before atomic HTTP 503 load-shedding |
-| **Target Workload**  | Edge, IoT, Micro-VMs | Production REST APIs, K8s Pods | High-QPS Analytics, Burst Services |
+| **`reactor_threads`** | `auto` (`2..8`) | `auto` (`2..8`) | `auto` (`2..8`) | Parallel `kqueue`/`epoll` + `SO_REUSEPORT` network I/O threads |
+| **`worker_threads`** | `auto` (capped) | `auto` (capped) | `auto` (capped) | Compute/SQL/SSR workers calling `server_next_request` |
+| **Req Arena Floor / Init** | `64 KiB` / `256 KiB` | `256 KiB` / `1 MiB` | `1 MiB` / `4 MiB` | Clamped `render_budget` (`server_render_arena_budget`) |
+| **Req Arena Ceiling** | `8 MiB` | `64 MiB` | `256 MiB` | Per-request `arena_scope` capacity in worker loops |
+| **Max In-Flight** | `8` | `32` | `128` | Bounded queue capacity before HTTP `503 + Retry-After: 1` |
+| **Process Arena Limit** | `128 MiB` | `512 MiB` | `2 GiB` | Profile ceiling invariant (plus `YAZA_RT_V1_PROCESS_LIMIT_BYTES`) |
 
-The parser checks the invariant:
+The parser enforces the invariant:
 $$\text{floor} \le \text{initial} \le \text{ceiling} \le \text{process\_arena\_limit}$$
-The fullstack starter fails startup on invalid configurations. For an actual
-process arena hard cap, the current runtime reads
-`YAZA_RT_V1_PROCESS_LIMIT_BYTES` from its environment.
+See [RFC 0012](docs/rfcs/0012-high-traffic-core-architecture.md) for the full concurrency, distributed middleware (`std/storage/s3.yz`, `std/redis/client.yz`, `std/outbox.yz`, `std/pg/pool.yz`), and engine hardening design.
 
 ---
 
