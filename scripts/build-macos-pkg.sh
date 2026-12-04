@@ -78,8 +78,9 @@ fi
 
 if [ -f "$PROJECT_ROOT/runtime/src/yaza_runtime_v1.c" ]; then
     install -m 644 "$PROJECT_ROOT/runtime/src/yaza_runtime_v1.c" "$PAYLOAD/usr/local/share/yaza/runtime/src/yaza_runtime_v1.c"
-    install -m 644 "$PROJECT_ROOT/runtime/src/yaza_transport_curl_v1.inc" "$PAYLOAD/usr/local/share/yaza/runtime/src/yaza_transport_curl_v1.inc"
-    install -m 644 "$PROJECT_ROOT/runtime/src/yaza_security_login_v1.inc" "$PAYLOAD/usr/local/share/yaza/runtime/src/yaza_security_login_v1.inc"
+    for inc in "$PROJECT_ROOT/runtime/src/"*.inc; do
+        [ -f "$inc" ] && install -m 644 "$inc" "$PAYLOAD/usr/local/share/yaza/runtime/src/$(basename "$inc")"
+    done
 fi
 
 install -m 644 "$PROJECT_ROOT/runtime/watch-run.sh" "$PAYLOAD/usr/local/share/yaza/runtime/watch-run.sh"
