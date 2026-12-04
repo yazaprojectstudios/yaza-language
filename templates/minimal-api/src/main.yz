@@ -1,6 +1,9 @@
 # Modern Minimal API for YAZA: {{project_name}}
-# Zero-boilerplate, ultra-fast endpoint router with modern design patterns.
+# Multi-Reactor kqueue/epoll + Worker Pool + Split-Phase Zero-GC Arena.
+use "std/server"
 use "std/http"
+use "std/time"
+use "std/config/api_config"
 
 fn handle_route(method: Text, path: Text, body: Text) -> HttpResponse:
     if path == "/healthz" or path == "/livez":
@@ -19,12 +22,68 @@ fn handle_route(method: Text, path: Text, body: Text) -> HttpResponse:
         return http_response_method_not_allowed("Method not allowed", true)
     return http_response_not_found("Route not found", true)
 
+async fn minimal_worker_loop(srv: HttpServerHandle, request_budget: Number, render_budget: Number) -> Boolean:
+    while true:
+        let next_res: Result[Number, Text] = server_next_request(srv, 100)
+        if not result_is_ok(next_res):
+            break
+        let req_id_num: Number = result_unwrap(next_res)
+        if req_id_num < 0:
+            break
+        if req_id_num == 0:
+            continue
+        arena_scope request_budget:
+            let raw_res: Result[Bytes, Text] = server_req_raw(req_id_num)
+            if not result_is_ok(raw_res):
+                let err_r: HttpResponse = http_response_bad_request(result_unwrap_error(raw_res), true)
+                let _wr: Result[Boolean, Text] = server_req_respond(req_id_num, http_format_response_with_cors(err_r, "req-err", false, ""), true)
+            else:
+                let raw: Bytes = result_unwrap(raw_res)
+                let wants_close: Boolean = http_request_wants_close(raw)
+                let p_res: Result[HttpRequest, Text] = http_parse_request(raw)
+                if not result_is_ok(p_res):
+                    let bad: HttpResponse = http_response_bad_request(result_unwrap_error(p_res), true)
+                    let _wr2: Result[Boolean, Text] = server_req_respond(req_id_num, http_format_response_with_cors(bad, "req-bad", false, ""), true)
+                else:
+                    let req: HttpRequest = result_unwrap(p_res)
+                    var resp: HttpResponse = handle_route(req.method, req.path, req.body_text)
+                    if req.path == "/metrics":
+                        let pm: Result[Text, Text] = server_metrics_prometheus(srv)
+                        if result_is_ok(pm):
+                            set resp = HttpResponse(200, "OK", "text/plain; version=0.0.4", bytes_from_text(result_unwrap(pm)))
+                    arena_scope render_budget:
+                        let wire: Bytes = http_format_response_with_cors(resp, req.x_request_id, not wants_close, "")
+                        let _wr3: Result[Boolean, Text] = server_req_respond(req_id_num, wire, wants_close)
+    return true
+
+fn load_cfg() -> ApiServiceConfig:
+    if file_exists("yaza.toml"):
+        let p: Result[ApiServiceConfig, Text] = api_config_parse(file_read("yaza.toml"))
+        if result_is_ok(p):
+            return result_unwrap(p)
+    return result_unwrap(api_config_parse("[project]\nname = \"{{project_name}}\"\n"))
+
 start:
-    say "Starting {{project_name}} Minimal API on http://127.0.0.1:8080"
-    say "  Live routes:"
-    say "    GET  /healthz"
-    say "    GET  /readyz"
-    say "    GET  /api/v1/items"
-    say "    POST /api/v1/items"
-    let test_res: HttpResponse = handle_route("GET", "/healthz", "")
-    say "  Probe self-test status: " + number_text(test_res.status_code)
+    let cfg: ApiServiceConfig = load_cfg()
+    if env_get("YAZA_SELF_TEST") == "1":
+        let test_res: HttpResponse = handle_route("GET", "/healthz", "")
+        assert(test_res.status_code == 200)
+        say "MINIMAL_API_SELF_TEST: PASS"
+        exit(0)
+
+    let srv: HttpServerHandle = result_unwrap(server_start_from_config(cfg))
+    say "Starting {{project_name}} Minimal API on http://" + cfg.bind_host + ":" + number_text(server_port(srv))
+    say "Reactors: " + number_text(cfg.resources.reactor_threads) + " | Workers: " + number_text(cfg.resources.worker_threads)
+    say "  Live routes: GET /healthz, /readyz, /metrics, /api/v1/items | POST /api/v1/items"
+    let request_budget: Number = cfg.resources.request_arena_ceiling
+    let render_budget: Number = server_render_arena_budget(cfg)
+    let workers: List[Task[Boolean]] = List[Task[Boolean]]()
+    var wi: Number = 0
+    while wi < cfg.resources.worker_threads:
+        list_push(workers, spawn minimal_worker_loop(srv, request_budget, render_budget))
+        set wi = wi + 1
+    var wj: Number = 0
+    while wj < list_count(workers):
+        let _done: Boolean = await list_get(workers, wj)
+        set wj = wj + 1
+    let _st: Result[Boolean, Text] = server_stop(srv, 500)

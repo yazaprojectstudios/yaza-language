@@ -1,6 +1,6 @@
 # YAZA Web Application: {{project_name}}
-# Single-binary Zero-GC Arena-SSR Web Server with YAZA UI ("YAZA Current") & Strict Web CSP.
-use "std/net"
+# Single-binary Zero-GC Arena-SSR Web Server with Multi-Reactor kqueue/epoll & Strict Web CSP.
+use "std/server"
 use "std/http"
 use "std/sync"
 use "std/web/request"
@@ -42,7 +42,7 @@ view render_web_welcome(profile_label: Text):
           <div>
             <div class="yz-eyebrow"><span class="yz-live-dot"></span>ONLINE · YAZA ARENA-SSR WEB</div>
             <h1 class="yz-hero-title">Welcome to <span>YAZA Web.</span></h1>
-            <p class="yz-hero-lead">Project <code>{{project_name}}</code> is running natively on LLVM with Zero-GC <code>arena_scope</code> rendering, strict Web CSP, and YAZA UI v1.0.</p>
+            <p class="yz-hero-lead">Project <code>{{project_name}}</code> is running natively on LLVM with Multi-Reactor Zero-GC <code>arena_scope</code> rendering, strict Web CSP, and YAZA UI v1.0.</p>
             <div class="yz-hero-cta">
               <a class="yz-btn yz-btn-primary" href="/public/yaza-ui.css">Inspect YAZA UI CSS</a>
               <a class="yz-btn" href="/healthz">GET /healthz</a>
@@ -55,7 +55,7 @@ view render_web_welcome(profile_label: Text):
           </div>
         </div>
         <aside class="yz-term-panel">
-          <div class="yz-term-bar"><span class="yz-term-dots"><i></i><i></i><i></i></span><span>yaza-web · 8 spawn workers</span></div>
+          <div class="yz-term-bar"><span class="yz-term-dots"><i></i><i></i><i></i></span><span>yaza-web · multi-reactor</span></div>
           <div class="yz-term-body">
             <div><span class="yz-t-lime">$</span> yaza new --web {{project_name}}</div>
             <div class="yz-t-muted">  native single binary · 0 node_modules</div>
@@ -74,75 +74,46 @@ view render_web_welcome(profile_label: Text):
     </body>
     </html>
 
-fn dispatch_web_req(req: WebRequest, profile_label: Text) -> WebResponse:
+fn dispatch_web_req(req: WebRequest, public_dir: Text, profile_label: Text, max_asset_bytes: Number) -> WebResponse:
     let path: Text = req.http.path
     if path == "/healthz":
         return web_from_http_response(http_response_ok_json("{\"status\":\"ok\",\"service\":\"{{project_name}}\",\"mode\":\"web\"}"))
     if text_starts_with(path, "/public/"):
-        let st: Result[WebResponse, Text] = static_serve_public_dir("./public", path, "/public/", req.if_none_match, 4194304)
+        let st: Result[WebResponse, Text] = static_serve_public_dir(public_dir, path, "/public/", req.if_none_match, max_asset_bytes)
         if result_is_ok(st): return result_unwrap(st)
         return web_html_status(404, "Not Found", "<h1>404 Asset Not Found</h1>")
     if path == "/":
         return web_html_ok(render_web_welcome(profile_label))
     return web_html_status(404, "Not Found", "<h1>404 Page Not Found</h1>")
 
-fn read_req_bytes(client_fd: Number) -> Bytes:
-    let parts: List[Bytes] = List[Bytes]()
-    var total: Number = 0
-    var chunks: Number = 0
-    while chunks < 16 and total < 16384:
-        let rd: Result[Bytes, Text] = tcp_read(client_fd, 8192, 5000)
-        if not result_is_ok(rd): break
-        let chunk: Bytes = result_unwrap(rd)
-        let clen: Number = bytes_length(chunk)
-        if clen == 0: break
-        list_push(parts, chunk)
-        set total = total + clen
-        let joined_res: Result[Bytes, Text] = bytes_join(parts)
-        if not result_is_ok(joined_res):
-            return bytes_empty()
-        let joined: Bytes = result_unwrap(joined_res)
-        if http_find_header_end_bytes(joined) >= 0:
-            return joined
-        set chunks = chunks + 1
-    if list_count(parts) == 0:
-        return bytes_empty()
-    let final_res: Result[Bytes, Text] = bytes_join(parts)
-    if result_is_ok(final_res):
-        return result_unwrap(final_res)
-    return bytes_empty()
-
-fn handle_web_client(client_fd: Number, profile_label: Text) -> Boolean:
-    var keep_alive: Boolean = true
-    var n: Number = 0
-    while keep_alive and n < 64:
-        var cont: Boolean = false
-        arena_scope 1048576:
-            let raw: Bytes = read_req_bytes(client_fd)
-            if bytes_length(raw) > 0:
-                set n = n + 1
-                let txt: Text = web_header_block_text(raw)
-                if n >= 64 or text_find(txt, "Connection: close") >= 0 or text_find(txt, "connection: close") >= 0:
-                    set keep_alive = false
+async fn web_worker_loop(srv: HttpServerHandle, public_dir: Text, profile_label: Text, request_budget: Number, render_budget: Number, max_asset_bytes: Number) -> Boolean:
+    while true:
+        let next_res: Result[Number, Text] = server_next_request(srv, 100)
+        if not result_is_ok(next_res):
+            break
+        let req_id_num: Number = result_unwrap(next_res)
+        if req_id_num < 0:
+            break
+        if req_id_num == 0:
+            continue
+        arena_scope request_budget:
+            let raw_res: Result[Bytes, Text] = server_req_raw(req_id_num)
+            if not result_is_ok(raw_res):
+                let err_r: WebResponse = web_from_http_response(http_response_bad_request(result_unwrap_error(raw_res), true))
+                let _wr: Result[Boolean, Text] = server_req_respond(req_id_num, web_format_response(err_r, "web-err", false), true)
+            else:
+                let raw: Bytes = result_unwrap(raw_res)
+                let wants_close: Boolean = http_request_wants_close(raw)
                 let parsed: Result[WebRequest, Text] = web_parse_request(raw)
                 var resp: WebResponse = web_from_http_response(http_response_bad_request("malformed HTTP request", true))
+                var effective_close: Boolean = wants_close
                 if result_is_ok(parsed):
-                    set resp = dispatch_web_req(result_unwrap(parsed), profile_label)
+                    set resp = dispatch_web_req(result_unwrap(parsed), public_dir, profile_label, max_asset_bytes)
                 else:
-                    set keep_alive = false
-                let wr: Result[Number, Text] = tcp_write(client_fd, web_format_response(resp, "web-" + number_text(n), keep_alive), 5000)
-                if result_is_ok(wr) and keep_alive: set cont = true
-        if not cont: break
-    let _cl: Result[Boolean, Text] = tcp_close(client_fd)
-    return true
-
-async fn web_worker_loop(lock: Mutex, listener: Number, profile_label: Text) -> Boolean:
-    while true:
-        let _lk: Boolean = mutex_lock(lock)
-        let acc: Result[Number, Text] = tcp_accept(listener, 1000)
-        let _unlk: Boolean = mutex_unlock(lock)
-        if result_is_ok(acc):
-            let _ok: Boolean = handle_web_client(result_unwrap(acc), profile_label)
+                    set effective_close = true
+                arena_scope render_budget:
+                    let wire: Bytes = web_format_response(resp, "web-" + number_text(req_id_num), not effective_close)
+                    let _wr2: Result[Boolean, Text] = server_req_respond(req_id_num, wire, effective_close)
     return true
 
 fn load_cfg() -> ApiServiceConfig:
@@ -154,28 +125,39 @@ fn load_cfg() -> ApiServiceConfig:
 start:
     let cfg: ApiServiceConfig = load_cfg()
     let profile_label: Text = cfg.resources.profile + " / " + cfg.resources.arena_mode
+    var public_dir: Text = cfg.web.public_dir
+    if public_dir == "":
+        set public_dir = "./public"
+    var max_asset_bytes: Number = cfg.resources.request_arena_ceiling / 2
+    if max_asset_bytes < 4194304:
+        set max_asset_bytes = 4194304
+    let request_budget: Number = cfg.resources.request_arena_ceiling
+    let render_budget: Number = server_render_arena_budget(cfg)
+
     if env_get("YAZA_SELF_TEST") == "1":
-        arena_scope 1048576:
-            let r1: WebResponse = dispatch_web_req(result_unwrap(web_parse_request(bytes_from_text("GET / HTTP/1.1\r\nHost: 127.0.0.1:8080\r\n\r\n"))), profile_label)
+        arena_scope render_budget:
+            let r1: WebResponse = dispatch_web_req(result_unwrap(web_parse_request(bytes_from_text("GET / HTTP/1.1\r\nHost: 127.0.0.1:8080\r\n\r\n"))), public_dir, profile_label, max_asset_bytes)
             assert(r1.status_code == 200 and text_find(bytes_to_text(r1.body), "Welcome to YAZA Web") >= 0)
-            let r2: WebResponse = dispatch_web_req(result_unwrap(web_parse_request(bytes_from_text("GET /public/yaza-ui.css HTTP/1.1\r\nHost: 127.0.0.1:8080\r\n\r\n"))), profile_label)
+            let r2: WebResponse = dispatch_web_req(result_unwrap(web_parse_request(bytes_from_text("GET /public/yaza-ui.css HTTP/1.1\r\nHost: 127.0.0.1:8080\r\n\r\n"))), public_dir, profile_label, max_asset_bytes)
             assert(r2.status_code == 200)
-            let r3: WebResponse = dispatch_web_req(result_unwrap(web_parse_request(bytes_from_text("GET /public/../yaza.toml HTTP/1.1\r\nHost: 127.0.0.1:8080\r\n\r\n"))), profile_label)
+            let r3: WebResponse = dispatch_web_req(result_unwrap(web_parse_request(bytes_from_text("GET /public/../yaza.toml HTTP/1.1\r\nHost: 127.0.0.1:8080\r\n\r\n"))), public_dir, profile_label, max_asset_bytes)
             assert(r3.status_code == 404)
         say "WEB_STARTER_SELF_TEST: PASS"
         exit(0)
 
-    let listener: Number = result_unwrap(tcp_listen(cfg.bind_host, cfg.bind_port, 128))
+    let srv: HttpServerHandle = result_unwrap(server_start_from_config(cfg))
     say "=== {{project_name}} YAZA Web Server ==="
-    say "Welcome Page : http://" + cfg.bind_host + ":" + number_text(cfg.bind_port) + "/"
-    say "Health Check : http://" + cfg.bind_host + ":" + number_text(cfg.bind_port) + "/healthz"
-    let lock: Mutex = mutex_create(1)
+    say "Reactors     : " + number_text(cfg.resources.reactor_threads) + " reactors + " + number_text(cfg.resources.worker_threads) + " workers"
+    say "Static Dir   : " + public_dir
+    say "Welcome Page : http://" + cfg.bind_host + ":" + number_text(server_port(srv)) + "/"
+    say "Health Check : http://" + cfg.bind_host + ":" + number_text(server_port(srv)) + "/healthz"
     let workers: List[Task[Boolean]] = List[Task[Boolean]]()
     var wi: Number = 0
-    while wi < 8:
-        list_push(workers, spawn web_worker_loop(lock, listener, profile_label))
+    while wi < cfg.resources.worker_threads:
+        list_push(workers, spawn web_worker_loop(srv, public_dir, profile_label, request_budget, render_budget, max_asset_bytes))
         set wi = wi + 1
     var wj: Number = 0
     while wj < list_count(workers):
         let _d: Boolean = await list_get(workers, wj)
         set wj = wj + 1
+    let _st: Result[Boolean, Text] = server_stop(srv, 500)
