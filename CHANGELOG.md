@@ -4,6 +4,17 @@ All notable changes to the **YAZA Programming Language**, **YazaBase SQL Engine*
 
 ---
 
+## [v1.3.0] — 2026-12-04
+
+### Multi-Reactor Core, Static Asset Cache & Per-Endpoint QoS Bulkheads (RFC-0012 & RFC-0013)
+- **Non-Blocking Multi-Reactor HTTP/1.1 Engine (`runtime/src/yaza_reactor_v1.inc`, `std/server.yz`):** Replaced global `accept_lock` + fixed 8-worker accept loops with `kqueue`/`epoll` + `SO_REUSEPORT` reactor threads (`reactor_threads = "auto"` or explicit `1..16`), keep-alive RFC 9112 `Connection: close` rollover enforcement (`max_keepalive_requests`), and isolated `worker_threads` across all 5 server templates.
+- **Per-Endpoint QoS Profiles, 3-Level Bulkheads & Dynamic Arena Scoping (`RFC-0013`):** Added `[api].default_endpoint_profile`, named `[api.profiles.*]`, shorthand `[api.routes]`, and grouped `[[api.endpoints]]` (`matches = [...]` shared pools & `max_in_flight` sub-caps) with pre-body canonicalized routing (`400` on traversal), immediate per-endpoint `413` (including `chunked` on `max_request_body_bytes = 0`), atomic 3-level admission (`global >= profile >= endpoint_group` emitting custom `Retry-After` on `503`), per-profile Prometheus metrics, `worst_case_arena_bytes` diagnostics in `yaza config`, and scalar per-request `server_req_arena_budget` / `server_req_render_budget` scoping in worker loops.
+- **Immutable Startup `StaticAssetCache` (`std/web/static.yz`):** Cached static public assets + SHA-256 ETags at startup (`templates/web`, `templates/fullstack`), lifting loopback static CSS serving to `58,640 req/s` (`200 OK`) / `74,013 req/s` (`304 ETag`) and multi-reactor SSR HTML to `65,137–66,827 req/s`.
+- **Distributed Middleware Primitives & Security/Database Hardening (`std/`, `yazabase/`):** Added `std/storage/s3.yz` (SigV4), `std/redis/client.yz`, `std/outbox.yz`, pure-YAZA `std/pg/pool.yz`, YazaBase WAL pruning (`yaza_db_wal_prune_before_checkpoint_v1`), SQL identifier/parameter checks, REPL session preservation, and `pgwire v3` (`16.0 (YazaBase 1.3.0)`) bounded statement/portal hardening.
+- **Toolchain, Packaging & Testing:** Bumped `VERSION`, `yaza` / `yaza-llvm` (`YAZA LLVM 1.3.0`), `yazabase-cli` (`yazabase 1.3.0`), VS Code extension (`1.3.0`), fixed missing `.inc` reactor runtime inclusion across `scripts/package-release-target.sh`, `scripts/package-windows-release.sh`, and `scripts/build-macos-pkg.sh`, and added `tests/stdlib/qos_bulkhead_test.yz` + `scripts/validate-toml-profile-switch.sh`.
+
+---
+
 ## [v1.2.0] — 2026-11-29
 
 ### Language Ergonomics & HTTP JSON Responses

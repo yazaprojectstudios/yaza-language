@@ -1,22 +1,22 @@
 # YAZA
 
 [![License](https://img.shields.io/badge/License-Apache%202.0-blue.svg)](LICENSE)
-[![Release](https://img.shields.io/badge/Release-v1.2.0-green.svg)](https://github.com/yazaprojectstudios/yaza-language/releases)
+[![Release](https://img.shields.io/badge/Release-v1.3.0-green.svg)](https://github.com/yazaprojectstudios/yaza-language/releases)
 [![Build Matrix](https://img.shields.io/badge/Platforms-macOS%20%7C%20Linux%20%7C%20Windows%20%7C%20Android%20%26%20iOS%20ARM64-blue.svg)](https://github.com/yazaprojectstudios/yaza-language/actions)
 [![Zero-GC](https://img.shields.io/badge/Memory-Zero--GC%20%28Scoped%20Arenas%29-mint.svg)](#memory-model-arena_scope)
 [![Benchmarks](https://img.shields.io/badge/YazaBase%20Range%20COUNT-97.8%20%C2%B5s%20%284.1x%20Faster%29-yellowgreen.svg)](#benchmarks)
-[![YazaBase](https://img.shields.io/badge/YazaBase%201.2.0-3.56%20%C2%B5s%20PK%20%7C%20Tier%201--3-teal.svg)](#database-support--binary-format-ybif)
+[![YazaBase](https://img.shields.io/badge/YazaBase%201.3.0-3.56%20%C2%B5s%20PK%20%7C%20Tier%201--3-teal.svg)](#database-support--binary-format-ybif)
 
-**YAZA** is an **all-in-one self-hosted systems programming language** designed to build your entire stack in one native language: high-concurrency cloud backends, single-binary fullstack web applications, native mobile core engines, statistical/data-science pipelines, and ACID SQL databases. It compiles directly to native machine code via **LLVM** (`-O2`), eliminates garbage collection pauses using deterministic **Scoped Arenas (`arena_scope`)**, and ships with **YazaBase 1.2.0** (a built-in ACID Clustered B+Tree SQL engine — embedded & clustered HA/PostgreSQL-compatible with AES-256 Page Encryption, Vector Search/HNSW, FTS BM25, PITR/CDC, FNV-1a Sharding, Migrations & JSONB `YJB1`), the **YBIF** binary interchange format, and the **Mobile Native Engine (RFC 0010)** for Android and iOS.
+**YAZA** is an **all-in-one self-hosted systems programming language** designed to build your entire stack in one native language: high-concurrency cloud backends, single-binary fullstack web applications, native mobile core engines, statistical/data-science pipelines, and ACID SQL databases. It compiles directly to native machine code via **LLVM** (`-O2`), eliminates garbage collection pauses using deterministic **Scoped Arenas (`arena_scope`)**, and ships with **YazaBase 1.3.0** (a built-in ACID Clustered B+Tree SQL engine — embedded & clustered HA/PostgreSQL-compatible with AES-256 Page Encryption, Vector Search/HNSW, FTS BM25, PITR/CDC, FNV-1a Sharding, Migrations & JSONB `YJB1`), the **YBIF** binary interchange format, and the **Mobile Native Engine (RFC 0010)** for Android and iOS.
 
 ---
 
-## Key Features & Four Core Technology Pillars (`v1.2.0`)
+## Key Features & Four Core Technology Pillars (`v1.3.0`)
 
-### v1.2.0 language and HTTP response improvements
-- Typed JSON object literals can be passed directly to `http_response_json`, without manually escaping JSON string contents.
-- Empty and inferred list literals, plus prefix `?` propagation for compatible `Result` functions, reduce routine boilerplate while preserving type checks.
-- See the [v1.2.0 changelog](CHANGELOG.md#v120--2026-11-29) and `examples/core-json-literal-smoke.yz` for examples.
+### v1.3.0 high-traffic core & per-endpoint QoS improvements
+- **Multi-Reactor HTTP/1.1 Runtime (`RFC-0012`):** Non-blocking `kqueue`/`epoll` + `SO_REUSEPORT` reactor threads separated from bounded worker pools, plus `StaticAssetCache` achieving `58,640` / `74,013 req/s` cached static CSS (`200` / `304`) and `65,137–78,734 req/s` web/minimal-api throughput.
+- **Per-Endpoint QoS Profiles & 3-Level Bulkheads (`RFC-0013`):** Declarative `[api.profiles.*]`, shorthand `[api.routes]`, and grouped `[[api.endpoints]]` with pre-body `413` guards, atomic 3-tier `503 + Retry-After` isolation, and per-request `server_req_arena_budget` scoping across all 5 starter templates.
+- See [CHANGELOG.md](CHANGELOG.md#v130--2026-12-04), [RFC 0012](docs/rfcs/0012-high-traffic-core-architecture.md), and [RFC 0013](docs/rfcs/0013-per-endpoint-qos-bulkheads.md) (building on v1.2.0 typed JSON literals, list inference, and `?` error propagation).
 
 1. **Mobile Native Engine (RFC 0010 — Android & iOS ARM64):**
    - **LLVM AOT ARM64 Native Core Engine** (zero JIT, zero Garbage Collector) structured with modular MVI/Outbox `src/` modules (`state/`, `actions/`, `domain/`, `effects/`), `"YBIF"` binary state snapshots, task arenas, and embedded `YazaBase` (`--export-request` via `std/db/yazabase_mobile_kv`), connected to `"Welcome to YAZA Mobile"` 100% native Dumb UI (**Kotlin** on Android, **Swift / SwiftUI** on iOS) through the versioned **Thin C ABI Bridge** (`runtime/mobile/include/yaza_mobile_v1.h`, featuring `YAZA_MOBILE_EVENT_V1_ACTION = 4`, `512 KiB` max input payload, explicit buffer ownership, monotonic refcounted handle registry, `0` memory leaks).
@@ -32,8 +32,8 @@
    - Auto HTML/attribute escaping (`std/web/view.yz`, blocking `svg`/`math`, `srcdoc`, `javascript:`/`data:`, and `on*` event attributes) + `yaza audit --security`.
    - Session-bound CSRF token with constant-time comparison, `HttpOnly`/`Secure`/`SameSite` cookies, and automatic CSP, `X-Frame-Options: DENY`, and `X-Content-Type-Options: nosniff` headers.
    - Strict `\r\n` HTTP parser against request smuggling & keep-alive desync, capability-rooted VFS (`O_NOFOLLOW` anti-symlink/path traversal), magic-byte verification on multipart uploads, and compiler-optimization-resistant cryptographic zeroization (`volatile` wipe + memory fence).
-4. **YazaBase 1.2.0 (Tier 1/2/3 Embedded + Clustered HA SQL Engine) & Binary Format YBIF:**
-   - **Tier 1 / Tier 2 / Tier 3 Engine:** Built-in 16 KiB Clustered B+Tree engine with ARIES WAL CRC32C recovery, **CLOCK LRU Buffer Pool** (`page_read = 0`), **64-Entry Prepared Plan Cache**, **Group Commit** (`100 tx -> 1 fsync`), explicit multi-statement MVCC (`BEGIN`/`COMMIT`/`ROLLBACK`/`SAVEPOINT`), **Transparent Page Encryption (`YDE1`, AES-256-CTR + HMAC)**, **Concurrent Actor Engine**, **Vector Search (Flat + HNSW)**, **Full-Text Search BM25**, **PITR & CDC Stream**, **Horizontal FNV-1a Sharding (`660 ns` per 10k = `66 ns/route`)**, **Online Schema Migrations**, **Binary JSONB (`YJB1`) + GIN-style Index**, **WAL Streaming Replication**, **Raft-Lite HA**, and **`pgwire v3`** (`16.0 (YazaBase 1.2.0)`).
+4. **YazaBase 1.3.0 (Tier 1/2/3 Embedded + Clustered HA SQL Engine) & Binary Format YBIF:**
+   - **Tier 1 / Tier 2 / Tier 3 Engine:** Built-in 16 KiB Clustered B+Tree engine with ARIES WAL CRC32C recovery, **CLOCK LRU Buffer Pool** (`page_read = 0`), **64-Entry Prepared Plan Cache**, **Group Commit** (`100 tx -> 1 fsync`), explicit multi-statement MVCC (`BEGIN`/`COMMIT`/`ROLLBACK`/`SAVEPOINT`), **Transparent Page Encryption (`YDE1`, AES-256-CTR + HMAC)**, **Concurrent Actor Engine**, **Vector Search (Flat + HNSW)**, **Full-Text Search BM25**, **PITR & CDC Stream**, **Horizontal FNV-1a Sharding (`660 ns` per 10k = `66 ns/route`)**, **Online Schema Migrations**, **Binary JSONB (`YJB1`) + GIN-style Index**, **WAL Streaming Replication**, **Raft-Lite HA**, and **`pgwire v3`** (`16.0 (YazaBase 1.3.0)`).
    - **Measured YazaBase 1.1.1 Speed (`-O2`, Apple M5, `2026-11-27`):** Warm Point `SELECT` **`3.560 µs`** median (`3.500 µs` min, `page_read = 0`), in-process Filtered Range `COUNT(*)` **`97.8 µs`** (`4.07×` faster than `v1.1.0`), 10k-row Full Scan **`111.5 µs`** `COUNT(*)`, Embedded durable `INSERT` **`3.151 ms` p50** (**16×** faster than v1.0.2 at `16.50 MiB` RSS), **1.2× faster** PK (`0.025 ms` vs `0.030 ms`), **1.3× faster** Full Scan (`0.188 ms` vs `0.246 ms`), and **2.2×–2.7× faster** Filtered `COUNT(*)` (`0.101–0.121 ms` vs `0.264–0.272 ms`) than PostgreSQL 18.
    - **YAZA Binary Interchange Format (`YBIF`):** Direct C encoder `yazabase_result_encode_ybif` achieves **`2.17×` faster** throughput & **`24.6%` smaller** size than JSON (`8.255 ms`, `896 B` vs `17.947 ms`, `1,188 B` across 20k × 16-row batches); scalar `std/ybif` is **`1.86×` faster** & **`31.9%` smaller**.
    - **Pluggable External Database Adapters & JDBC 4.2:** Native wire-protocol clients for **PostgreSQL** (`std/pg/transport` + SCRAM-SHA-256 + TLS + `CancelRequest`), **MySQL**, **MSSQL**, **Redis/MongoDB**, plus the separately versioned **YazaBase JDBC Driver (`yazabase-jdbc-1.1.1.jar`)**.
@@ -56,14 +56,14 @@ irm https://yazastudios.id/install.ps1 | iex
 ```
 
 ### Manual Release Archives
-Pre-built archives for the released targets are available on the [Releases](https://github.com/yazaprojectstudios/yaza-language/releases/tag/v1.2.0) page and [yazastudios.id/docs/install](https://yazastudios.id/docs/install/):
-- `yaza-1.2.0-darwin-arm64.tar.gz` & `yaza-1.2.0-macos-arm64.pkg` (Apple Silicon)
-- `yaza-1.2.0-darwin-x64.tar.gz` (macOS Intel)
-- `yaza-1.2.0-linux-x64.tar.gz` (Linux x86-64)
-- `yaza-1.2.0-linux-arm64.tar.gz` (Linux ARM64)
-- `yaza-1.2.0-windows-x64.zip` (Windows x64 cross-build)
-- `yazabase-1.2.0-*.tar.gz` / `.zip` (Standalone YazaBase)
-- `yaza-language-support-1.2.0.vsix` (VS Code Extension)
+Pre-built archives for the released targets are available on the [Releases](https://github.com/yazaprojectstudios/yaza-language/releases/tag/v1.3.0) page and [yazastudios.id/docs/install](https://yazastudios.id/docs/install/):
+- `yaza-1.3.0-darwin-arm64.tar.gz` & `yaza-1.3.0-macos-arm64.pkg` (Apple Silicon)
+- `yaza-1.3.0-darwin-x64.tar.gz` (macOS Intel)
+- `yaza-1.3.0-linux-x64.tar.gz` (Linux x86-64)
+- `yaza-1.3.0-linux-arm64.tar.gz` (Linux ARM64)
+- `yaza-1.3.0-windows-x64.zip` (Windows x64 cross-build)
+- `yazabase-1.3.0-*.tar.gz` / `.zip` (Standalone YazaBase)
+- `yaza-language-support-1.3.0.vsix` (VS Code Extension)
 
 The Mobile Native Engine libraries are available from its separately versioned SDK package; the JDBC driver is currently `yazabase-jdbc-1.1.1.jar`.
 
@@ -320,7 +320,7 @@ See [RFC 0012](docs/rfcs/0012-high-traffic-core-architecture.md) and [RFC 0013](
 
 YAZA provides first-class standard library drivers with wire-protocol implementations plus the **YBIF** binary interchange format:
 
-1. **YazaBase 1.2.0 (`std/db/yazabase` & `std/db/yazabase_embedded`):** Tier 1/2/3 Embedded + Clustered ACID SQL engine with 16 KiB Clustered B+Tree indexing, ARIES write-ahead logging, CLOCK LRU Buffer Pool (`3.560 µs` median warm point SELECT, `page_read = 0`), 64-entry Prepared Plan Cache, 10k-row direct streaming aggregates, Group Commit (`100 tx → 1 fsync`), explicit MVCC (`BEGIN`/`COMMIT`/`ROLLBACK`/`SAVEPOINT`), Transparent Page Encryption (`YDE1`, AES-256-CTR + HMAC), Vector Search (Flat + HNSW), FTS BM25, PITR & CDC, Horizontal FNV-1a Sharding (`66.7 ns/route`), Online Schema Migrations, Native Binary JSONB (`YJB1`), WAL Streaming Replication, Raft-Lite HA, and `pgwire v3` (`16.0 (YazaBase 1.2.0)`). The performance figures published for these paths are the **v1.1.1 baseline measured on 2026-11-27**, not new v1.2.0 benchmark claims. The separately versioned JDBC 4.2 driver remains `yazabase-jdbc-1.1.1.jar`; mobile KV persistence is exposed through `std/db/yazabase_mobile_kv`.
+1. **YazaBase 1.3.0 (`std/db/yazabase` & `std/db/yazabase_embedded`):** Tier 1/2/3 Embedded + Clustered ACID SQL engine with 16 KiB Clustered B+Tree indexing, ARIES write-ahead logging, CLOCK LRU Buffer Pool (`3.560 µs` median warm point SELECT, `page_read = 0`), 64-entry Prepared Plan Cache, 10k-row direct streaming aggregates, Group Commit (`100 tx → 1 fsync`), explicit MVCC (`BEGIN`/`COMMIT`/`ROLLBACK`/`SAVEPOINT`), Transparent Page Encryption (`YDE1`, AES-256-CTR + HMAC), Vector Search (Flat + HNSW), FTS BM25, PITR & CDC, Horizontal FNV-1a Sharding (`66.7 ns/route`), Online Schema Migrations, Native Binary JSONB (`YJB1`), WAL Streaming Replication, Raft-Lite HA, and `pgwire v3` (`16.0 (YazaBase 1.3.0)`). The performance figures published for these paths are the **v1.1.1 baseline measured on 2026-11-27**, not new v1.3.0 benchmark claims. The separately versioned JDBC 4.2 driver remains `yazabase-jdbc-1.1.1.jar`; mobile KV persistence is exposed through `std/db/yazabase_mobile_kv`.
 2. **YBIF Binary Format (`std/ybif` & `yazabase_result_encode_ybif`):** Deterministic binary wire format with 4-byte magic (`YBIF`), versioned header, and length-prefixed typed cells — direct C encoder runs **2.17× faster** & **24.6% smaller** than JSON across `20,000` × 16-row SQL batches (`8.255 ms`, `896 B` vs `17.947 ms`, `1,188 B`); scalar `std/ybif` runs **1.86× faster** & **31.9% smaller**.
 3. **PostgreSQL (`std/db/postgres` & `std/pg/transport`):** Pure YAZA client implementing PostgreSQL Wire Protocol v3, SCRAM-SHA-256 authentication with channel-binding support, native socket TLS (`SSLRequest` + `libcurl` TLS upgrade + loopback `getpeername` inspection), native 16-byte `CancelRequest`, and typed `DbValue` mapping.
 4. **MySQL (`std/db/mysql`):** Wire Protocol v10 client with `caching_sha2_password` scramble and command batching.
