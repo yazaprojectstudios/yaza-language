@@ -1,28 +1,127 @@
-# Bounded process-local PostgreSQL connection pool primitives.
-# Applications pass a SHA-256 identity digest, never a raw connection URI.
-# Checkout returns an existing positive connection handle, or a negative
-# reservation token when the caller must open and attach a new connection.
+# Bounded process-local PostgreSQL connection pool built on Mutex & nonblocking TCP handles.
+use "std/sync"
+use "std/time"
+use "std/net"
 
-fn pg_pool_checkout(identity: Bytes, maximum: Number, acquire_timeout_ms: Number, idle_timeout_ms: Number) -> Result[Number, Text]:
-    return pg_pool_checkout_native(identity, maximum, acquire_timeout_ms, idle_timeout_ms)
+shape PgPool:
+    lock: Mutex
+    maximum: Number
+    idle_timeout_ms: Number
+    idle_conns: List[Number]
+    idle_last_used_ms: List[Number]
+    active_count: List[Number]
+    next_res_id: List[Number]
 
-fn pg_pool_checkout_environment(identity: Bytes) -> Result[Number, Text]:
-    return pg_pool_checkout_environment_native(identity)
+fn pg_pool_create(maximum: Number, idle_timeout_ms: Number) -> Result[PgPool, Text]:
+    if maximum < 1 or maximum > 64:
+        return err("postgres pool: maximum size must be between 1 and 64")
+    if idle_timeout_ms < 1 or idle_timeout_ms > 86400000:
+        return err("postgres pool: idle timeout must be between 1 and 86400000 ms")
+    let active: List[Number] = List[Number]()
+    list_push(active, 0)
+    let next_id: List[Number] = List[Number]()
+    list_push(next_id, -1)
+    let idle_c: List[Number] = List[Number]()
+    let idle_t: List[Number] = List[Number]()
+    var i: Number = 0
+    while i < maximum:
+        list_push(idle_c, 0)
+        list_push(idle_t, 0)
+        set i = i + 1
+    return ok(PgPool(mutex_new(), maximum, idle_timeout_ms, idle_c, idle_t, active, next_id))
 
-fn pg_pool_environment_identity() -> Bytes:
-    return pg_pool_environment_identity_native()
+fn pg_pool_count_idle_locked(pool: PgPool) -> Number:
+    var c: Number = 0
+    var i: Number = 0
+    while i < pool.maximum:
+        if list_get(pool.idle_conns, i) > 0:
+            set c = c + 1
+        set i = i + 1
+    return c
 
-fn pg_pool_attach(reservation_token: Number, connection: Number) -> Boolean:
-    return pg_pool_attach_native(reservation_token, connection)
+fn pg_pool_acquire(pool: PgPool, acquire_timeout_ms: Number) -> Result[Number, Text]:
+    var timeout: Number = acquire_timeout_ms
+    if timeout < 1:
+        set timeout = 1
+    if timeout > 300000:
+        set timeout = 300000
+    let start: Number = monotonic_ms()
+    let deadline: Number = start + timeout
+    while true:
+        let now: Number = monotonic_ms()
+        let _lk: Boolean = mutex_lock(pool.lock)
+        # Reap expired idle handles and check for a reusable connection.
+        var picked: Number = 0
+        var i: Number = 0
+        while i < pool.maximum:
+            let conn: Number = list_get(pool.idle_conns, i)
+            if conn > 0:
+                let last_ms: Number = list_get(pool.idle_last_used_ms, i)
+                if now - last_ms > pool.idle_timeout_ms:
+                    list_set(pool.idle_conns, i, 0)
+                    list_set(pool.idle_last_used_ms, i, 0)
+                    let _cl: Result[Boolean, Text] = tcp_close(conn)
+                elif picked == 0:
+                    list_set(pool.idle_conns, i, 0)
+                    list_set(pool.idle_last_used_ms, i, 0)
+                    set picked = conn
+            set i = i + 1
+        let active: Number = list_get(pool.active_count, 0)
+        if picked > 0:
+            list_set(pool.active_count, 0, active + 1)
+            let _ul1: Boolean = mutex_unlock(pool.lock)
+            return ok(picked)
+        let idle_now: Number = pg_pool_count_idle_locked(pool)
+        if active + idle_now < pool.maximum:
+            let res_id: Number = list_get(pool.next_res_id, 0)
+            list_set(pool.next_res_id, 0, res_id - 1)
+            list_set(pool.active_count, 0, active + 1)
+            let _ul2: Boolean = mutex_unlock(pool.lock)
+            return ok(res_id)
+        let _ul3: Boolean = mutex_unlock(pool.lock)
+        if now >= deadline:
+            return err("postgres pool: acquisition timed out at pool capacity")
+        let _sp: Boolean = sleep_ms(5)
+    return err("postgres pool: unreachable")
 
-fn pg_pool_needs_ping(connection: Number, interval_ms: Number) -> Boolean:
-    return pg_pool_needs_ping_native(connection, interval_ms)
+fn pg_pool_release_conn(pool: PgPool, connection: Number, healthy: Boolean) -> Boolean:
+    let _lk: Boolean = mutex_lock(pool.lock)
+    let active: Number = list_get(pool.active_count, 0)
+    if active > 0:
+        list_set(pool.active_count, 0, active - 1)
+    var returned_to_idle: Boolean = false
+    if healthy and connection > 0:
+        let now: Number = monotonic_ms()
+        var i: Number = 0
+        while i < pool.maximum:
+            if list_get(pool.idle_conns, i) <= 0:
+                list_set(pool.idle_conns, i, connection)
+                list_set(pool.idle_last_used_ms, i, now)
+                set returned_to_idle = true
+                break
+            set i = i + 1
+    let _ul: Boolean = mutex_unlock(pool.lock)
+    if (not returned_to_idle) and connection > 0:
+        let _cl: Result[Boolean, Text] = tcp_close(connection)
+    return true
 
-# A closed socket is discarded even when the caller marks it healthy.
-# Register this defer before pg_scope_cleanup so LIFO cleanup runs the
-# transaction guard before the pool inspects the connection handle.
-fn pg_pool_release(connection_or_reservation: Number, healthy: Boolean) -> Boolean:
-    return pg_pool_release_native(connection_or_reservation, healthy)
+fn pg_pool_stats_json(pool: PgPool) -> Text:
+    let _lk: Boolean = mutex_lock(pool.lock)
+    let active: Number = list_get(pool.active_count, 0)
+    let idle: Number = pg_pool_count_idle_locked(pool)
+    let max_c: Number = pool.maximum
+    let _ul: Boolean = mutex_unlock(pool.lock)
+    return "{\"active\":" + number_text(active) + ",\"idle\":" + number_text(idle) + ",\"max\":" + number_text(max_c) + "}"
 
-fn pg_pool_stats(identity: Bytes) -> Text:
-    return pg_pool_stats_native(identity)
+fn pg_pool_destroy(pool: PgPool) -> Boolean:
+    let _lk: Boolean = mutex_lock(pool.lock)
+    var i: Number = 0
+    while i < pool.maximum:
+        let conn: Number = list_get(pool.idle_conns, i)
+        if conn > 0:
+            list_set(pool.idle_conns, i, 0)
+            let _cl: Result[Boolean, Text] = tcp_close(conn)
+        set i = i + 1
+    list_set(pool.active_count, 0, 0)
+    let _ul: Boolean = mutex_unlock(pool.lock)
+    return mutex_destroy(pool.lock)

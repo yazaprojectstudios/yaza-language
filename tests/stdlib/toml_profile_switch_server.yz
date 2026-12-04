@@ -1,0 +1,98 @@
+# Compiled-once HTTP server binary for testing live yaza.toml profile switching.
+# Reads ./yaza.toml (or YAZA_CONFIG_PATH) at startup and configures C Multi-Reactor + worker arenas dynamically.
+use "std/fs"
+use "std/config/api_config"
+use "std/server"
+use "std/http"
+use "std/sync"
+use "std/time"
+
+async fn profile_worker(srv: HttpServerHandle, cfg: ApiServiceConfig, req_fallback: Number, ren_fallback: Number, hold_ms: Number) -> Boolean:
+    while true:
+        let next_res: Result[Number, Text] = server_next_request(srv, 100)
+        if not result_is_ok(next_res):
+            break
+        let req_id: Number = result_unwrap(next_res)
+        if req_id < 0:
+            break
+        if req_id == 0:
+            continue
+
+        let eff_req: Number = server_req_arena_budget(srv, req_id, req_fallback)
+        let eff_ren: Number = server_req_render_budget(srv, req_id, ren_fallback)
+        arena_scope eff_req:
+            let raw_res: Result[Bytes, Text] = server_req_raw(req_id)
+            if not result_is_ok(raw_res):
+                let err_r: HttpResponse = http_response_bad_request(result_unwrap_error(raw_res), true)
+                let _sr: Result[Boolean, Text] = server_req_respond(req_id, http_format_response_with_cors(err_r, "err", false, ""), true)
+            else:
+                let raw: Bytes = result_unwrap(raw_res)
+                let close_conn: Boolean = http_request_wants_close(raw)
+                let p_res: Result[HttpRequest, Text] = http_parse_request(raw)
+                if not result_is_ok(p_res):
+                    let bad: HttpResponse = http_response_bad_request(result_unwrap_error(p_res), true)
+                    let _sr2: Result[Boolean, Text] = server_req_respond(req_id, http_format_response_with_cors(bad, "bad", false, ""), true)
+                else:
+                    let req: HttpRequest = result_unwrap(p_res)
+                    if text_find(req.query, "hold=1") >= 0:
+                        let _sl: Boolean = sleep_ms(hold_ms)
+                    var resp: HttpResponse = http_response_ok_json("{\"ok\":true,\"path\":\"" + req.path + "\",\"req_budget\":" + number_text(eff_req) + ",\"render_budget\":" + number_text(eff_ren) + ",\"body_len\":" + number_text(bytes_length(req.body)) + "}")
+                    if req.path == "/info":
+                        let r: ApiResourcesConfig = cfg.resources
+                        let info: Text = "{\"profile\":\"" + r.profile + "\",\"arena_mode\":\"" + r.arena_mode + "\",\"default_endpoint_profile\":\"" + cfg.default_endpoint_profile + "\",\"process_arena_limit\":" + number_text(r.process_arena_limit) + ",\"max_in_flight\":" + number_text(r.max_in_flight) + ",\"worker_threads\":" + number_text(r.worker_threads) + ",\"reactor_threads\":" + number_text(r.reactor_threads) + ",\"max_body\":" + number_text(cfg.max_request_body_bytes) + ",\"req_budget\":" + number_text(eff_req) + ",\"render_budget\":" + number_text(eff_ren) + ",\"worst_case_arena_bytes\":" + number_text(cfg.worst_case_arena_bytes) + "}"
+                        set resp = http_response_ok_json(info)
+                    elif req.path == "/metrics":
+                        let pm: Result[Text, Text] = server_metrics_prometheus(srv)
+                        if result_is_ok(pm):
+                            set resp = HttpResponse(200, "OK", "text/plain; version=0.0.4", bytes_from_text(result_unwrap(pm)))
+                    elif req.path == "/shutdown":
+                        set resp = http_response_ok_json("{\"stopping\":true}")
+                        arena_scope eff_ren:
+                            let wire_s: Bytes = http_format_response_keep_alive(resp, req.x_request_id, false)
+                            let _ws: Result[Boolean, Text] = server_req_respond(req_id, wire_s, true)
+                        let _st_req: Result[Boolean, Text] = server_stop(srv, 500)
+                        break
+                    arena_scope eff_ren:
+                        let wire: Bytes = http_format_response_keep_alive(resp, req.x_request_id, not close_conn)
+                        let _wr: Result[Boolean, Text] = server_req_respond(req_id, wire, close_conn)
+    return true
+
+start:
+    var cfg_path: Text = env_get("YAZA_CONFIG_PATH")
+    if cfg_path == "":
+        set cfg_path = "yaza.toml"
+    let parsed_res: Result[ApiServiceConfig, Text] = api_config_parse(file_read(cfg_path))
+    if not result_is_ok(parsed_res):
+        say "CONFIG_ERROR: " + result_unwrap_error(parsed_res)
+        exit(2)
+    let cfg: ApiServiceConfig = result_unwrap(parsed_res)
+    let srv_res: Result[HttpServerHandle, Text] = server_start_from_config(cfg)
+    if not result_is_ok(srv_res):
+        say "SERVER_ERROR: " + result_unwrap_error(srv_res)
+        exit(3)
+    let srv: HttpServerHandle = result_unwrap(srv_res)
+
+    let ready_file: Text = env_get("YAZA_READY_FILE")
+    if ready_file != "":
+        let _w: Number = file_write(ready_file, number_text(server_port(srv)) + "\n")
+    say "READY port=" + number_text(server_port(srv)) + " profile=" + cfg.resources.profile + " workers=" + number_text(cfg.resources.worker_threads) + " reactors=" + number_text(cfg.resources.reactor_threads)
+
+    let req_b: Number = cfg.resources.request_arena_ceiling
+    let ren_b: Number = server_render_arena_budget(cfg)
+    var hold_ms: Number = 250
+    let env_hold: Text = env_get("YAZA_TEST_HOLD_MS")
+    if env_hold != "":
+        let h_res: Result[Number, Text] = number_try_parse(env_hold)
+        if result_is_ok(h_res):
+            set hold_ms = result_unwrap(h_res)
+
+    let workers: List[Task[Boolean]] = List[Task[Boolean]]()
+    var wi: Number = 0
+    while wi < cfg.resources.worker_threads:
+        list_push(workers, spawn profile_worker(srv, cfg, req_b, ren_b, hold_ms))
+        set wi = wi + 1
+    var wj: Number = 0
+    while wj < list_count(workers):
+        let _d: Boolean = await list_get(workers, wj)
+        set wj = wj + 1
+    let _st: Result[Boolean, Text] = server_stop(srv, 500)

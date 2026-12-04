@@ -1,0 +1,205 @@
+# Distributed S3-Compatible Object Storage Client (AWS S3 / Cloudflare R2 / MinIO) with AWS SigV4.
+use "std/http_client"
+use "std/crypto/hash"
+use "std/time"
+
+shape S3Config:
+    endpoint: Text
+    region: Text
+    bucket: Text
+    access_key: Text
+    secret_key: Text
+    allow_http: Boolean
+
+fn s3_config_new(endpoint: Text, region: Text, bucket: Text, access_key: Text, secret_key: Text, allow_http: Boolean) -> S3Config:
+    var ep: Text = text_trim(endpoint)
+    while text_length(ep) > 1 and text_ends_with(ep, "/"):
+        set ep = text_slice(ep, 0, text_length(ep) - 1)
+    return S3Config(ep, text_trim(region), text_trim(bucket), access_key, secret_key, allow_http)
+
+fn s3_config_from_env() -> Result[S3Config, Text]:
+    let endpoint: Text = env_get("YAZA_S3_ENDPOINT")
+    let region: Text = env_get("YAZA_S3_REGION")
+    let bucket: Text = env_get("YAZA_S3_BUCKET")
+    let access_key: Text = env_get("YAZA_S3_ACCESS_KEY")
+    let secret_key: Text = env_get("YAZA_S3_SECRET_KEY")
+    let allow_raw: Text = env_get("YAZA_S3_ALLOW_HTTP")
+    if endpoint == "" or bucket == "" or access_key == "" or secret_key == "":
+        return err("S3 configuration requires YAZA_S3_ENDPOINT, YAZA_S3_BUCKET, YAZA_S3_ACCESS_KEY, and YAZA_S3_SECRET_KEY")
+    var reg: Text = region
+    if reg == "":
+        set reg = "us-east-1"
+    let allow_http: Boolean = allow_raw == "1" or allow_raw == "true"
+    return ok(s3_config_new(endpoint, reg, bucket, access_key, secret_key, allow_http))
+
+fn s3_hex_byte_upper(v: Number) -> Text:
+    let digits: Text = "0123456789ABCDEF"
+    let hi: Number = (v / 16) % 16
+    let lo: Number = v % 16
+    return text_slice(digits, hi, 1) + text_slice(digits, lo, 1)
+
+fn s3_url_encode(raw: Text, encode_slash: Boolean) -> Text:
+    let len: Number = text_length(raw)
+    let parts: TextList = text_list()
+    var i: Number = 0
+    while i < len:
+        let b: Number = text_byte(raw, i)
+        let unreserved: Boolean = (b >= 65 and b <= 90) or (b >= 97 and b <= 122) or (b >= 48 and b <= 57) or b == 45 or b == 46 or b == 95 or b == 126
+        if unreserved or ((not encode_slash) and b == 47):
+            list_push(parts, text_slice(raw, i, 1))
+        else:
+            list_push(parts, "%" + s3_hex_byte_upper(b))
+        set i = i + 1
+    return text_join(parts, "")
+
+fn s3_endpoint_host(endpoint: Text) -> Text:
+    var rest: Text = endpoint
+    let scheme_pos: Number = text_find(rest, "://")
+    if scheme_pos >= 0:
+        set rest = text_slice(rest, scheme_pos + 3, text_length(rest) - scheme_pos - 3)
+    let slash_pos: Number = text_find(rest, "/")
+    if slash_pos >= 0:
+        return text_slice(rest, 0, slash_pos)
+    return rest
+
+fn s3_endpoint_path_prefix(endpoint: Text) -> Text:
+    var rest: Text = endpoint
+    let scheme_pos: Number = text_find(rest, "://")
+    if scheme_pos >= 0:
+        set rest = text_slice(rest, scheme_pos + 3, text_length(rest) - scheme_pos - 3)
+    let slash_pos: Number = text_find(rest, "/")
+    if slash_pos >= 0:
+        return text_slice(rest, slash_pos, text_length(rest) - slash_pos)
+    return ""
+
+fn s3_normalize_object_key(key: Text) -> Result[Text, Text]:
+    let trimmed: Text = text_trim(key)
+    if trimmed == "" or text_length(trimmed) > 512:
+        return err("S3 object key must be 1..512 bytes")
+    if text_find(trimmed, "..") >= 0 or text_find(trimmed, "\\") >= 0:
+        return err("S3 object key contains illegal traversal sequence")
+    var out: Text = trimmed
+    while text_starts_with(out, "/"):
+        set out = text_slice(out, 1, text_length(out) - 1)
+    if out == "":
+        return err("S3 object key cannot be empty")
+    return ok(out)
+
+fn s3_format_utc(epoch_sec: Number) -> TextList:
+    # Howard Hinnant civil-from-days algorithm over non-negative epoch seconds.
+    var sec: Number = epoch_sec
+    if sec < 0:
+        set sec = 0
+    let days: Number = sec / 86400
+    let rem: Number = sec - days * 86400
+    let hour: Number = rem / 3600
+    let minute: Number = (rem - hour * 3600) / 60
+    let second: Number = rem % 60
+    let z: Number = days + 719468
+    let era: Number = z / 146097
+    let doe: Number = z - era * 146097
+    let yoe: Number = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+    var year: Number = yoe + era * 400
+    let doy: Number = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp: Number = (5 * doy + 2) / 153
+    let day: Number = doy - (153 * mp + 2) / 5 + 1
+    var month: Number = mp - 9
+    if mp < 10:
+        set month = mp + 3
+    if month <= 2:
+        set year = year + 1
+    let date_stamp: Text = time_pad4(year) + time_pad2(month) + time_pad2(day)
+    let amz_date: Text = date_stamp + "T" + time_pad2(hour) + time_pad2(minute) + time_pad2(second) + "Z"
+    let out: TextList = text_list()
+    list_push(out, date_stamp)
+    list_push(out, amz_date)
+    return out
+
+fn s3_signing_key(secret_key: Text, date_stamp: Text, region: Text, service: Text) -> Bytes:
+    let k_secret: Bytes = bytes_from_text("AWS4" + secret_key)
+    let k_date: Bytes = crypto_hmac_sha256(k_secret, bytes_from_text(date_stamp))
+    let _z1: Number = bytes_zeroize(k_secret)
+    let k_region: Bytes = crypto_hmac_sha256(k_date, bytes_from_text(region))
+    let k_service: Bytes = crypto_hmac_sha256(k_region, bytes_from_text(service))
+    let k_signing: Bytes = crypto_hmac_sha256(k_service, bytes_from_text("aws4_request"))
+    return k_signing
+
+fn s3_presign_url(cfg: S3Config, method: Text, object_key: Text, expires_seconds: Number, now_epoch_sec: Number) -> Result[Text, Text]:
+    if expires_seconds < 1 or expires_seconds > 604800:
+        return err("S3 presign expiration must be between 1 and 604800 seconds")
+    let clean_key: Text = s3_normalize_object_key(object_key)?
+    let host: Text = s3_endpoint_host(cfg.endpoint)
+    let prefix: Text = s3_endpoint_path_prefix(cfg.endpoint)
+    if host == "" or cfg.bucket == "":
+        return err("S3 endpoint and bucket must be set")
+    let stamps: TextList = s3_format_utc(now_epoch_sec)
+    let date_stamp: Text = list_get(stamps, 0)
+    let amz_date: Text = list_get(stamps, 1)
+    let credential_scope: Text = date_stamp + "/" + cfg.region + "/s3/aws4_request"
+    let canonical_uri: Text = prefix + "/" + s3_url_encode(cfg.bucket, true) + "/" + s3_url_encode(clean_key, false)
+    let query_params: Text = "X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential=" + s3_url_encode(cfg.access_key + "/" + credential_scope, true) + "&X-Amz-Date=" + amz_date + "&X-Amz-Expires=" + number_text(expires_seconds) + "&X-Amz-SignedHeaders=host"
+    let canonical_headers: Text = "host:" + host + "\n"
+    let canonical_request: Text = method + "\n" + canonical_uri + "\n" + query_params + "\n" + canonical_headers + "\nhost\nUNSIGNED-PAYLOAD"
+    let string_to_sign: Text = "AWS4-HMAC-SHA256\n" + amz_date + "\n" + credential_scope + "\n" + crypto_sha256_hex(canonical_request)
+    let sig_key: Bytes = s3_signing_key(cfg.secret_key, date_stamp, cfg.region, "s3")
+    let sig_hex: Text = crypto_bytes_to_hex(crypto_hmac_sha256(sig_key, bytes_from_text(string_to_sign)))
+    let _zk: Number = bytes_zeroize(sig_key)
+    return ok(cfg.endpoint + "/" + s3_url_encode(cfg.bucket, true) + "/" + s3_url_encode(clean_key, false) + "?" + query_params + "&X-Amz-Signature=" + sig_hex)
+
+fn s3_signed_request(cfg: S3Config, method: Text, object_key: Text, content_type: Text, payload: Bytes, max_response_bytes: Number) -> Result[HttpClientResponse, Text]:
+    let clean_key: Text = s3_normalize_object_key(object_key)?
+    let host: Text = s3_endpoint_host(cfg.endpoint)
+    let prefix: Text = s3_endpoint_path_prefix(cfg.endpoint)
+    if host == "" or cfg.bucket == "":
+        return err("S3 endpoint and bucket must be set")
+    let stamps: TextList = s3_format_utc(unix_ms() / 1000)
+    let date_stamp: Text = list_get(stamps, 0)
+    let amz_date: Text = list_get(stamps, 1)
+    let payload_hash: Text = crypto_bytes_to_hex(crypto_sha256(payload))
+    let credential_scope: Text = date_stamp + "/" + cfg.region + "/s3/aws4_request"
+    let canonical_uri: Text = prefix + "/" + s3_url_encode(cfg.bucket, true) + "/" + s3_url_encode(clean_key, false)
+    var canonical_headers: Text = ""
+    var signed_headers: Text = ""
+    var req_headers: Text = ""
+    if content_type != "":
+        set canonical_headers = "content-type:" + content_type + "\nhost:" + host + "\nx-amz-content-sha256:" + payload_hash + "\nx-amz-date:" + amz_date + "\n"
+        set signed_headers = "content-type;host;x-amz-content-sha256;x-amz-date"
+        set req_headers = "Content-Type: " + content_type + "\n"
+    else:
+        set canonical_headers = "host:" + host + "\nx-amz-content-sha256:" + payload_hash + "\nx-amz-date:" + amz_date + "\n"
+        set signed_headers = "host;x-amz-content-sha256;x-amz-date"
+    let canonical_request: Text = method + "\n" + canonical_uri + "\n\n" + canonical_headers + "\n" + signed_headers + "\n" + payload_hash
+    let string_to_sign: Text = "AWS4-HMAC-SHA256\n" + amz_date + "\n" + credential_scope + "\n" + crypto_sha256_hex(canonical_request)
+    let sig_key: Bytes = s3_signing_key(cfg.secret_key, date_stamp, cfg.region, "s3")
+    let sig_hex: Text = crypto_bytes_to_hex(crypto_hmac_sha256(sig_key, bytes_from_text(string_to_sign)))
+    let _zk: Number = bytes_zeroize(sig_key)
+    let auth_header: Text = "AWS4-HMAC-SHA256 Credential=" + cfg.access_key + "/" + credential_scope + ", SignedHeaders=" + signed_headers + ", Signature=" + sig_hex
+    set req_headers = req_headers + "x-amz-content-sha256: " + payload_hash + "\nx-amz-date: " + amz_date + "\nAuthorization: " + auth_header
+    let url: Text = cfg.endpoint + "/" + s3_url_encode(cfg.bucket, true) + "/" + s3_url_encode(clean_key, false)
+    return http_client_request_ex(method, url, req_headers, payload, 15000, max_response_bytes, cfg.allow_http)
+
+fn s3_put_object(cfg: S3Config, object_key: Text, content_type: Text, data: Bytes) -> Result[Text, Text]:
+    var ct: Text = content_type
+    if ct == "":
+        set ct = "application/octet-stream"
+    let resp: HttpClientResponse = s3_signed_request(cfg, "PUT", object_key, ct, data, 65536)?
+    if resp.status_code < 200 or resp.status_code >= 300:
+        return err("S3 PUT rejected with HTTP " + number_text(resp.status_code))
+    let etag: Text = http_client_header_get(resp.headers_text, "ETag")
+    if etag != "":
+        return ok(etag)
+    return ok("ok")
+
+fn s3_get_object(cfg: S3Config, object_key: Text, max_bytes: Number) -> Result[Bytes, Text]:
+    let resp: HttpClientResponse = s3_signed_request(cfg, "GET", object_key, "", bytes_empty(), max_bytes)?
+    if resp.status_code == 404:
+        return err("S3 object not found")
+    if resp.status_code < 200 or resp.status_code >= 300:
+        return err("S3 GET failed with HTTP " + number_text(resp.status_code))
+    return ok(resp.body)
+
+fn s3_delete_object(cfg: S3Config, object_key: Text) -> Result[Boolean, Text]:
+    let resp: HttpClientResponse = s3_signed_request(cfg, "DELETE", object_key, "", bytes_empty(), 65536)?
+    if resp.status_code < 200 or resp.status_code >= 300:
+        return err("S3 DELETE failed with HTTP " + number_text(resp.status_code))
+    return ok(true)

@@ -1,0 +1,169 @@
+# E2E & Validation Test Suite for RFC-0013 Per-Endpoint QoS Profiles,
+# Shared Bulkhead Pools, Group Sub-Caps, Shorthand [api.routes], and Dynamic Arena Scoping.
+use "std/config/api_config"
+use "std/server"
+use "std/http"
+use "std/net"
+use "std/sync"
+use "std/time"
+
+async fn qos_e2e_worker(srv: HttpServerHandle, hold_gate: AtomicNumber, slow_entered: AtomicNumber, req_budget: Number, ren_budget: Number) -> Boolean:
+    while true:
+        let next_res: Result[Number, Text] = server_next_request(srv, 100)
+        if not result_is_ok(next_res):
+            break
+        let req_id: Number = result_unwrap(next_res)
+        if req_id < 0:
+            break
+        if req_id == 0:
+            continue
+
+        let eff_req: Number = server_req_arena_budget(srv, req_id, req_budget)
+        let eff_ren: Number = server_req_render_budget(srv, req_id, ren_budget)
+        arena_scope eff_req:
+            let raw: Bytes = result_unwrap(server_req_raw(req_id))
+            let close_conn: Boolean = http_request_wants_close(raw)
+            let parsed: HttpRequest = result_unwrap(http_parse_request(raw))
+            if text_find(parsed.query, "hold=1") >= 0:
+                let _s: AtomicNumber = atomic_store(slow_entered, 1)
+                while atomic_load(hold_gate) != 0:
+                    let _sl: Boolean = sleep_ms(5)
+
+            var body_out: Text = "{\"path\":\"" + parsed.path + "\",\"req_budget\":" + number_text(eff_req) + ",\"render_budget\":" + number_text(eff_ren) + ",\"body_len\":" + number_text(bytes_length(parsed.body)) + "}"
+            var ctype: Text = "application/json"
+            if parsed.path == "/metrics":
+                let pm: Result[Text, Text] = server_metrics_prometheus(srv)
+                if result_is_ok(pm):
+                    set body_out = result_unwrap(pm)
+                    set ctype = "text/plain; version=0.0.4"
+            let resp: HttpResponse = HttpResponse(200, "OK", ctype, bytes_from_text(body_out))
+            arena_scope eff_ren:
+                let wire: Bytes = http_format_response_with_cors(resp, parsed.x_request_id, not close_conn, "")
+                let _wr: Result[Boolean, Text] = server_req_respond(req_id, wire, close_conn)
+    return true
+
+fn send_http(port: Number, raw_req: Text) -> Text:
+    let fd: Number = result_unwrap(tcp_connect("127.0.0.1", port, 3000))
+    let _w: Number = result_unwrap(tcp_write(fd, bytes_from_text(raw_req), 3000))
+    let r: Bytes = result_unwrap(tcp_read(fd, 16384, 4000))
+    let _c: Result[Boolean, Text] = tcp_close(fd)
+    return bytes_to_text(r)
+
+fn assert_err_contains(toml_txt: Text, needle: Text) -> Boolean:
+    let r: Result[ApiServiceConfig, Text] = api_config_parse(toml_txt)
+    if result_is_ok(r):
+        say "EXPECTED FAILURE for needle=" + needle + " but config parsed!"
+        assert false
+    let msg: Text = result_unwrap_error(r)
+    if text_find(msg, needle) < 0:
+        say "UNEXPECTED ERROR: got '" + msg + "', expected '" + needle + "'"
+        assert false
+    return true
+
+start:
+    # 1. Full Marketplace RFC-0013 TOML Parsing & Worst-Case Footprint Verification
+    var mkt_toml: Text = "[service]\nname = \"marketplace-api\"\n"
+    set mkt_toml = mkt_toml + "[api]\nbind = \"127.0.0.1:19981\"\nmax_request_body_bytes = 65536\ndefault_endpoint_profile = \"standard\"\n"
+    set mkt_toml = mkt_toml + "[api.resources]\narena_mode = \"adaptive\"\nprocess_arena_limit = \"768MiB\"\nmax_in_flight = 32\nworker_threads = 6\nreactor_threads = 2\n"
+    set mkt_toml = mkt_toml + "[api.profiles.probe]\nrequest_arena_floor = \"32KiB\"\nrequest_arena_initial = \"64KiB\"\nrequest_arena_ceiling = \"128KiB\"\nmax_request_body_bytes = 0\nread_timeout_ms = 2000\n"
+    set mkt_toml = mkt_toml + "[api.profiles.standard]\nrequest_arena_floor = \"256KiB\"\nrequest_arena_initial = \"1MiB\"\nrequest_arena_ceiling = \"4MiB\"\nmax_request_body_bytes = 65536\nread_timeout_ms = 10000\n"
+    set mkt_toml = mkt_toml + "[api.profiles.heavy_upload]\nrequest_arena_floor = \"1MiB\"\nrequest_arena_initial = \"4MiB\"\nrequest_arena_ceiling = \"64MiB\"\nmax_request_body_bytes = 16777216\nread_timeout_ms = 60000\nmax_in_flight = 6\nretry_after_sec = 2\n"
+    set mkt_toml = mkt_toml + "[api.profiles.report_export]\nrequest_arena_floor = \"512KiB\"\nrequest_arena_initial = \"2MiB\"\nrequest_arena_ceiling = \"32MiB\"\nmax_request_body_bytes = 16384\nread_timeout_ms = 20000\nmax_in_flight = 4\nretry_after_sec = 3\n"
+    set mkt_toml = mkt_toml + "[api.routes]\n\"GET|HEAD /healthz\" = \"probe\"\n\"GET /metrics\" = \"probe\"\n\"GET|POST /api/v1/reports/*\" = \"report_export\"\n"
+    set mkt_toml = mkt_toml + "[[api.endpoints]]\nmatches = [\n    \"/api/v1/media/attachment\",\n    \"/api/v1/imports/csv\"\n]\nmethods = [\"POST\"]\nprofile = \"heavy_upload\"\nmax_in_flight = 1\n"
+    set mkt_toml = mkt_toml + "[[api.endpoints]]\nmatch = \"/api/v1/media/avatar\"\nmethods = [\"POST\"]\nprofile = \"heavy_upload\"\nmax_request_body_bytes = 2097152\nmax_in_flight = 3\n"
+
+    let cfg_res: Result[ApiServiceConfig, Text] = api_config_parse(mkt_toml)
+    if not result_is_ok(cfg_res):
+        say "PARSE ERROR: " + result_unwrap_error(cfg_res)
+        assert false
+    let cfg: ApiServiceConfig = result_unwrap(cfg_res)
+    assert cfg.default_endpoint_profile == "standard"
+    assert list_count(cfg.endpoint_profiles) == 4
+    assert list_count(cfg.endpoint_groups) == 2
+    assert list_count(cfg.route_policies) == 6
+    # 6*64MiB + 4*32MiB + 22*4MiB = 384 + 128 + 88 = 600 MiB (629145600 B) <= 768 MiB!
+    assert cfg.worst_case_arena_bytes == 629145600
+    assert cfg.worst_case_arena_warning == ""
+    let cfg_json: Text = api_config_to_json(cfg)
+    assert text_find(cfg_json, "\"worst_case_arena_bytes\":629145600") >= 0
+    assert text_find(cfg_json, "\"default_endpoint_profile\":\"standard\"") >= 0
+    say "Gate 1 (Full RFC-0013 TOML + Worst-Case Bound): PASS"
+
+    # 2. Fail-Closed Negative Validation Tests
+    let _n1: Boolean = assert_err_contains("[api.profiles.bad]\nworker_threads = 4\n", "global-only setting 'worker_threads'")
+    let _n2: Boolean = assert_err_contains("[[api.endpoints]]\nmatch = \"/a\"\nprocess_arena_limit = \"1GiB\"\n", "global-only setting 'process_arena_limit'")
+    let _n3: Boolean = assert_err_contains("[api]\ndefault_endpoint_profile = \"missing\"\n", "default_endpoint_profile")
+    let _n4: Boolean = assert_err_contains("[api.profiles.up]\nmax_in_flight = 6\n[[api.endpoints]]\nmatch = \"/up\"\nprofile = \"up\"\nmax_in_flight = 8\n", "exceeds profile 'up' pool max_in_flight")
+    let _n5: Boolean = assert_err_contains("[api.profiles.p]\n[api.routes]\n\"GET /x\" = \"p\"\n[[api.endpoints]]\nmatch = \"/x\"\nmethods = [\"GET\"]\nprofile = \"p\"\n", "duplicate endpoint/route")
+    let _n6: Boolean = assert_err_contains("[api.profiles.p]\n[api.routes]\n\"GET /api/*/items\" = \"p\"\n", "only permitted as a trailing suffix")
+    say "Gate 2 (Fail-Closed Validation): PASS"
+
+    # 3. Live Multi-Reactor QoS E2E Test
+    let srv: HttpServerHandle = result_unwrap(server_start_from_config(cfg))
+    let port: Number = server_port(srv)
+    assert port > 0
+
+    let hold_gate: AtomicNumber = atomic_create(0)
+    let slow_entered: AtomicNumber = atomic_create(0)
+    let workers: List[Task[Boolean]] = List[Task[Boolean]]()
+    var wi: Number = 0
+    while wi < 6:
+        list_push(workers, spawn qos_e2e_worker(srv, hold_gate, slow_entered, cfg.resources.request_arena_ceiling, server_render_arena_budget(cfg)))
+        set wi = wi + 1
+
+    # 3a. /healthz resolves probe profile (128KiB ceiling = 131072) & rejects body CL>0 with 413
+    let h_ok: Text = send_http(port, "GET /healthz HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+    assert text_find(h_ok, "200 OK") >= 0
+    assert text_find(h_ok, "\"req_budget\":131072") >= 0
+    let h_413: Text = send_http(port, "GET /healthz HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 4\r\nConnection: close\r\n\r\ntest")
+    assert text_find(h_413, "413 Payload Too Large") >= 0
+
+    # 3b. /api/v1/orders resolves default standard profile (4MiB = 4194304, max_body=64KiB -> 70KB gets 413)
+    let s_ok: Text = send_http(port, "GET /api/v1/orders HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+    assert text_find(s_ok, "200 OK") >= 0 and text_find(s_ok, "\"req_budget\":4194304") >= 0
+    let s_413: Text = send_http(port, "POST /api/v1/orders HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 70000\r\nConnection: close\r\n\r\n")
+    assert text_find(s_413, "413") >= 0
+
+    # 3c. /api/v1/media/attachment accepts 70,000-byte body (> global 64KiB!) under heavy_upload (64MiB = 67108864)
+    var big_chunk: Text = ""
+    var bi: Number = 0
+    while bi < 7000:
+        set big_chunk = big_chunk + "0123456789"
+        set bi = bi + 1
+    assert text_length(big_chunk) == 70000
+    let up_ok: Text = send_http(port, "POST /api/v1/media/attachment HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 70000\r\nConnection: close\r\n\r\n" + big_chunk)
+    assert text_find(up_ok, "200 OK") >= 0
+    assert text_find(up_ok, "\"req_budget\":67108864") >= 0
+    assert text_find(up_ok, "\"body_len\":70000") >= 0
+
+    # 3d. Group Sub-Cap Bulkhead Isolation: hold 1 on attachment (sub-cap 1) -> imports/csv gets 503 Retry-After: 2, while avatar & healthz get 200 OK!
+    let _hg: AtomicNumber = atomic_store(hold_gate, 1)
+    let _se: AtomicNumber = atomic_store(slow_entered, 0)
+    let fd_hold: Number = result_unwrap(tcp_connect("127.0.0.1", port, 3000))
+    let _wh: Number = result_unwrap(tcp_write(fd_hold, bytes_from_text("POST /api/v1/media/attachment?hold=1 HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"), 3000))
+    let _wait: Boolean = sleep_ms(80)
+    assert atomic_load(slow_entered) == 1
+
+    let csv_503: Text = send_http(port, "POST /api/v1/imports/csv HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+    assert text_find(csv_503, "503 Service Unavailable") >= 0
+    assert text_find(csv_503, "Retry-After: 2") >= 0
+
+    let _hg0: AtomicNumber = atomic_store(hold_gate, 0)
+    let av_ok: Text = send_http(port, "POST /api/v1/media/avatar HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+    assert text_find(av_ok, "200 OK") >= 0
+    let hold_resp: Text = bytes_to_text(result_unwrap(tcp_read(fd_hold, 4096, 3000)))
+    assert text_find(hold_resp, "200 OK") >= 0
+    let _ch: Result[Boolean, Text] = tcp_close(fd_hold)
+
+    let metrics_out: Text = send_http(port, "GET /metrics HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+    assert text_find(metrics_out, "yaza_reactor_profile_rejected_total{profile=\"heavy_upload\",code=\"503\"} 1") >= 0
+    assert text_find(metrics_out, "yaza_reactor_profile_rejected_total{profile=\"probe\",code=\"413\"} 1") >= 0
+    say "Gate 3 (Live Reactor QoS E2E + Bulkhead + Early 413 + Arena Budgets): PASS"
+
+    assert result_unwrap(server_stop(srv, 1000))
+    var wj: Number = 0
+    while wj < list_count(workers):
+        let _d: Boolean = await list_get(workers, wj)
+        set wj = wj + 1
+    say "ALL RFC-0013 QOS BULKHEAD TESTS PASSED!"

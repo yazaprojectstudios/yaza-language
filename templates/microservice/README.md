@@ -1,12 +1,12 @@
 # {{project_name}} (Cloud-Native Microservice)
 
-Microservice built on **Hexagonal Architecture (Ports & Adapters)**, **YazaBase Embedded SQL Engine**, **Live HTTP/1.1 Keep-Alive Listener**, and **Core 2 Async/Await (`spawn` & `await`)**.
+Microservice built on **Hexagonal Architecture (Ports & Adapters)**, **Multi-Reactor HTTP/1.1 (`kqueue`/`epoll` + `std/server.yz`)**, **YazaBase Embedded SQL Engine**, **Transactional Outbox (`outbox_events` + `std/outbox.yz`)**, and **Core 2 Async/Await (`spawn` & `await`)**.
 
 ## Architecture Layout
-- `src/domain/`: Pure entities & Domain Events (`Order`, `OrderCreatedEvent`) with zero I/O dependencies.
-- `src/ports/`: Async repository ports (`std/db/yazabase` parameterized SQL + `std/csv`).
-- `src/adapters/`: Inbound HTTP adapter (`GET /healthz`, `/readyz`, `/metrics`, `GET /api/v1/orders`, `GET /api/v1/orders/:id`, `POST /api/v1/orders`).
-- `src/main.yz`: Multi-worker HTTP/1.1 bootstrap (`8` concurrent `spawn` accept workers + per-request `arena_scope`) and `YAZA_SELF_TEST=1` mode.
+- `src/domain/`: Pure entities & Domain Events (`Order`, `OrderCreatedEvent`) with zero I/O dependencies (verified by `yaza arch check`).
+- `src/ports/`: Async repository & outbox persistence ports (`std/db/yazabase` parameterized SQL + `std/csv`).
+- `src/adapters/`: Inbound HTTP adapter (`GET /healthz`, `/readyz`, `/metrics`, `GET /api/v1/orders`, `GET /api/v1/orders/:id`, `POST /api/v1/orders`) and `outbox_publisher.yz`.
+- `src/main.yz`: Multi-Reactor bootstrap (`reactor_threads = "auto"`, `worker_threads = "auto"`, bounded `request_arena_ceiling` + `render_budget` `arena_scope`) and `YAZA_SELF_TEST=1` mode.
 
 ## Database Setup & Running the Service
 

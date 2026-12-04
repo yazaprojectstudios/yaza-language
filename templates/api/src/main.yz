@@ -1,8 +1,9 @@
 # Production HTTP API Server: {{project_name}}
-# Features: Transactional YazaBase SQL Engine, Complete 6-Route CRUD, Multi-Chunk Body Framing,
-# HTTP/1.1 Keep-Alive, Atomic Rate Limiting, Fail-Closed Auth Secret, Structured JSON Logs, & /metrics.
+# Features: Multi-Reactor kqueue/epoll + Worker Pool, Split-Phase Zero-GC Arena,
+# Transactional YazaBase SQL Engine, Complete 6-Route CRUD, RBAC Auth, Structured JSON Logs & /metrics.
 use "application"
-use "std/net"
+use "std/server"
+use "std/http"
 use "std/json"
 use "std/sync"
 use "std/log"
@@ -12,11 +13,6 @@ use "std/web/request"
 use "std/web/response"
 use "std/web/multipart"
 use "std/web/media"
-
-shape HttpReadOutcome:
-    ok_read: Boolean
-    raw: Bytes
-    error_response: Option[HttpResponse]
 
 fn parse_product_input_from_body(body_text: Text) -> ProductInput:
     let id_opt: Option[Text] = json_extract_string(body_text, "id")
@@ -30,84 +26,15 @@ fn parse_product_input_from_body(body_text: Text) -> ProductInput:
         set avail_opt = some(false)
     return ProductInput(id_opt, name_opt, price_opt, curr_opt, avail_opt)
 
-fn header_end_index(raw_text: Text) -> Number:
-    let crlf: Number = text_find(raw_text, "\r\n\r\n")
-    if crlf >= 0: return crlf + 4
-    let lf: Number = text_find(raw_text, "\n\n")
-    if lf >= 0: return lf + 2
-    return -1
-
-fn request_wants_close(raw_text: Text) -> Boolean:
-    if text_find(raw_text, "Connection: close") >= 0 or text_find(raw_text, "connection: close") >= 0:
-        return true
-    if text_find(raw_text, "HTTP/1.0") >= 0 and text_find(raw_text, "keep-alive") < 0:
-        return true
-    return false
-
-fn read_bounded_http_request(client_fd: Number, max_body_bytes: Number) -> HttpReadOutcome:
-    var header_buf: Bytes = bytes_empty()
-    let body_chunks: List[Bytes] = List[Bytes]()
-    let header_limit: Number = 16384
-    var hdr_end: Number = -1
-    var content_len: Number = 0
-    var total_read: Number = 0
-    var chunks: Number = 0
-
-    while chunks < 2048:
-        var ask: Number = 65536
-        if hdr_end >= 0:
-            let rem: Number = (hdr_end + content_len) - total_read
-            if rem <= 0:
-                break
-            set ask = rem
-            if ask > 262144:
-                set ask = 262144
-        let rd: Result[Bytes, Text] = tcp_read(client_fd, ask, 5000)
-        if not result_is_ok(rd): break
-        let chunk: Bytes = result_unwrap(rd)
-        let clen: Number = bytes_length(chunk)
-        if clen == 0: break
-        set total_read = total_read + clen
-        if hdr_end < 0:
-            set header_buf = bytes_concat(header_buf, chunk)
-            let cur_hdr_len: Number = bytes_length(header_buf)
-            let raw_hdr_pos: Number = http_find_header_end_bytes(header_buf)
-            if cur_hdr_len > header_limit and raw_hdr_pos < 0:
-                return HttpReadOutcome(false, bytes_empty(), some(http_response_payload_too_large("HTTP header exceeds 16 KiB limit", true)))
-            if raw_hdr_pos >= 0:
-                set hdr_end = raw_hdr_pos + 4
-                let hdr_req_res: Result[HttpRequest, Text] = http_parse_request_headers(bytes_slice(header_buf, 0, hdr_end))
-                if not result_is_ok(hdr_req_res):
-                    return HttpReadOutcome(false, bytes_empty(), some(http_response_bad_request(result_unwrap_error(hdr_req_res), true)))
-                set content_len = result_unwrap(hdr_req_res).content_length
-                if content_len > max_body_bytes:
-                    return HttpReadOutcome(false, bytes_empty(), some(http_response_payload_too_large("request body exceeds configured limit", true)))
-                list_push(body_chunks, header_buf)
-        else:
-            list_push(body_chunks, chunk)
-        if hdr_end >= 0 and total_read >= hdr_end + content_len:
-            let joined_res: Result[Bytes, Text] = bytes_join(body_chunks)
-            if not result_is_ok(joined_res):
-                return HttpReadOutcome(false, bytes_empty(), some(http_response_payload_too_large("request body exceeds arena limit", true)))
-            let joined: Bytes = result_unwrap(joined_res)
-            return HttpReadOutcome(true, bytes_slice(joined, 0, hdr_end + content_len), none)
-        set chunks = chunks + 1
-
-    if total_read == 0:
-        return HttpReadOutcome(false, bytes_empty(), none)
-    if list_count(body_chunks) > 0:
-        let j_res: Result[Bytes, Text] = bytes_join(body_chunks)
-        if result_is_ok(j_res):
-            return HttpReadOutcome(true, result_unwrap(j_res), none)
-    return HttpReadOutcome(true, header_buf, none)
-
-fn api_media_dir() -> Text:
+fn api_media_dir(cfg_uploads_dir: Text) -> Text:
     let env_dir: Text = env_get("YAZA_UPLOADS_DIR")
     if env_dir != "":
         return env_dir
+    if cfg_uploads_dir != "":
+        return cfg_uploads_dir
     return "./uploads"
 
-fn dispatch_api_media(wreq: WebRequest) -> Option[WebResponse]:
+fn dispatch_api_media(wreq: WebRequest, uploads_dir: Text) -> Option[WebResponse]:
     let path: Text = wreq.http.path
     let method: Text = wreq.http.method
     if path == "/api/media" and method == "POST":
@@ -123,9 +50,9 @@ fn dispatch_api_media(wreq: WebRequest) -> Option[WebResponse]:
         let up: HttpUploadedFile = list_get(mform.files, 0)
         let mime_opt: Option[Text] = multipart_sniff_mime(up.data, up.filename)
         if not option_is_some(mime_opt):
-            return some(web_from_http_response(http_response_bad_request("unsupported or spoofed media file type", true)))
+            return some(web_from_http_response(http_response_json(415, "{\"error\":{\"code\":\"UNSUPPORTED_MEDIA_TYPE\",\"message\":\"unsupported or spoofed media file type\",\"status\":415}}")))
         let stored_name: Text = number_text(time_now_unix_ms()) + "-" + up.filename
-        let save_res: Result[Text, Text] = multipart_save_vfs(api_media_dir(), stored_name, up.data)
+        let save_res: Result[Text, Text] = multipart_save_vfs(uploads_dir, stored_name, up.data)
         if not result_is_ok(save_res):
             return some(web_from_http_response(http_response_internal_error("failed to store media: " + result_unwrap_error(save_res), true)))
         let final_name: Text = result_unwrap(save_res)
@@ -134,13 +61,13 @@ fn dispatch_api_media(wreq: WebRequest) -> Option[WebResponse]:
     if text_starts_with(path, "/api/media/") and (method == "GET" or method == "HEAD"):
         let fname: Text = text_slice(path, 11, text_length(path) - 11)
         let as_dl: Boolean = text_find(wreq.http.query, "download=1") >= 0
-        let mres: Result[WebResponse, Text] = media_serve_vfs(api_media_dir(), fname, wreq.range_header, wreq.if_none_match, as_dl, 524288)
+        let mres: Result[WebResponse, Text] = media_serve_vfs(uploads_dir, fname, wreq.range_header, wreq.if_none_match, as_dl, 524288)
         if result_is_ok(mres):
             return some(result_unwrap(mres))
         return some(web_from_http_response(http_response_not_found("media asset not found", true)))
     return none
 
-fn dispatch_http_request(req: HttpRequest, m_total: AtomicNumber, m_errors: AtomicNumber) -> HttpResponse:
+fn dispatch_http_request(req: HttpRequest, m_total: AtomicNumber, m_errors: AtomicNumber, reactor_prom: Text) -> HttpResponse:
     let _t_inc: AtomicNumber = atomic_add(m_total, 1)
     if req.method == "OPTIONS":
         return http_response_no_content()
@@ -161,6 +88,7 @@ fn dispatch_http_request(req: HttpRequest, m_total: AtomicNumber, m_errors: Atom
         set prom = prom + "# HELP yaza_http_errors_total Total 5xx or readiness errors\n"
         set prom = prom + "# TYPE yaza_http_errors_total counter\n"
         set prom = prom + "yaza_http_errors_total " + number_text(errs) + "\n"
+        set prom = prom + reactor_prom
         return HttpResponse(200, "OK", "text/plain; version=0.0.4", bytes_from_text(prom))
 
     if req.path == "/api/products" and (req.method == "GET" or req.method == "HEAD"):
@@ -184,84 +112,63 @@ fn dispatch_http_request(req: HttpRequest, m_total: AtomicNumber, m_errors: Atom
             return product_http_delete_sync(req, id)
     return http_response_not_found("route not found", true)
 
-fn handle_client_connection(client_fd: Number, max_body_bytes: Number, max_in_flight: Number, m_in_flight: AtomicNumber, m_total: AtomicNumber, m_errors: AtomicNumber, m_rate_limited: AtomicNumber, logger: Logger) -> Boolean:
-    var keep_alive: Boolean = true
-    var req_on_conn: Number = 0
-    while keep_alive and req_on_conn < 64:
-        var continue_conn: Boolean = false
-        arena_scope 67108864:
-            let rd_out: HttpReadOutcome = read_bounded_http_request(client_fd, max_body_bytes)
-            if not rd_out.ok_read:
-                if option_is_some(rd_out.error_response):
-                    let wire_err: Bytes = http_format_response_keep_alive(option_unwrap(rd_out.error_response), "req-limit", false)
-                    let _wr: Result[Number, Text] = tcp_write(client_fd, wire_err, 5000)
+async fn api_worker_loop(srv: HttpServerHandle, uploads_dir: Text, request_budget: Number, render_budget: Number, m_total: AtomicNumber, m_errors: AtomicNumber, logger: Logger) -> Boolean:
+    while true:
+        let next_res: Result[Number, Text] = server_next_request(srv, 100)
+        if not result_is_ok(next_res):
+            break
+        let req_id_num: Number = result_unwrap(next_res)
+        if req_id_num < 0:
+            break
+        if req_id_num == 0:
+            continue
+        let started_ns: Number = time_now_monotonic_ns()
+        let eff_req_budget: Number = server_req_arena_budget(srv, req_id_num, request_budget)
+        let eff_render_budget: Number = server_req_render_budget(srv, req_id_num, render_budget)
+        arena_scope eff_req_budget:
+            let raw_res: Result[Bytes, Text] = server_req_raw(req_id_num)
+            if not result_is_ok(raw_res):
+                let err_r: HttpResponse = http_response_bad_request(result_unwrap_error(raw_res), true)
+                let _sr: Result[Boolean, Text] = server_req_respond(req_id_num, http_format_response_with_cors(err_r, "req-err", false, ""), true)
             else:
-                set req_on_conn = req_on_conn + 1
-                let hdr_text: Text = web_header_block_text(rd_out.raw)
-                if req_on_conn >= 64 or request_wants_close(hdr_text):
-                    set keep_alive = false
-
-                let started_ns: Number = time_now_monotonic_ns()
-                let cur_in_flight: Number = atomic_fetch_add(m_in_flight, 1)
-                let wreq_res: Result[WebRequest, Text] = web_parse_request(rd_out.raw)
-                var resp_status: Number = 400
-                var wire: Bytes = bytes_empty()
-                var req_id: Text = "req-" + number_text(req_on_conn)
-                var log_method: Text = "UNKNOWN"
-                var log_path: Text = "/"
-
-                if result_is_ok(wreq_res):
+                let raw: Bytes = result_unwrap(raw_res)
+                let wants_close: Boolean = http_request_wants_close(raw)
+                let wreq_res: Result[WebRequest, Text] = web_parse_request(raw)
+                if not result_is_ok(wreq_res):
+                    let bad: HttpResponse = http_response_bad_request(result_unwrap_error(wreq_res), true)
+                    let _sr2: Result[Boolean, Text] = server_req_respond(req_id_num, http_format_response_with_cors(bad, "req-bad", false, ""), true)
+                else:
                     let wreq: WebRequest = result_unwrap(wreq_res)
                     let req: HttpRequest = wreq.http
-                    set log_method = req.method
-                    set log_path = req.path
-                    if req.x_request_id != "":
-                        set req_id = req.x_request_id
-                    if cur_in_flight >= max_in_flight:
-                        let _rl: AtomicNumber = atomic_add(m_rate_limited, 1)
-                        let busy: HttpResponse = http_response_service_unavailable("maximum in-flight concurrency limit reached", true)
-                        set resp_status = busy.status_code
-                        set wire = http_format_response_keep_alive(busy, req_id, keep_alive)
+                    var req_id: Text = req.x_request_id
+                    if req_id == "":
+                        set req_id = "req-" + number_text(started_ns)
+                    var reactor_prom: Text = ""
+                    if req.path == "/metrics":
+                        let pm: Result[Text, Text] = server_metrics_prometheus(srv)
+                        if result_is_ok(pm):
+                            set reactor_prom = result_unwrap(pm)
+                    # Business logic + YazaBase SQL + media VFS I/O inside bounded request arena.
+                    let media_opt: Option[WebResponse] = dispatch_api_media(wreq, uploads_dir)
+                    var resp_status: Number = 200
+                    if option_is_some(media_opt):
+                        let mresp: WebResponse = option_unwrap(media_opt)
+                        set resp_status = mresp.status_code
+                        arena_scope eff_render_budget:
+                            let wire_m: Bytes = web_format_response(mresp, req_id, not wants_close)
+                            let _wm: Result[Boolean, Text] = server_req_respond(req_id_num, wire_m, wants_close)
                     else:
-                        let media_opt: Option[WebResponse] = dispatch_api_media(wreq)
-                        if option_is_some(media_opt):
-                            let mresp: WebResponse = option_unwrap(media_opt)
-                            set resp_status = mresp.status_code
-                            set wire = web_format_response(mresp, req_id, keep_alive)
-                        else:
-                            let hresp: HttpResponse = dispatch_http_request(req, m_total, m_errors)
-                            set resp_status = hresp.status_code
-                            set wire = http_format_response_keep_alive(hresp, req_id, keep_alive)
-                else:
-                    set keep_alive = false
-                    let bad: HttpResponse = http_response_bad_request("malformed HTTP request", true)
-                    set resp_status = bad.status_code
-                    set wire = http_format_response_keep_alive(bad, req_id, false)
-                let _dec: AtomicNumber = atomic_add(m_in_flight, -1)
-
-                if resp_status >= 500:
-                    let _er: AtomicNumber = atomic_add(m_errors, 1)
-
-                let wr_res: Result[Number, Text] = tcp_write(client_fd, wire, 5000)
-                let elapsed_ms: Number = (time_now_monotonic_ns() - started_ns) / 1000000
-                let access_json: Text = "{\"method\":\"" + json_escape_text(log_method) + "\",\"path\":\"" + json_escape_text(log_path) + "\",\"status\":" + number_text(resp_status) + ",\"latency_ms\":" + number_text(elapsed_ms) + ",\"request_id\":\"" + json_escape_text(req_id) + "\"}"
-                let _li: Boolean = log_info(logger, "http_request", access_json)
-                if result_is_ok(wr_res) and keep_alive:
-                    set continue_conn = true
-        if not continue_conn:
-            break
-
-    let _cl: Result[Boolean, Text] = tcp_close(client_fd)
-    return true
-
-async fn api_worker_loop(accept_lock: Mutex, listener: Number, max_body_bytes: Number, max_in_flight: Number, m_in_flight: AtomicNumber, m_total: AtomicNumber, m_errors: AtomicNumber, m_rate_limited: AtomicNumber, logger: Logger) -> Boolean:
-    while true:
-        let _lk: Boolean = mutex_lock(accept_lock)
-        let acc_res: Result[Number, Text] = tcp_accept(listener, 1000)
-        let _unlk: Boolean = mutex_unlock(accept_lock)
-        if result_is_ok(acc_res):
-            let client_fd: Number = result_unwrap(acc_res)
-            let _ok: Boolean = handle_client_connection(client_fd, max_body_bytes, max_in_flight, m_in_flight, m_total, m_errors, m_rate_limited, logger)
+                        let hresp: HttpResponse = dispatch_http_request(req, m_total, m_errors, reactor_prom)
+                        set resp_status = hresp.status_code
+                        # Response wire formatting + immediate send inside render arena.
+                        arena_scope eff_render_budget:
+                            let wire_h: Bytes = http_format_response_keep_alive(hresp, req_id, not wants_close)
+                            let _wh: Result[Boolean, Text] = server_req_respond(req_id_num, wire_h, wants_close)
+                    if resp_status >= 500:
+                        let _er: AtomicNumber = atomic_add(m_errors, 1)
+                    let elapsed_ms: Number = (time_now_monotonic_ns() - started_ns) / 1000000
+                    let access_json: Text = "{\"method\":\"" + json_escape_text(req.method) + "\",\"path\":\"" + json_escape_text(req.path) + "\",\"status\":" + number_text(resp_status) + ",\"latency_ms\":" + number_text(elapsed_ms) + ",\"request_id\":\"" + json_escape_text(req_id) + "\"}"
+                    let _li: Boolean = log_info(logger, "http_request", access_json)
     return true
 
 fn load_effective_service_config() -> ApiServiceConfig:
@@ -274,6 +181,7 @@ fn load_effective_service_config() -> ApiServiceConfig:
 start:
     let logger: Logger = logger_create("{{project_name}}", "INFO")
     let cfg: ApiServiceConfig = load_effective_service_config()
+    let uploads_dir: Text = api_media_dir(cfg.web.uploads_dir)
 
     let auth_cfg_check: Result[Boolean, Text] = api_auth_validate_config()
     if not result_is_ok(auth_cfg_check):
@@ -288,38 +196,35 @@ start:
         let _le2: Boolean = log_error(logger, "startup_yazabase_failed", "Failed to initialize YazaBase SQL storage")
         exit(1)
 
-    let m_in_flight: AtomicNumber = atomic_create(0)
     let m_total: AtomicNumber = atomic_create(0)
     let m_errors: AtomicNumber = atomic_create(0)
-    let m_rate_limited: AtomicNumber = atomic_create(0)
 
     if env_get("YAZA_SELF_TEST") == "1":
         let admin_jwt: Text = api_issue_token_jwt("user-admin", "admin", 3600)
         let viewer_jwt: Text = api_issue_token_jwt("user-viewer", "viewer", 3600)
         arena_scope 1048576:
             let create_req: HttpRequest = HttpRequest("POST", "/api/products", "", "application/json", "application/json", "Bearer " + admin_jwt, "self-1", 0, bytes_empty(), "{\"id\":\"sku-003\",\"name\":\"Mechanical Keyboard\",\"priceMinor\":750000,\"currency\":\"IDR\",\"available\":true}")
-            let c_res: HttpResponse = dispatch_http_request(create_req, m_total, m_errors)
+            let c_res: HttpResponse = dispatch_http_request(create_req, m_total, m_errors, "")
             assert(c_res.status_code == 201)
             let patch_req: HttpRequest = HttpRequest("PATCH", "/api/products/sku-003", "", "application/json", "application/json", "Bearer " + admin_jwt, "self-2", 0, bytes_empty(), "{\"priceMinor\":699000}")
-            let p_res: HttpResponse = dispatch_http_request(patch_req, m_total, m_errors)
+            let p_res: HttpResponse = dispatch_http_request(patch_req, m_total, m_errors, "")
             assert(p_res.status_code == 200)
             let put_req: HttpRequest = HttpRequest("PUT", "/api/products/sku-003", "", "application/json", "application/json", "Bearer " + admin_jwt, "self-2b", 0, bytes_empty(), "{\"name\":\"Keyboard Pro\",\"priceMinor\":799000,\"currency\":\"IDR\",\"available\":true}")
-            let u_res: HttpResponse = dispatch_http_request(put_req, m_total, m_errors)
+            let u_res: HttpResponse = dispatch_http_request(put_req, m_total, m_errors, "")
             assert(u_res.status_code == 200)
             let ready_req: HttpRequest = HttpRequest("GET", "/readyz", "", "application/json", "", "", "self-r", 0, bytes_empty(), "")
-            let r_res: HttpResponse = dispatch_http_request(ready_req, m_total, m_errors)
+            let r_res: HttpResponse = dispatch_http_request(ready_req, m_total, m_errors, "")
             assert(r_res.status_code == 200)
             let metrics_req: HttpRequest = HttpRequest("GET", "/metrics", "", "text/plain", "", "", "self-m", 0, bytes_empty(), "")
-            let m_res: HttpResponse = dispatch_http_request(metrics_req, m_total, m_errors)
+            let m_res: HttpResponse = dispatch_http_request(metrics_req, m_total, m_errors, "")
             assert(m_res.status_code == 200)
             let v_post_req: HttpRequest = HttpRequest("POST", "/api/products", "", "application/json", "application/json", "Bearer " + viewer_jwt, "self-3", 0, bytes_empty(), "{\"id\":\"sku-999\",\"name\":\"Blocked\",\"priceMinor\":1000}")
-            let f_res: HttpResponse = dispatch_http_request(v_post_req, m_total, m_errors)
+            let f_res: HttpResponse = dispatch_http_request(v_post_req, m_total, m_errors, "")
             assert(f_res.status_code == 403)
             let d_req: HttpRequest = HttpRequest("DELETE", "/api/products/sku-003", "", "application/json", "application/json", "Bearer " + admin_jwt, "self-4", 0, bytes_empty(), "")
-            let d_res: HttpResponse = dispatch_http_request(d_req, m_total, m_errors)
+            let d_res: HttpResponse = dispatch_http_request(d_req, m_total, m_errors, "")
             assert(d_res.status_code == 204)
 
-            # Media Upload (multipart/form-data) + Range 206 Streaming + Attachment Download
             let bnd: Text = "----ApiMediaSelfTest"
             let pdf_raw: Bytes = bytes_from_text("%PDF-1.7\nYAZA API Media Streaming Test Payload 0123456789\n%%EOF\n")
             var mp: Bytes = bytes_from_text("--" + bnd + "\r\nContent-Disposition: form-data; name=\"file\"; filename=\"guide.pdf\"\r\nContent-Type: application/pdf\r\n\r\n")
@@ -327,31 +232,30 @@ start:
             set mp = bytes_concat(mp, bytes_from_text("\r\n--" + bnd + "--\r\n"))
             let up_hdr: Text = "POST /api/media HTTP/1.1\r\nHost: 127.0.0.1:8080\r\nAuthorization: Bearer " + admin_jwt + "\r\nContent-Type: multipart/form-data; boundary=" + bnd + "\r\nContent-Length: " + number_text(bytes_length(mp)) + "\r\n\r\n"
             let up_wreq: WebRequest = result_unwrap(web_parse_request(bytes_concat(bytes_from_text(up_hdr), mp)))
-            let up_res: WebResponse = option_unwrap(dispatch_api_media(up_wreq))
+            let up_res: WebResponse = option_unwrap(dispatch_api_media(up_wreq, uploads_dir))
             assert(up_res.status_code == 201)
-            let up_json: Text = bytes_to_text(up_res.body)
-            let stored_opt: Option[Text] = json_extract_string(up_json, "stored_name")
+            let stored_opt: Option[Text] = json_extract_string(bytes_to_text(up_res.body), "stored_name")
             assert(option_is_some(stored_opt))
             let stored_file: Text = option_unwrap(stored_opt)
             let dl_wreq: WebRequest = result_unwrap(web_parse_request(bytes_from_text("GET /api/media/" + stored_file + "?download=1 HTTP/1.1\r\nHost: 127.0.0.1:8080\r\n\r\n")))
-            let dl_res: WebResponse = option_unwrap(dispatch_api_media(dl_wreq))
+            let dl_res: WebResponse = option_unwrap(dispatch_api_media(dl_wreq, uploads_dir))
             assert(dl_res.status_code == 200 and text_find(dl_res.content_disposition, "attachment") >= 0)
             let rng_wreq: WebRequest = result_unwrap(web_parse_request(bytes_from_text("GET /api/media/" + stored_file + " HTTP/1.1\r\nHost: 127.0.0.1:8080\r\nRange: bytes=0-15\r\n\r\n")))
-            let rng_res: WebResponse = option_unwrap(dispatch_api_media(rng_wreq))
+            let rng_res: WebResponse = option_unwrap(dispatch_api_media(rng_wreq, uploads_dir))
             assert(rng_res.status_code == 206 and bytes_length(rng_res.body) == 16)
         say "API_PRODUCTION_SELF_TEST: PASS"
         exit(0)
 
-    let listener_res: Result[Number, Text] = tcp_listen(cfg.bind_host, cfg.bind_port, 128)
-    if not result_is_ok(listener_res):
-        let _le3: Boolean = log_error(logger, "tcp_listen_failed", result_unwrap_error(listener_res))
+    let srv_res: Result[HttpServerHandle, Text] = server_start_from_config(cfg)
+    if not result_is_ok(srv_res):
+        let _le3: Boolean = log_error(logger, "http_server_start_failed", result_unwrap_error(srv_res))
         exit(1)
-    let listener: Number = result_unwrap(listener_res)
+    let srv: HttpServerHandle = result_unwrap(srv_res)
 
     let demo_jwt: Text = api_issue_token_jwt("user-admin", "admin", 3600)
     say "=== {{project_name}} Production API Service ==="
-    say "Profile: " + cfg.resources.profile + " (arena_mode = " + cfg.resources.arena_mode + ") | max_in_flight = " + number_text(cfg.resources.max_in_flight) + " | DB: YazaBase SQL (ACID)"
-    say "Server listening on http://" + cfg.bind_host + ":" + number_text(cfg.bind_port)
+    say "Profile: " + cfg.resources.profile + " | reactors = " + number_text(cfg.resources.reactor_threads) + ", workers = " + number_text(cfg.resources.worker_threads) + ", max_in_flight = " + number_text(cfg.resources.max_in_flight) + " | DB: YazaBase SQL (ACID)"
+    say "Server listening on http://" + cfg.bind_host + ":" + number_text(server_port(srv))
     say "Endpoints:"
     say "  GET    /healthz  |  /readyz  |  /metrics"
     say "  GET    /api/products"
@@ -365,13 +269,15 @@ start:
     if env_get("YAZA_ENV") != "production":
         say "Demo Bearer JWT (admin): " + demo_jwt
 
-    let accept_lock: Mutex = mutex_create(1)
+    let request_budget: Number = cfg.resources.request_arena_ceiling
+    let render_budget: Number = server_render_arena_budget(cfg)
     let workers: List[Task[Boolean]] = List[Task[Boolean]]()
     var wi: Number = 0
-    while wi < 8:
-        list_push(workers, spawn api_worker_loop(accept_lock, listener, cfg.max_request_body_bytes, cfg.resources.max_in_flight, m_in_flight, m_total, m_errors, m_rate_limited, logger))
+    while wi < cfg.resources.worker_threads:
+        list_push(workers, spawn api_worker_loop(srv, uploads_dir, request_budget, render_budget, m_total, m_errors, logger))
         set wi = wi + 1
     var wj: Number = 0
     while wj < list_count(workers):
         let _done: Boolean = await list_get(workers, wj)
         set wj = wj + 1
+    let _stopped: Result[Boolean, Text] = server_stop(srv, 500)

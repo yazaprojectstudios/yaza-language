@@ -192,6 +192,7 @@ int32_t yaza_vfs_v1_create_exclusive(int64_t root, const YazaTextV1 *name, int64
 /* Returns bounded root-child names as NUL-separated bytes; the final name is also NUL-terminated. */
 int32_t yaza_vfs_v1_list_names(int64_t root, YazaBytesV1 *out_bytes, char **out_error);
 int32_t yaza_vfs_v1_lock_exclusive(int64_t root, const YazaTextV1 *name, int64_t *out_handle, char **out_error);
+int32_t yaza_vfs_v1_lock_shared(int64_t root, const YazaTextV1 *name, int64_t *out_handle, char **out_error);
 int32_t yaza_vfs_v1_file_size(int64_t file, int64_t *out_size, char **out_error);
 int32_t yaza_vfs_v1_read_exact(int64_t file, int64_t offset, int64_t length, YazaBytesV1 *out_bytes, char **out_error);
 int32_t yaza_vfs_v1_write_exact(int64_t file, int64_t offset, const YazaBytesV1 *bytes, int64_t *out_written, char **out_error);
@@ -202,7 +203,7 @@ int32_t yaza_vfs_v1_sync_directory(int64_t root, char **out_error);
 int32_t yaza_vfs_v1_remove(int64_t root, const YazaTextV1 *name, char **out_error);
 int32_t yaza_vfs_v1_rename(int64_t root, const YazaTextV1 *old_name, const YazaTextV1 *new_name, char **out_error);
 int32_t yaza_vfs_v1_close(int64_t handle, char **out_error);
-#define YAZA_NET_V1_MAX_HANDLES 256U
+#define YAZA_NET_V1_MAX_HANDLES 65536U
 #define YAZA_NET_V1_MAX_TRANSFER_BYTES (16ULL * 1024ULL * 1024ULL)
 int32_t yaza_net_v1_listen(const YazaTextV1 *host, int64_t port, int64_t backlog, int64_t *out_handle, char **out_error);
 int32_t yaza_net_v1_connect(const YazaTextV1 *host, int64_t port, int64_t timeout_ms, int64_t *out_handle, char **out_error);
@@ -213,6 +214,11 @@ int32_t yaza_net_v1_write(int64_t connection, const YazaBytesV1 *bytes, int64_t 
 int32_t yaza_net_v1_https_request(const YazaTextV1 *method, const YazaTextV1 *url,
     const YazaBytesV1 *body, const YazaTextV1 *bearer_token,
     int64_t timeout_ms, int64_t max_response_bytes, YazaBytesV1 *out_wire, char **out_error);
+/* Extended outbound HTTP/HTTPS client with custom headers & response headers. */
+int32_t yaza_net_v1_http_client_request(const YazaTextV1 *method, const YazaTextV1 *url,
+    const YazaTextV1 *headers_text, const YazaBytesV1 *body,
+    int64_t timeout_ms, int64_t max_response_bytes, int64_t allow_http,
+    YazaBytesV1 *out_wire, char **out_error);
 /* Fixed Gmail/Brevo endpoints; STARTTLS and certificate verification required. */
 /* Process-local, bounded username-hash login limiter. Returns zero when denied. */
 int32_t yaza_security_v1_login_attempt(const YazaTextV1 *key_hex, int64_t now_ms, int32_t reset);
@@ -224,10 +230,39 @@ int32_t yaza_net_v1_close(int64_t handle, char **out_error);
 int32_t yaza_net_v1_pair_create(int64_t *out_handle, char **out_error);
 int32_t yaza_net_v1_pair_peer(int64_t handle, int64_t *out_peer_handle, char **out_error);
 int32_t yaza_net_v1_peer_is_loopback(int64_t connection, char **out_error);
+int32_t yaza_net_v1_peer_ip_bytes(int64_t connection, YazaBytesV1 *out_bytes, char **out_error);
 int32_t yaza_net_v1_tls_is_active(int64_t connection, char **out_error);
 int32_t yaza_net_v1_tls_client_with_ca(int64_t connection, const YazaTextV1 *host, const YazaTextV1 *root_cert, int64_t timeout_ms, char **out_error);
 int32_t yaza_net_v1_pg_set_cancel_key(int64_t connection, int64_t pid, int64_t secret, char **out_error);
 int32_t yaza_net_v1_pg_cancel(int64_t connection, int64_t timeout_ms, char **out_error);
+/* Non-blocking Multi-Reactor HTTP/1.1 Server Engine (SO_REUSEPORT + kqueue/epoll). */
+int32_t yaza_reactor_v1_server_create(const YazaTextV1 *host, int64_t port, int64_t backlog,
+    int64_t reactor_threads, int64_t *out_handle, char **out_error);
+int32_t yaza_reactor_v1_server_set_limits(int64_t srv_handle, int64_t max_body_bytes, int64_t max_header_bytes,
+    int64_t max_in_flight, int64_t read_timeout_ms, int64_t idle_timeout_ms, int64_t max_keepalive, char **out_error);
+int32_t yaza_reactor_v1_server_set_default_profile(int64_t srv_handle, int64_t profile_idx,
+    int64_t req_arena_budget, int64_t render_arena_budget, int64_t work_units, int64_t retry_after_sec, char **out_error);
+int32_t yaza_reactor_v1_server_add_profile(int64_t srv_handle, const YazaTextV1 *name, int64_t max_body_bytes,
+    int64_t read_timeout_ms, int64_t max_in_flight, int64_t retry_after_sec,
+    int64_t req_arena_budget, int64_t render_arena_budget, int64_t *out_profile_idx, char **out_error);
+int32_t yaza_reactor_v1_server_set_profile_work_units(int64_t srv_handle, int64_t profile_idx,
+    int64_t work_units, char **out_error);
+int32_t yaza_reactor_v1_server_add_route_group(int64_t srv_handle, int64_t max_in_flight, int64_t max_body_bytes,
+    int64_t read_timeout_ms, int64_t retry_after_sec, int64_t req_arena_budget,
+    int64_t render_arena_budget, int64_t work_units, int64_t *out_group_idx, char **out_error);
+int32_t yaza_reactor_v1_server_bind_route(int64_t srv_handle, const YazaTextV1 *methods_pipe,
+    const YazaTextV1 *path_pattern, int64_t is_prefix, int64_t profile_idx, int64_t group_idx, char **out_error);
+int32_t yaza_reactor_v1_server_start(int64_t srv_handle, char **out_error);
+int32_t yaza_reactor_v1_server_port(int64_t srv_handle, int64_t *out_port, char **out_error);
+int32_t yaza_reactor_v1_server_next_request(int64_t srv_handle, int64_t timeout_ms, int64_t *out_req_id, char **out_error);
+int32_t yaza_reactor_v1_req_raw(int64_t req_id, YazaBytesV1 *out_bytes, char **out_error);
+int32_t yaza_reactor_v1_req_peer_ip_bytes(int64_t req_id, YazaBytesV1 *out_bytes, char **out_error);
+int32_t yaza_reactor_v1_req_arena_budget(int64_t req_id, int64_t *out_bytes, char **out_error);
+int32_t yaza_reactor_v1_req_render_budget(int64_t req_id, int64_t *out_bytes, char **out_error);
+int32_t yaza_reactor_v1_req_work_units(int64_t req_id, int64_t *out_units, char **out_error);
+int32_t yaza_reactor_v1_req_respond(int64_t req_id, const YazaBytesV1 *wire_bytes, int64_t close_conn, char **out_error);
+int32_t yaza_reactor_v1_server_stop(int64_t srv_handle, int64_t drain_timeout_ms, char **out_error);
+int32_t yaza_reactor_v1_server_metrics_prom(int64_t srv_handle, YazaBytesV1 *out_bytes, char **out_error);
 void yaza_crypto_v1_sha256(const unsigned char *data, uint64_t length, YazaBytesV1 *out_bytes);
 void yaza_crypto_v1_hmac_sha256(const unsigned char *key, uint64_t key_length, const unsigned char *message, uint64_t message_length, YazaBytesV1 *out_bytes);
 int32_t yaza_crypto_v1_pbkdf2_sha256(const unsigned char *password, uint64_t password_length, const unsigned char *salt, uint64_t salt_length, int64_t iterations, int64_t key_length, YazaBytesV1 *out_bytes, char **out_error);
@@ -284,6 +319,7 @@ int64_t yaza_rt_v1_atomic_handle_create(int64_t initial);
 int64_t yaza_rt_v1_atomic_handle_load(int64_t handle);
 int32_t yaza_rt_v1_atomic_handle_store(int64_t handle, int64_t value);
 int64_t yaza_rt_v1_atomic_handle_add(int64_t handle, int64_t delta);
+int32_t yaza_rt_v1_atomic_handle_destroy(int64_t handle);
 
 int64_t yaza_rt_v1_channel_create(int64_t capacity);
 int32_t yaza_rt_v1_channel_send(int64_t handle, int64_t value);
@@ -291,6 +327,15 @@ int32_t yaza_rt_v1_channel_recv(int64_t handle, int64_t *out_value);
 int32_t yaza_rt_v1_channel_close(int64_t handle);
 int32_t yaza_rt_v1_channel_is_full(int64_t handle);
 int32_t yaza_rt_v1_channel_is_closed(int64_t handle);
+int32_t yaza_rt_v1_channel_destroy(int64_t handle);
+
+int32_t yaza_rt_v1_install_shutdown_signals(void);
+int32_t yaza_rt_v1_shutdown_requested(void);
+
+YazaTextV1 *yaza_rt_v1_ttl_cache_get(const YazaTextV1 *key);
+int32_t yaza_rt_v1_ttl_cache_set(const YazaTextV1 *key, const YazaTextV1 *value, int64_t ttl_ms);
+int32_t yaza_rt_v1_ttl_cache_remove(const YazaTextV1 *key);
+int64_t yaza_rt_v1_ttl_cache_clear(void);
 /* POSIX thread primitive: spawn returns 0 on success or a pthread error code.
    join blocks, consumes the handle only on success, and returns 0 or an error.
    The context remains caller-owned and must stay valid until successful join.

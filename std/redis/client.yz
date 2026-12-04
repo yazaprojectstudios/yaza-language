@@ -1,0 +1,274 @@
+# Pooled Thread-Safe Redis RESP Client built on std/net, std/sync & std/time.
+use "std/net"
+use "std/sync"
+use "std/time"
+
+shape RedisPool:
+    host: Text
+    port: Number
+    password: Text
+    lock: Mutex
+    idle_conns: List[Number]
+    max_conns: Number
+    timeout_ms: Number
+
+fn redis_pool_create(host: Text, port: Number, password: Text, max_conns: Number, timeout_ms: Number) -> Result[RedisPool, Text]:
+    if text_trim(host) == "" or port < 1 or port > 65535:
+        return err("redis: invalid host or port")
+    var cap: Number = max_conns
+    if cap < 1:
+        set cap = 1
+    if cap > 128:
+        set cap = 128
+    var to: Number = timeout_ms
+    if to < 50:
+        set to = 50
+    let slots: List[Number] = List[Number]()
+    var i: Number = 0
+    while i < cap:
+        list_push(slots, 0)
+        set i = i + 1
+    return ok(RedisPool(text_trim(host), port, password, mutex_new(), slots, cap, to))
+
+fn redis_pool_destroy(pool: RedisPool) -> Boolean:
+    let _lk: Boolean = mutex_lock(pool.lock)
+    var i: Number = 0
+    while i < pool.max_conns:
+        let conn: Number = list_get(pool.idle_conns, i)
+        if conn > 0:
+            list_set(pool.idle_conns, i, 0)
+            let _cl: Result[Boolean, Text] = tcp_close(conn)
+        set i = i + 1
+    let _ul: Boolean = mutex_unlock(pool.lock)
+    return mutex_destroy(pool.lock)
+
+fn redis_encode_command(args: TextList) -> Bytes:
+    let count: Number = list_count(args)
+    let parts: TextList = text_list()
+    list_push(parts, "*" + number_text(count) + "\r\n")
+    var i: Number = 0
+    while i < count:
+        let item: Text = list_get(args, i)
+        list_push(parts, "$" + number_text(text_length(item)) + "\r\n" + item + "\r\n")
+        set i = i + 1
+    return bytes_from_text(text_join(parts, ""))
+
+fn redis_write_all(conn: Number, data: Bytes, timeout_ms: Number) -> Result[Boolean, Text]:
+    let total: Number = bytes_length(data)
+    var sent: Number = 0
+    let deadline: Number = monotonic_ms() + timeout_ms
+    while sent < total:
+        let remaining: Number = deadline - monotonic_ms()
+        if remaining <= 0:
+            return err("redis: write timed out")
+        let chunk: Bytes = bytes_slice(data, sent, total - sent)
+        let n: Number = tcp_write(conn, chunk, remaining)?
+        if n <= 0:
+            return err("redis: socket closed during write")
+        set sent = sent + n
+    return ok(true)
+
+fn redis_read_reply(conn: Number, timeout_ms: Number) -> Result[TextList, Text]:
+    # Returns [tag ("ok"|"err"|"int"|"bulk"|"nil"), value].
+    let deadline: Number = monotonic_ms() + timeout_ms
+    var buf: Bytes = bytes_empty()
+    # Read first CRLF line directly on byte buffer.
+    var crlf: Number = -1
+    while crlf < 0:
+        let blen: Number = bytes_length(buf)
+        var i: Number = 0
+        while i + 1 < blen:
+            if bytes_get(buf, i) == 13 and bytes_get(buf, i + 1) == 10:
+                set crlf = i
+                break
+            set i = i + 1
+        if crlf >= 0:
+            break
+        let remaining: Number = deadline - monotonic_ms()
+        if remaining <= 0:
+            return err("redis: reply header timed out")
+        let chunk: Bytes = tcp_read(conn, 8192, remaining)?
+        if bytes_length(chunk) == 0:
+            return err("redis: server closed connection")
+        set buf = bytes_concat(buf, chunk)
+    if crlf < 1:
+        return err("redis: empty reply line")
+    let line: Text = bytes_try_to_text(bytes_slice(buf, 0, crlf))?
+    let after: Bytes = bytes_slice(buf, crlf + 2, bytes_length(buf) - crlf - 2)
+    let prefix: Text = text_slice(line, 0, 1)
+    let body: Text = text_slice(line, 1, text_length(line) - 1)
+    let out: TextList = text_list()
+    if prefix == "+":
+        list_push(out, "ok")
+        list_push(out, body)
+        return ok(out)
+    if prefix == "-":
+        return err("redis server error: " + body)
+    if prefix == ":":
+        list_push(out, "int")
+        list_push(out, body)
+        return ok(out)
+    if prefix == "$":
+        let bulk_len: Number = number_try_parse(body)?
+        if bulk_len < 0:
+            list_push(out, "nil")
+            list_push(out, "")
+            return ok(out)
+        if bulk_len > 16777216:
+            return err("redis: bulk reply exceeds 16 MiB limit")
+        let need: Number = bulk_len + 2
+        let chunks: List[Bytes] = List[Bytes]()
+        var have: Number = bytes_length(after)
+        if have > 0:
+            list_push(chunks, after)
+        while have < need:
+            let remaining: Number = deadline - monotonic_ms()
+            if remaining <= 0:
+                return err("redis: bulk read timed out")
+            let more: Bytes = tcp_read(conn, need - have, remaining)?
+            if bytes_length(more) == 0:
+                return err("redis: connection closed during bulk frame")
+            list_push(chunks, more)
+            set have = have + bytes_length(more)
+        let full: Bytes = bytes_join(chunks)?
+        let val: Text = bytes_try_to_text(bytes_slice(full, 0, bulk_len))?
+        list_push(out, "bulk")
+        list_push(out, val)
+        return ok(out)
+    return err("redis: unsupported RESP prefix: " + prefix)
+
+fn redis_checkout(pool: RedisPool) -> Result[Number, Text]:
+    let _lk: Boolean = mutex_lock(pool.lock)
+    var conn: Number = 0
+    var i: Number = 0
+    while i < pool.max_conns:
+        let candidate: Number = list_get(pool.idle_conns, i)
+        if candidate > 0:
+            list_set(pool.idle_conns, i, 0)
+            set conn = candidate
+            break
+        set i = i + 1
+    let _ul: Boolean = mutex_unlock(pool.lock)
+    if conn > 0:
+        return ok(conn)
+    let fresh: Number = tcp_connect(pool.host, pool.port, pool.timeout_ms)?
+    if pool.password != "":
+        let auth_args: TextList = text_list()
+        list_push(auth_args, "AUTH")
+        list_push(auth_args, pool.password)
+        let wr: Result[Boolean, Text] = redis_write_all(fresh, redis_encode_command(auth_args), pool.timeout_ms)
+        if not result_is_ok(wr):
+            let _cl1: Result[Boolean, Text] = tcp_close(fresh)
+            return err(result_unwrap_error(wr))
+        let rep: Result[TextList, Text] = redis_read_reply(fresh, pool.timeout_ms)
+        if not result_is_ok(rep):
+            let _cl2: Result[Boolean, Text] = tcp_close(fresh)
+            return err(result_unwrap_error(rep))
+    return ok(fresh)
+
+fn redis_checkin(pool: RedisPool, conn: Number, healthy: Boolean) -> Boolean:
+    var parked: Boolean = false
+    if healthy and conn > 0:
+        let _lk: Boolean = mutex_lock(pool.lock)
+        var i: Number = 0
+        while i < pool.max_conns:
+            if list_get(pool.idle_conns, i) <= 0:
+                list_set(pool.idle_conns, i, conn)
+                set parked = true
+                break
+            set i = i + 1
+        let _ul: Boolean = mutex_unlock(pool.lock)
+    if (not parked) and conn > 0:
+        let _cl: Result[Boolean, Text] = tcp_close(conn)
+    return true
+
+fn redis_exec(pool: RedisPool, args: TextList) -> Result[TextList, Text]:
+    let wire: Bytes = redis_encode_command(args)
+    let conn: Number = redis_checkout(pool)?
+    let wr: Result[Boolean, Text] = redis_write_all(conn, wire, pool.timeout_ms)
+    if not result_is_ok(wr):
+        let _c1: Boolean = redis_checkin(pool, conn, false)
+        return err(result_unwrap_error(wr))
+    let rep: Result[TextList, Text] = redis_read_reply(conn, pool.timeout_ms)
+    if not result_is_ok(rep):
+        let _c2: Boolean = redis_checkin(pool, conn, false)
+        return err(result_unwrap_error(rep))
+    let _c3: Boolean = redis_checkin(pool, conn, true)
+    return rep
+
+fn redis_ping(pool: RedisPool) -> Result[Text, Text]:
+    let args: TextList = text_list()
+    list_push(args, "PING")
+    let rep: TextList = redis_exec(pool, args)?
+    return ok(list_get(rep, 1))
+
+fn redis_get(pool: RedisPool, key: Text) -> Result[Option[Text], Text]:
+    let args: TextList = text_list()
+    list_push(args, "GET")
+    list_push(args, key)
+    let rep: TextList = redis_exec(pool, args)?
+    if list_get(rep, 0) == "nil":
+        return ok(none)
+    return ok(some(list_get(rep, 1)))
+
+fn redis_set(pool: RedisPool, key: Text, value: Text) -> Result[Boolean, Text]:
+    let args: TextList = text_list()
+    list_push(args, "SET")
+    list_push(args, key)
+    list_push(args, value)
+    let rep: TextList = redis_exec(pool, args)?
+    return ok(list_get(rep, 1) == "OK")
+
+fn redis_set_ex(pool: RedisPool, key: Text, value: Text, ttl_seconds: Number) -> Result[Boolean, Text]:
+    let args: TextList = text_list()
+    list_push(args, "SET")
+    list_push(args, key)
+    list_push(args, value)
+    list_push(args, "EX")
+    list_push(args, number_text(ttl_seconds))
+    let rep: TextList = redis_exec(pool, args)?
+    return ok(list_get(rep, 1) == "OK")
+
+fn redis_set_nx_ex(pool: RedisPool, key: Text, value: Text, ttl_seconds: Number) -> Result[Boolean, Text]:
+    let args: TextList = text_list()
+    list_push(args, "SET")
+    list_push(args, key)
+    list_push(args, value)
+    list_push(args, "EX")
+    list_push(args, number_text(ttl_seconds))
+    list_push(args, "NX")
+    let rep: TextList = redis_exec(pool, args)?
+    return ok(list_get(rep, 0) == "ok" and list_get(rep, 1) == "OK")
+
+fn redis_del(pool: RedisPool, key: Text) -> Result[Number, Text]:
+    let args: TextList = text_list()
+    list_push(args, "DEL")
+    list_push(args, key)
+    let rep: TextList = redis_exec(pool, args)?
+    return number_try_parse(list_get(rep, 1))
+
+fn redis_incr_by(pool: RedisPool, key: Text, delta: Number) -> Result[Number, Text]:
+    let args: TextList = text_list()
+    list_push(args, "INCRBY")
+    list_push(args, key)
+    list_push(args, number_text(delta))
+    let rep: TextList = redis_exec(pool, args)?
+    return number_try_parse(list_get(rep, 1))
+
+fn redis_expire(pool: RedisPool, key: Text, ttl_seconds: Number) -> Result[Boolean, Text]:
+    let args: TextList = text_list()
+    list_push(args, "EXPIRE")
+    list_push(args, key)
+    list_push(args, number_text(ttl_seconds))
+    let rep: TextList = redis_exec(pool, args)?
+    return ok(list_get(rep, 1) == "1")
+
+fn redis_eval_sha(pool: RedisPool, sha1: Text, key: Text, arg: Text) -> Result[Text, Text]:
+    let args: TextList = text_list()
+    list_push(args, "EVALSHA")
+    list_push(args, sha1)
+    list_push(args, "1")
+    list_push(args, key)
+    list_push(args, arg)
+    let rep: TextList = redis_exec(pool, args)?
+    return ok(list_get(rep, 1))

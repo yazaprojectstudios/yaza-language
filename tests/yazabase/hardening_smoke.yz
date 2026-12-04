@@ -1,0 +1,119 @@
+# YazaBase Hardening Verification Suite (Phase 4)
+use "std/fs"
+use "std/net"
+use "std/http"
+use "std/json"
+use "std/ywt"
+use "std/time"
+use "std/config/api_config"
+use "../../yazabase/catalog_init_v1"
+use "../../yazabase/session_v1"
+use "../../yazabase/storage_v1"
+use "../../yazabase/wal_v1"
+use "../../yazabase/api_v1"
+use "../../yazabase/pitr_cdc_v1"
+
+async fn client_probe_once(port: Number) -> Boolean:
+    let _sl: Boolean = sleep_ms(120)
+    let fdr: Result[Number, Text] = tcp_connect("127.0.0.1", port, 3000)
+    if not result_is_ok(fdr):
+        say "PROBE_CONNECT_ERR: " + result_unwrap_error(fdr)
+        return false
+    let fd: Number = result_unwrap(fdr)
+    let req: Text = "GET /healthz HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n"
+    let wr: Result[Number, Text] = tcp_write(fd, bytes_from_text(req), 2000)
+    if not result_is_ok(wr):
+        say "PROBE_WRITE_ERR: " + result_unwrap_error(wr)
+        let _c0: Result[Boolean, Text] = tcp_close(fd)
+        return false
+    let rr: Result[Bytes, Text] = tcp_read(fd, 4096, 3000)
+    let _c: Result[Boolean, Text] = tcp_close(fd)
+    if not result_is_ok(rr):
+        say "PROBE_READ_ERR: " + result_unwrap_error(rr)
+        return false
+    return text_find(bytes_to_text(result_unwrap(rr)), "\"ready\"") >= 0
+
+start:
+    assert arg_count() >= 1
+    let root_path: Text = arg(1)
+    let root: Number = result_unwrap(root_open(root_path))
+    let db_name: Text = "hardening-smoke.ydb"
+    let hdr: YazaDbFileHeaderV1 = YazaDbFileHeaderV1(bytes_from_text("db-hardening-001"), 0, 1, 1, 0, 2, 1)
+    let st0: YazaDbStorageHandleV1 = result_unwrap(yaza_db_storage_create_empty_v1(root, db_name, hdr))
+    assert result_unwrap(yaza_db_storage_close_v1(st0))
+    let initialized: YazaDbCatalogBootstrapV1 = result_unwrap(yaza_db_catalog_initialize_v1(root, db_name))
+    assert result_unwrap(yaza_db_wal_log_close_v1(initialized.wal))
+    assert result_unwrap(yaza_db_storage_close_v1(initialized.storage))
+    var sess: YazaDbSessionV1 = result_unwrap(yaza_db_session_open_v1(root, db_name))
+
+    let secret: Text = "yazabase-hardening-secret-min-32-chars!"
+    let tok: Text = ywt_create_with_role("admin", "yazabase", "admin", time_now_unix_ms() / 1000 + 3600, secret)
+    let state: YazaApiServerStateV1 = yaza_api_server_state_default(db_name)
+
+    # Create table
+    let ddl_req: HttpRequest = HttpRequest("POST", "/api/v1/sql", "", "application/json", "application/json", "Bearer " + tok, "h1", 0, bytes_empty(), "{\"sql\":\"CREATE TABLE items (id BIGINT PRIMARY KEY, name TEXT NOT NULL, price DOUBLE NOT NULL);\"}")
+    let ddl_r: YazaApiSessionResponseV1 = result_unwrap(yaza_api_route_request_state(sess, root_path, db_name, ddl_req, secret, state))
+    set sess = ddl_r.session
+    assert ddl_r.response.status_code == 200
+
+    # 1. SQLi rejection on table name & record_id
+    let sqli_tbl: HttpRequest = HttpRequest("GET", "/api/v1/tables/items;DROP%20TABLE%20items", "", "application/json", "", "Bearer " + tok, "h2", 0, bytes_empty(), "")
+    let r_sqli_tbl: YazaApiSessionResponseV1 = result_unwrap(yaza_api_route_request_state(sess, root_path, db_name, sqli_tbl, secret, state))
+    assert r_sqli_tbl.response.status_code == 400
+    assert r_sqli_tbl.session.is_open
+
+    let sqli_id: HttpRequest = HttpRequest("GET", "/api/v1/tables/items/1%20OR%201=1", "", "application/json", "", "Bearer " + tok, "h3", 0, bytes_empty(), "")
+    let r_sqli_id: YazaApiSessionResponseV1 = result_unwrap(yaza_api_route_request_state(sess, root_path, db_name, sqli_id, secret, state))
+    assert r_sqli_id.response.status_code == 400
+
+    # 2. Recoverable SQL error keeps session open (no leaked handle reopen)
+    let bad_sql: HttpRequest = HttpRequest("POST", "/api/v1/sql", "", "application/json", "application/json", "Bearer " + tok, "h4", 0, bytes_empty(), "{\"sql\":\"SELECT * FORM items;\"}")
+    let r_bad: YazaApiSessionResponseV1 = result_unwrap(yaza_api_route_request_state(sess, root_path, db_name, bad_sql, secret, state))
+    assert r_bad.response.status_code == 400
+    assert r_bad.session.is_open
+    set sess = r_bad.session
+
+    # 3. Parameterized POST /api/v1/sql with "params" array
+    let param_sql: HttpRequest = HttpRequest("POST", "/api/v1/sql", "", "application/json", "application/json", "Bearer " + tok, "h5", 0, bytes_empty(), "{\"sql\":\"INSERT INTO items VALUES ($1, $2, $3);\",\"params\":[1,\"widget\",42.5]}")
+    let r_param: YazaApiSessionResponseV1 = result_unwrap(yaza_api_route_request_state(sess, root_path, db_name, param_sql, secret, state))
+    if r_param.response.status_code != 200:
+        say "PARAM_SQL_ERR: " + bytes_to_text(r_param.response.body)
+    assert r_param.response.status_code == 200
+    set sess = r_param.session
+
+    let lookup: HttpRequest = HttpRequest("GET", "/api/v1/tables/items/1", "", "application/json", "", "Bearer " + tok, "h6", 0, bytes_empty(), "")
+    let r_lk: YazaApiSessionResponseV1 = result_unwrap(yaza_api_route_request_state(sess, root_path, db_name, lookup, secret, state))
+    assert r_lk.response.status_code == 200
+    assert text_find(bytes_to_text(r_lk.response.body), "\"widget\"") >= 0
+    set sess = r_lk.session
+
+    # 4. Replica role rejects writes with 409 READ_ONLY_REPLICA
+    let write_req: HttpRequest = HttpRequest("POST", "/api/v1/sql", "", "application/json", "application/json", "Bearer " + tok, "h7", 0, bytes_empty(), "{\"sql\":\"INSERT INTO items VALUES (2,'x',1.0);\"}")
+    let r_rep: YazaApiSessionResponseV1 = result_unwrap(yaza_api_route_request_state_with_role_v1(sess, root_path, db_name, write_req, secret, state, "replica"))
+    assert r_rep.response.status_code == 409
+    assert text_find(bytes_to_text(r_rep.response.body), "READ_ONLY_REPLICA") >= 0
+
+    # 5. CDC invalid consumer_id traversal rejected
+    let cdc_bad: HttpRequest = HttpRequest("POST", "/api/v1/cdc/ack", "", "application/json", "application/json", "", "h8", 0, bytes_empty(), "{\"consumer_id\":\"../evil\",\"acked_lsn\":1}")
+    let cdc_r: HttpResponse = result_unwrap(yaza_db_cdc_handle_http_v1(sess, cdc_bad, "orig1"))
+    assert cdc_r.status_code == 400
+
+    # 6. WAL pruning safe no-op on active segment 0
+    assert result_unwrap(yaza_db_wal_prune_before_checkpoint_v1(sess.wal, sess.storage.header.checkpoint_lsn)) == 0
+
+    # 7. Multi-reactor yaza_api_serve_loop_config_session
+    var srv_cfg: ApiServiceConfig = yaza_api_default_service_config(db_name)
+    set srv_cfg.bind_host = "127.0.0.1"
+    set srv_cfg.bind_port = 19891
+    let probe: Task[Boolean] = spawn client_probe_once(19891)
+    let served_res: Result[YazaApiServeResultV1, Text] = yaza_api_serve_loop_config_session(sess, root_path, db_name, srv_cfg, 1, secret, "primary")
+    if not result_is_ok(served_res):
+        say "SERVE_ERR: " + result_unwrap_error(served_res)
+        assert false
+    let served: YazaApiServeResultV1 = result_unwrap(served_res)
+    assert await probe
+    assert served.req_count == 1
+    assert served.session.is_open
+    assert result_unwrap(yaza_db_session_close_v1(served.session))
+    let _cr: Result[Boolean, Text] = close(root)
+    say "YAZABASE_HARDENING_SMOKE: PASS"

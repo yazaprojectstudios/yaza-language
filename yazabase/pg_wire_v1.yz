@@ -2,10 +2,13 @@
 # Supports SSLRequest ('N'), StartupMessage v3.0, trust & CleartextPassword auth,
 # Simple Query ('Q'), Extended Query ('P','B','D','E','C','H','S'), ReadyForQuery
 # ('I','T','E'), and Terminate ('X') backed directly by YazaDbSessionV1.
+use "std/async"
 use "std/net"
 use "./catalog_snapshot_v1"
+use "./server_v1"
 use "./session_v1"
 use "./sql_binder_v1"
+use "./sql_delete_v1"
 use "./sql_dispatch_v1"
 use "./sql_executor_v1"
 use "./sql_insert_v1"
@@ -13,6 +16,8 @@ use "./sql_insert_bind_v1"
 use "./sql_lexer_v1"
 use "./sql_parser_v2"
 use "./sql_parser_v3"
+use "./sql_update_v1"
+use "./sql_update_query_v1"
 use "./transaction_v1"
 
 shape YazaDbPgServerConfigV1:
@@ -298,19 +303,23 @@ fn yaza_db_pg_value_text_format_v1(val: YazaSqlValueV1) -> Result[Text, Text]:
 
 fn yaza_db_pg_encode_data_row_v1(row: List[YazaSqlValueV1]) -> Result[Bytes, Text]:
     let col_count: Number = list_count(row)
-    var payload: Bytes = yaza_db_pg_u16_be_v1(col_count)?
+    let chunks_res: Result[List[Bytes], Text] = list_try_new()
+    let chunks: List[Bytes] = chunks_res?
+    let _p0: Boolean = list_try_push(chunks, yaza_db_pg_u16_be_v1(col_count)?)
     let null_marker: Bytes = yaza_db_pg_u32_be_v1(4294967295)?
     var c: Number = 0
     while c < col_count:
         let val: YazaSqlValueV1 = list_get(row, c)
         if val.is_null:
-            set payload = bytes_concat(payload, null_marker)
+            let _pn: Boolean = list_try_push(chunks, null_marker)
         else:
             let txt: Text = yaza_db_pg_value_text_format_v1(val)?
             let txt_bytes: Bytes = bytes_from_text(txt)
             let len_b: Bytes = yaza_db_pg_u32_be_v1(bytes_length(txt_bytes))?
-            set payload = bytes_concat(payload, bytes_concat(len_b, txt_bytes))
+            let _pl: Boolean = list_try_push(chunks, len_b)
+            let _pt: Boolean = list_try_push(chunks, txt_bytes)
         set c = c + 1
+    let payload: Bytes = bytes_join(chunks)?
     return yaza_db_pg_backend_frame_v1(68, payload)
 
 fn yaza_db_pg_command_tag_v1(stmt: YazaDbSqlStatementResultV1) -> Text:
@@ -392,6 +401,8 @@ fn yaza_db_pg_put_stmt_v1(stmts: List[YazaDbPgPreparedStmtV1], item: YazaDbPgPre
             let _p: Boolean = list_try_push(out, existing)
         set i = i + 1
     if not replaced:
+        if list_count(stmts) >= 256:
+            return err("PG prepared statement limit (256) exceeded; close unused statements first")
         let _p: Boolean = list_try_push(out, item)
     return ok(out)
 
@@ -427,6 +438,8 @@ fn yaza_db_pg_put_portal_v1(portals: List[YazaDbPgPortalV1], item: YazaDbPgPorta
             let _p: Boolean = list_try_push(out, existing)
         set i = i + 1
     if not replaced:
+        if list_count(portals) >= 256:
+            return err("PG portal limit (256) exceeded; close unused portals first")
         let _p: Boolean = list_try_push(out, item)
     return ok(out)
 
@@ -499,6 +512,38 @@ fn yaza_db_pg_infer_param_type_ids_v1(session: YazaDbSessionV1, sql: Text, raw_o
                     let _s: Boolean = list_try_set(type_ids, p, list_get(bip.parameters, p).type_id)
                 set p = p + 1
             return type_ids
+    let del_res: Result[Text, Text] = yaza_sql_parse_delete_v1(sql)
+    if result_is_ok(del_res):
+        let del_src: Text = result_unwrap(del_res)
+        let del_sel: Result[YazaSqlSelectAstV3, Text] = yaza_sql_parse_select_v3(del_src)
+        if result_is_ok(del_sel):
+            let bound_del: Result[YazaSqlBoundPlanV1, Text] = yaza_sql_bind_select_v1(del_src, result_unwrap(del_sel), snap.sql_snapshot)
+            if result_is_ok(bound_del):
+                let bdp: YazaSqlBoundPlanV1 = result_unwrap(bound_del)
+                var p: Number = 0
+                while p < list_count(bdp.parameters) and p < count:
+                    if list_get(type_ids, p) == 0:
+                        let _s: Boolean = list_try_set(type_ids, p, list_get(bdp.parameters, p).type_id)
+                    set p = p + 1
+                return type_ids
+    let upd_ast_res: Result[YazaSqlUpdateAstV1, Text] = yaza_sql_parse_update_v1(sql)
+    if result_is_ok(upd_ast_res):
+        let upd_ast: YazaSqlUpdateAstV1 = result_unwrap(upd_ast_res)
+        let pred_res: Result[YazaSqlUpdatePredicateSourceV1, Text] = yaza_sql_update_normalize_predicate_source_v1(upd_ast.predicate_select_source)
+        if result_is_ok(pred_res):
+            let pred_info: YazaSqlUpdatePredicateSourceV1 = result_unwrap(pred_res)
+            let pred_sel: Result[YazaSqlSelectAstV3, Text] = yaza_sql_parse_select_v3(pred_info.source)
+            if result_is_ok(pred_sel):
+                let bound_upd: Result[YazaSqlBoundPlanV1, Text] = yaza_sql_bind_select_v1(pred_info.source, result_unwrap(pred_sel), snap.sql_snapshot)
+                if result_is_ok(bound_upd):
+                    let bup: YazaSqlBoundPlanV1 = result_unwrap(bound_upd)
+                    var p: Number = 0
+                    while p < list_count(bup.parameters) and p < list_count(pred_info.positional_source_ordinals):
+                        let orig_idx: Number = list_get(pred_info.positional_source_ordinals, p)
+                        if orig_idx >= 0 and orig_idx < count and list_get(type_ids, orig_idx) == 0:
+                            let _s: Boolean = list_try_set(type_ids, orig_idx, list_get(bup.parameters, p).type_id)
+                        set p = p + 1
+                    return type_ids
     return type_ids
 
 fn yaza_db_pg_decode_param_value_v1(is_null: Boolean, text_val: Text, target_type_id: Number) -> Result[YazaSqlValueV1, Text]:
@@ -634,7 +679,7 @@ fn yaza_db_pg_server_handle_startup_v1(conn: Number, session: YazaDbSessionV1, c
             return err("PG password authentication failed")
 
     var resp: Bytes = yaza_db_pg_encode_auth_ok_v1()?
-    let ps1: Bytes = yaza_db_pg_encode_param_status_v1("server_version", "16.0 (YazaBase 1.2.0)")?
+    let ps1: Bytes = yaza_db_pg_encode_param_status_v1("server_version", "16.0 (YazaBase 1.3.0)")?
     let ps2: Bytes = yaza_db_pg_encode_param_status_v1("client_encoding", "UTF8")?
     let ps3: Bytes = yaza_db_pg_encode_param_status_v1("server_encoding", "UTF8")?
     let ps4: Bytes = yaza_db_pg_encode_param_status_v1("standard_conforming_strings", "on")?
@@ -763,6 +808,11 @@ fn yaza_db_pg_server_process_next_message_v1(conn: Number, state: YazaDbPgConnec
         let param_count: Number = yaza_db_pg_read_u16_be_v1(payload, off)?
         set off = off + 2
 
+        let payload_len: Number = bytes_length(payload)
+        if off + fmt_count * 2 > payload_len or param_count > 1024:
+            let err_f: Bytes = yaza_db_pg_encode_error_frame_v1("08P01", "malformed PG Bind message bounds")?
+            let _w: Boolean = yaza_db_pg_send_exact_v1(conn, err_f)?
+            return ok(YazaDbPgStepOutcomeV1(cur_state, true, false))
         let stmt_idx: Number = yaza_db_pg_find_stmt_v1(cur_state.stmts, stmt_name)
         if stmt_idx < 0:
             let err_f: Bytes = yaza_db_pg_encode_error_frame_v1("26000", "prepared statement '" + stmt_name + "' does not exist")?
@@ -776,11 +826,20 @@ fn yaza_db_pg_server_process_next_message_v1(conn: Number, state: YazaDbPgConnec
         var bind_err: Text = ""
         var p: Number = 0
         while p < param_count:
+            if off + 4 > payload_len:
+                set bind_err = "PG Bind parameter length header truncated"
+                break
             let flen: Number = yaza_db_pg_read_i32_be_v1(payload, off)?
             set off = off + 4
             var is_null: Boolean = flen == -1
             var ptext: Text = ""
+            if flen < -1:
+                set bind_err = "PG Bind negative parameter length"
+                break
             if flen >= 0:
+                if flen > payload_len - off:
+                    set bind_err = "PG Bind parameter payload truncated"
+                    break
                 let pb: Bytes = bytes_slice(payload, off, flen)
                 let pt_res: Result[Text, Text] = bytes_try_to_text(pb)
                 if not result_is_ok(pt_res):
@@ -892,23 +951,32 @@ fn yaza_db_pg_server_handle_connection_v1(conn: Number, session: YazaDbSessionV1
     while not st.closed:
         let step_res: Result[YazaDbPgStepOutcomeV1, Text] = yaza_db_pg_server_process_next_message_v1(conn, st)
         if not result_is_ok(step_res):
-            return ok(st.session)
+            break
         let outcome: YazaDbPgStepOutcomeV1 = result_unwrap(step_res)
         set st = outcome.state
-    return ok(st.session)
+    var out_session: YazaDbSessionV1 = st.session
+    if out_session.is_open and option_is_some(out_session.explicit_tx):
+        let rb_res: Result[YazaDbSessionStatementV1, Text] = yaza_db_session_execute_v1(out_session, "ROLLBACK;", List[YazaSqlValueV1]())
+        if result_is_ok(rb_res):
+            set out_session = result_unwrap(rb_res).session
+    return ok(out_session)
 
 fn yaza_db_pg_server_serve_v1(session: YazaDbSessionV1, config: YazaDbPgServerConfigV1, max_connections: Number) -> Result[YazaDbSessionV1, Text]:
-    let listener: Number = tcp_listen(config.bind_host, config.bind_port, 32)?
+    let _sig: Boolean = async_install_shutdown_signals()
+    let listener: Number = tcp_listen(config.bind_host, config.bind_port, 128)?
     var cur_session: YazaDbSessionV1 = session
     var served: Number = 0
-    while max_connections <= 0 or served < max_connections:
-        let accept_res: Result[Number, Text] = tcp_accept(listener, 2000)
+    while (max_connections <= 0 or served < max_connections) and not async_shutdown_requested():
+        let accept_res: Result[Number, Text] = tcp_accept(listener, 500)
         if result_is_ok(accept_res):
             let conn: Number = result_unwrap(accept_res)
             let handled_res: Result[YazaDbSessionV1, Text] = yaza_db_pg_server_handle_connection_v1(conn, cur_session, config)
             if result_is_ok(handled_res):
                 set cur_session = result_unwrap(handled_res)
             let ignored_c: Result[Boolean, Text] = tcp_close(conn)
+            let ckpt_res: Result[YazaDbSessionV1, Text] = yaza_db_server_maybe_checkpoint_v1(cur_session, 33554432)
+            if result_is_ok(ckpt_res):
+                set cur_session = result_unwrap(ckpt_res)
             set served = served + 1
     let ignored_l: Result[Boolean, Text] = tcp_close(listener)
     return ok(cur_session)

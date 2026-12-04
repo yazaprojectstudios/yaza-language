@@ -1,6 +1,6 @@
 # YAZA API Configuration & Resource Profile Engine (Hardware-Aware Execution Phase 4)
 # Parses yaza.toml configuration, resolves named resource profiles (balanced, throughput, low_memory),
-# applies Adaptive Query Budgeting (AQB) arena parameters, validates resource invariants,
+# applies Adaptive Query Budgeting (AQB) and Multi-Reactor parameters, validates resource invariants,
 # and formats human/JSON diagnostics for operator observability.
 
 use "std/convert"
@@ -25,6 +25,58 @@ shape ApiResourcesConfig:
     max_in_flight_source: Text
     work_units_source: Text
     worker_threads_source: Text
+    event_loop: Text
+    io_vectorization: Boolean
+    reactor_threads: Number
+    read_timeout_ms: Number
+    idle_timeout_ms: Number
+    max_header_bytes: Number
+    max_keepalive_requests: Number
+
+shape WebServiceConfig:
+    public_dir: Text
+    uploads_dir: Text
+    session_cookie: Text
+    session_ttl_seconds: Number
+
+shape EndpointProfileConfig:
+    name: Text
+    request_arena_floor: Number
+    request_arena_initial: Number
+    request_arena_ceiling: Number
+    max_request_body_bytes: Number
+    read_timeout_ms: Number
+    max_in_flight: Number
+    retry_after_sec: Number
+    max_query_work_units: Number
+    has_floor: Boolean
+    has_initial: Boolean
+    has_ceiling: Boolean
+    has_work_units: Boolean
+
+shape EndpointGroupOverride:
+    group_id: Number
+    profile_name: Text
+    max_in_flight: Number
+    max_request_body_bytes: Number
+    read_timeout_ms: Number
+    retry_after_sec: Number
+    request_arena_floor: Number
+    request_arena_initial: Number
+    request_arena_ceiling: Number
+    max_query_work_units: Number
+    matches: TextList
+    methods: TextList
+
+shape RoutePolicyRule:
+    methods: TextList
+    methods_pipe: Text
+    path_pattern: Text
+    clean_pattern: Text
+    is_prefix: Boolean
+    profile_name: Text
+    group_id: Number
+    source: Text
 
 shape ApiServiceConfig:
     service_name: Text
@@ -38,6 +90,15 @@ shape ApiServiceConfig:
     database_username: Text
     database_password: Text
     resources: ApiResourcesConfig
+    database_url: Text
+    database_pool_size: Number
+    web: WebServiceConfig
+    default_endpoint_profile: Text
+    endpoint_profiles: List[EndpointProfileConfig]
+    endpoint_groups: List[EndpointGroupOverride]
+    route_policies: List[RoutePolicyRule]
+    worst_case_arena_bytes: Number
+    worst_case_arena_warning: Text
 
 fn api_config_strip_quotes(raw: Text) -> Text:
     let trimmed: Text = text_trim(raw)
@@ -58,6 +119,12 @@ fn api_config_strip_comment(line: Text) -> Text:
             return text_slice(line, 0, i)
         set i = i + 1
     return line
+
+fn api_config_parse_bool(raw: Text) -> Result[Boolean, Text]:
+    let clean: Text = text_trim(raw)
+    if clean == "true" or clean == "1": return ok(true)
+    if clean == "false" or clean == "0": return ok(false)
+    return err("invalid boolean value '" + clean + "'")
 
 fn api_config_parse_byte_size(size_str: Text) -> Result[Number, Text]:
     let clean: Text = text_trim(size_str)
@@ -115,16 +182,21 @@ fn api_resources_default_for_profile(profile_name: Text) -> Result[ApiResourcesC
     var detected: Number = processor_count()
     if detected < 1: set detected = 1
     if detected > 128: set detected = 128
+    var reactors: Number = detected / 2
+    if reactors < 2: set reactors = 2
+    if reactors > 8: set reactors = 8
     if profile_name == "balanced":
         var workers: Number = detected
         if workers > 32: set workers = 32
-        return ok(ApiResourcesConfig("balanced", "adaptive", 536870912, 1048576, 262144, 67108864, 32, 100000000, workers, "default", "profile_default", "profile_default", "profile_default", "profile_default", "profile_default", "profile_default", "profile_default", "hardware_auto"))
+        return ok(ApiResourcesConfig("balanced", "adaptive", 536870912, 1048576, 262144, 67108864, 32, 100000000, workers, "default", "profile_default", "profile_default", "profile_default", "profile_default", "profile_default", "profile_default", "profile_default", "hardware_auto", "async_edge_triggered", true, reactors, 15000, 30000, 16384, 1000))
     if profile_name == "throughput":
-        return ok(ApiResourcesConfig("throughput", "adaptive", 2147483648, 4194304, 1048576, 268435456, 128, 500000000, detected, "explicit", "profile_default", "profile_default", "profile_default", "profile_default", "profile_default", "profile_default", "profile_default", "hardware_auto"))
+        return ok(ApiResourcesConfig("throughput", "adaptive", 2147483648, 4194304, 1048576, 268435456, 128, 500000000, detected, "explicit", "profile_default", "profile_default", "profile_default", "profile_default", "profile_default", "profile_default", "profile_default", "hardware_auto", "async_edge_triggered", true, reactors, 15000, 30000, 16384, 2000))
     if profile_name == "low_memory":
         var workers: Number = detected
         if workers > 8: set workers = 8
-        return ok(ApiResourcesConfig("low_memory", "fixed", 134217728, 262144, 65536, 8388608, 8, 10000000, workers, "explicit", "profile_default", "profile_default", "profile_default", "profile_default", "profile_default", "profile_default", "profile_default", "hardware_auto"))
+        var low_reactors: Number = 2
+        if low_reactors > reactors: set low_reactors = reactors
+        return ok(ApiResourcesConfig("low_memory", "fixed", 134217728, 262144, 65536, 8388608, 8, 10000000, workers, "explicit", "profile_default", "profile_default", "profile_default", "profile_default", "profile_default", "profile_default", "profile_default", "hardware_auto", "async_edge_triggered", true, low_reactors, 10000, 15000, 16384, 256))
     return err("unknown resource profile '" + profile_name + "'; must be 'balanced', 'throughput', or 'low_memory'")
 
 fn api_resources_validate_invariants(res: ApiResourcesConfig) -> Result[Boolean, Text]:
@@ -146,6 +218,10 @@ fn api_resources_validate_invariants(res: ApiResourcesConfig) -> Result[Boolean,
         return err("max_query_work_units must be at least 1, got " + number_text(res.max_query_work_units))
     if res.worker_threads < 1 or res.worker_threads > res.max_in_flight:
         return err("workers must be between 1 and max_in_flight")
+    if res.reactor_threads < 1 or res.reactor_threads > 16:
+        return err("reactor_threads must be between 1 and 16")
+    if res.read_timeout_ms < 100 or res.idle_timeout_ms < 100 or res.max_header_bytes < 1024 or res.max_keepalive_requests < 1:
+        return err("reactor timeout/header/keepalive bounds are invalid")
     return ok(true)
 
 fn api_config_parse_string_list(raw: Text) -> TextList:
@@ -163,6 +239,176 @@ fn api_config_parse_string_list(raw: Text) -> TextList:
         set i = i + 1
     return result
 
+fn api_config_split_bind(val_str: Text) -> Result[TextList, Text]:
+    let clean: Text = text_trim(val_str)
+    let len: Number = text_length(clean)
+    if len == 0:
+        return err("invalid bind address '': host cannot be empty")
+    let out: TextList = text_list()
+    # Bracketed IPv6 literal, e.g. [::1]:8080 or [::]:8080
+    if text_byte(clean, 0) == 91:
+        let close_br: Number = text_find(clean, "]")
+        if close_br <= 1:
+            return err("invalid IPv6 bind address '" + clean + "'")
+        let host_part: Text = text_slice(clean, 1, close_br - 1)
+        if close_br + 1 == len:
+            list_push(out, host_part)
+            return ok(out)
+        if text_byte(clean, close_br + 1) != 58:
+            return err("invalid IPv6 bind address '" + clean + "': expected ':' after ']'")
+        let port_str: Text = text_slice(clean, close_br + 2, len - close_br - 2)
+        list_push(out, host_part)
+        list_push(out, port_str)
+        return ok(out)
+    # Find last colon (handles host:port, rejects unbracketed multi-colon IPv6 with port ambiguity)
+    var last_colon: Number = -1
+    var colon_count: Number = 0
+    var i: Number = 0
+    while i < len:
+        if text_byte(clean, i) == 58:
+            set last_colon = i
+            set colon_count = colon_count + 1
+        set i = i + 1
+    if colon_count > 1:
+        list_push(out, clean)
+        return ok(out)
+    if last_colon == 0:
+        return err("invalid bind address '" + clean + "': host cannot be empty")
+    if last_colon > 0:
+        list_push(out, text_slice(clean, 0, last_colon))
+        list_push(out, text_slice(clean, last_colon + 1, len - last_colon - 1))
+        return ok(out)
+    list_push(out, clean)
+    return ok(out)
+
+fn api_config_list_contains(items: TextList, target: Text) -> Boolean:
+    var i: Number = 0
+    while i < list_count(items):
+        if list_get(items, i) == target: return true
+        set i = i + 1
+    return false
+
+fn api_config_find_eq_outside_quotes(line: Text) -> Number:
+    var in_quotes: Boolean = false
+    var i: Number = 0
+    let len: Number = text_length(line)
+    while i < len:
+        let b: Number = text_byte(line, i)
+        if b == 34:
+            set in_quotes = not in_quotes
+        elif b == 61 and not in_quotes:
+            return i
+        set i = i + 1
+    return -1
+
+fn api_config_array_bracket_balance(text_val: Text) -> Number:
+    var in_quotes: Boolean = false
+    var depth: Number = 0
+    var i: Number = 0
+    let len: Number = text_length(text_val)
+    while i < len:
+        let b: Number = text_byte(text_val, i)
+        if b == 34:
+            set in_quotes = not in_quotes
+        elif not in_quotes:
+            if b == 91: set depth = depth + 1
+            elif b == 93: set depth = depth - 1
+        set i = i + 1
+    return depth
+
+fn api_config_is_global_only_key(key: Text) -> Boolean:
+    return key == "bind" or key == "worker_threads" or key == "workers" or key == "reactor_threads" or key == "process_arena_limit" or key == "max_header_bytes" or key == "idle_timeout_ms" or key == "max_keepalive_requests" or key == "event_loop" or key == "io_vectorization" or key == "arena_mode"
+
+fn api_config_ascii_upper(raw: Text) -> Text:
+    let clean: Text = text_trim(raw)
+    if clean == "get": return "GET"
+    if clean == "head": return "HEAD"
+    if clean == "post": return "POST"
+    if clean == "put": return "PUT"
+    if clean == "patch": return "PATCH"
+    if clean == "delete": return "DELETE"
+    if clean == "options": return "OPTIONS"
+    return clean
+
+fn api_config_find_profile_idx(profiles: List[EndpointProfileConfig], name: Text) -> Number:
+    var i: Number = 0
+    while i < list_count(profiles):
+        if list_get(profiles, i).name == name: return i
+        set i = i + 1
+    return -1
+
+fn api_config_validate_profile_name(name: Text) -> Result[Boolean, Text]:
+    let len: Number = text_length(name)
+    if len < 1 or len > 63:
+        return err("endpoint profile name must be 1..63 characters, got '" + name + "'")
+    var i: Number = 0
+    while i < len:
+        let b: Number = text_byte(name, i)
+        let is_lower: Boolean = b >= 97 and b <= 122
+        let is_digit: Boolean = b >= 48 and b <= 57
+        let is_sep: Boolean = b == 95 or b == 45
+        if not (is_lower or is_digit or is_sep):
+            return err("invalid character in endpoint profile name '" + name + "'; use lowercase [a-z0-9_-]")
+        set i = i + 1
+    return ok(true)
+
+fn api_config_validate_route_path(pattern: Text) -> Result[Boolean, Text]:
+    let clean: Text = text_trim(pattern)
+    if clean == "" or not text_starts_with(clean, "/"):
+        return err("route pattern '" + pattern + "' must start with '/'")
+    if text_find(clean, " ") >= 0 or text_find(clean, "\t") >= 0 or text_find(clean, "\\") >= 0 or text_find(clean, "..") >= 0:
+        return err("route pattern '" + pattern + "' contains illegal whitespace or traversal characters")
+    if text_find(clean, "%2f") >= 0 or text_find(clean, "%2F") >= 0:
+        return err("route pattern '" + pattern + "' cannot contain encoded slash %2f")
+    let star_pos: Number = text_find(clean, "*")
+    if star_pos >= 0 and star_pos != text_length(clean) - 1:
+        return err("wildcard '*' in route pattern '" + pattern + "' is only permitted as a trailing suffix")
+    return ok(true)
+
+fn api_config_normalize_methods_list(raw_methods: TextList) -> TextList:
+    let out: TextList = text_list()
+    if list_count(raw_methods) == 0:
+        list_push(out, "*")
+        return out
+    var i: Number = 0
+    while i < list_count(raw_methods):
+        let m: Text = api_config_ascii_upper(list_get(raw_methods, i))
+        if m == "*":
+            let wild: TextList = text_list()
+            list_push(wild, "*")
+            return wild
+        if m != "" and not api_config_list_contains(out, m):
+            list_push(out, m)
+        set i = i + 1
+    if list_count(out) == 0:
+        list_push(out, "*")
+    return out
+
+fn api_config_methods_to_pipe(methods: TextList) -> Text:
+    if list_count(methods) == 0: return "*"
+    if list_count(methods) == 1 and list_get(methods, 0) == "*": return "*"
+    return text_join(methods, "|")
+
+fn api_config_parse_shorthand_route_key(raw_key: Text) -> Result[TextList, Text]:
+    let clean: Text = text_trim(raw_key)
+    let space_pos: Number = text_find(clean, " ")
+    let out: TextList = text_list()
+    if space_pos < 0:
+        let path_v: Result[Boolean, Text] = api_config_validate_route_path(clean)
+        if not result_is_ok(path_v): return err(result_unwrap_error(path_v))
+        list_push(out, "*")
+        list_push(out, clean)
+        return ok(out)
+    let meth_part: Text = text_trim(text_slice(clean, 0, space_pos))
+    let path_part: Text = text_trim(text_slice(clean, space_pos + 1, text_length(clean) - space_pos - 1))
+    let path_v2: Result[Boolean, Text] = api_config_validate_route_path(path_part)
+    if not result_is_ok(path_v2): return err(result_unwrap_error(path_v2))
+    let parts: TextList = text_split(meth_part, "|")
+    let norm_meths: TextList = api_config_normalize_methods_list(parts)
+    list_push(out, api_config_methods_to_pipe(norm_meths))
+    list_push(out, path_part)
+    return ok(out)
+
 # Parses a yaza.toml content string into a fully resolved and validated ApiServiceConfig.
 fn api_config_parse(toml_content: Text) -> Result[ApiServiceConfig, Text]:
     var service_name: Text = "yaza-service"
@@ -174,8 +420,15 @@ fn api_config_parse(toml_content: Text) -> Result[ApiServiceConfig, Text]:
     list_push(allowed_response_formats, "yaza")
     list_push(allowed_response_formats, "ybif")
     var max_request_body_bytes: Number = 65536
+    var has_api_bind: Boolean = false
+    var has_api_body: Boolean = false
+    var has_api_default_fmt: Boolean = false
+    var has_api_allowed_fmt: Boolean = false
+
     var database_kind: Text = "yazabase"
     var database_path: Text = "./db/service.ydb"
+    var database_url: Text = ""
+    var database_pool_size: Number = 16
     let env_db_user: Text = env_get("YAZABASE_USER")
     var database_username: Text = ""
     if text_length(env_db_user) > 0:
@@ -184,12 +437,26 @@ fn api_config_parse(toml_content: Text) -> Result[ApiServiceConfig, Text]:
     var database_password: Text = ""
     if text_length(env_db_pass) > 0:
         set database_password = env_db_pass
+    let env_db_url: Text = env_get("DATABASE_URL")
+    if text_length(env_db_url) > 0:
+        set database_url = env_db_url
+
+    var web_public_dir: Text = "./public"
+    var web_uploads_dir: Text = "./uploads"
+    var web_session_cookie: Text = "yaza_session"
+    var web_session_ttl: Number = 3600
+
+    var default_endpoint_profile: Text = ""
+    let endpoint_profiles: List[EndpointProfileConfig] = List[EndpointProfileConfig]()
+    let endpoint_groups: List[EndpointGroupOverride] = List[EndpointGroupOverride]()
+    let route_policies: List[RoutePolicyRule] = List[RoutePolicyRule]()
+    var current_profile_idx: Number = -1
+    var current_group_idx: Number = -1
 
     var current_section: Text = ""
     var profile_name: Text = "balanced"
     var explicit_profile: Boolean = false
 
-    # Explicit override trackers for resources
     var has_arena_mode: Boolean = false
     var ov_arena_mode: Text = ""
     var has_process_limit: Boolean = false
@@ -206,6 +473,14 @@ fn api_config_parse(toml_content: Text) -> Result[ApiServiceConfig, Text]:
     var ov_work_units: Number = 0
     var has_worker_override: Boolean = false
     var ov_worker_threads: Number = 0
+    var ov_event_loop: Text = ""
+    var has_io_vec: Boolean = false
+    var ov_io_vec: Boolean = true
+    var ov_reactor_threads: Number = 0
+    var ov_read_timeout_ms: Number = 0
+    var ov_idle_timeout_ms: Number = 0
+    var ov_max_header_bytes: Number = 0
+    var ov_max_keepalive: Number = 0
 
     let lines: TextList = text_lines(toml_content)
     var line_idx: Number = 0
@@ -217,23 +492,75 @@ fn api_config_parse(toml_content: Text) -> Result[ApiServiceConfig, Text]:
         set line_idx = line_idx + 1
 
         if clean_line != "":
-            if text_starts_with(clean_line, "[") and text_byte(clean_line, text_length(clean_line) - 1) == 93:
-                set current_section = text_slice(clean_line, 1, text_length(clean_line) - 2)
+            if text_starts_with(clean_line, "[[") and text_ends_with(clean_line, "]]"):
+                let arr_sec: Text = text_trim(text_slice(clean_line, 2, text_length(clean_line) - 4))
+                if arr_sec != "api.endpoints":
+                    return err("unsupported array table '[[" + arr_sec + "]]'")
+                set current_section = "api.endpoints"
+                set current_profile_idx = -1
+                set current_group_idx = list_count(endpoint_groups)
+                let new_grp: EndpointGroupOverride = EndpointGroupOverride(current_group_idx, "", 0, -1, 0, 0, -1, -1, -1, 0, text_list(), text_list())
+                list_push(endpoint_groups, new_grp)
+            elif text_starts_with(clean_line, "[") and text_byte(clean_line, text_length(clean_line) - 1) == 93:
+                set current_section = text_trim(text_slice(clean_line, 1, text_length(clean_line) - 2))
+                set current_group_idx = -1
+                set current_profile_idx = -1
+                if text_starts_with(current_section, "api.profiles."):
+                    let pname: Text = text_slice(current_section, 13, text_length(current_section) - 13)
+                    let pv: Result[Boolean, Text] = api_config_validate_profile_name(pname)
+                    if not result_is_ok(pv): return err(result_unwrap_error(pv))
+                    if api_config_find_profile_idx(endpoint_profiles, pname) >= 0:
+                        return err("duplicate endpoint profile section [api.profiles." + pname + "]")
+                    set current_profile_idx = list_count(endpoint_profiles)
+                    list_push(endpoint_profiles, EndpointProfileConfig(pname, 0, 0, 0, -1, 0, 0, 1, 0, false, false, false, false))
             else:
-                let eq_pos: Number = text_find(clean_line, "=")
+                let eq_pos: Number = api_config_find_eq_outside_quotes(clean_line)
                 if eq_pos > 0:
-                    let key: Text = text_trim(text_slice(clean_line, 0, eq_pos))
-                    let val_raw: Text = text_trim(text_slice(clean_line, eq_pos + 1, text_length(clean_line) - eq_pos - 1))
+                    let raw_key_part: Text = text_trim(text_slice(clean_line, 0, eq_pos))
+                    let key: Text = api_config_strip_quotes(raw_key_part)
+                    var val_raw: Text = text_trim(text_slice(clean_line, eq_pos + 1, text_length(clean_line) - eq_pos - 1))
+                    if text_starts_with(val_raw, "[") and api_config_array_bracket_balance(val_raw) > 0:
+                        while line_idx < line_count and api_config_array_bracket_balance(val_raw) > 0:
+                            let cont_clean: Text = text_trim(api_config_strip_comment(list_get(lines, line_idx)))
+                            set line_idx = line_idx + 1
+                            if cont_clean != "":
+                                set val_raw = val_raw + " " + cont_clean
+                        if api_config_array_bracket_balance(val_raw) != 0:
+                            return err("unterminated array literal for key '" + key + "'")
                     let val_str: Text = api_config_strip_quotes(val_raw)
 
                     if current_section == "service":
-                        if key == "name": set service_name = val_str
+                        if key == "name":
+                            set service_name = val_str
+                        elif key == "bind" and not has_api_bind:
+                            let bp: Result[TextList, Text] = api_config_split_bind(val_str)
+                            if not result_is_ok(bp): return err(result_unwrap_error(bp))
+                            let bparts: TextList = result_unwrap(bp)
+                            set bind_host = list_get(bparts, 0)
+                            if list_count(bparts) > 1:
+                                let p_res: Result[Number, Text] = number_try_parse(list_get(bparts, 1))
+                                if not result_is_ok(p_res): return err("invalid bind port '" + list_get(bparts, 1) + "'")
+                                let parsed_port: Number = result_unwrap(p_res)
+                                if parsed_port < 1 or parsed_port > 65535: return err("bind port out of range: " + number_text(parsed_port))
+                                set bind_port = parsed_port
+                        elif (key == "max_request_body" or key == "max_request_body_bytes") and not has_api_body:
+                            let sz_res: Result[Number, Text] = api_config_parse_byte_size(val_str)
+                            if not result_is_ok(sz_res): return err("invalid [service].max_request_body: " + result_unwrap_error(sz_res))
+                            let body_lim: Number = result_unwrap(sz_res)
+                            if body_lim < 0: return err("max_request_body_bytes must be >= 0")
+                            set max_request_body_bytes = body_lim
+                        elif key == "default_response_format" and not has_api_default_fmt:
+                            set default_response_format = val_str
+                        elif (key == "allowed_formats" or key == "allowed_response_formats") and not has_api_allowed_fmt:
+                            set allowed_response_formats = api_config_parse_string_list(val_raw)
                     elif current_section == "api":
                         if key == "bind":
-                            let colon_pos: Number = text_find(val_str, ":")
-                            if colon_pos > 0:
-                                set bind_host = text_slice(val_str, 0, colon_pos)
-                                let port_str: Text = text_slice(val_str, colon_pos + 1, text_length(val_str) - colon_pos - 1)
+                            let bp: Result[TextList, Text] = api_config_split_bind(val_str)
+                            if not result_is_ok(bp): return err(result_unwrap_error(bp))
+                            let bparts: TextList = result_unwrap(bp)
+                            set bind_host = list_get(bparts, 0)
+                            if list_count(bparts) > 1:
+                                let port_str: Text = list_get(bparts, 1)
                                 let p_res: Result[Number, Text] = number_try_parse(port_str)
                                 if not result_is_ok(p_res):
                                     return err("invalid bind port '" + port_str + "': expected integer 1..65535")
@@ -241,23 +568,47 @@ fn api_config_parse(toml_content: Text) -> Result[ApiServiceConfig, Text]:
                                 if parsed_port < 1 or parsed_port > 65535:
                                     return err("bind port out of range: " + number_text(parsed_port) + " (expected 1..65535)")
                                 set bind_port = parsed_port
-                            elif colon_pos == 0:
-                                return err("invalid bind address '" + val_str + "': host cannot be empty")
-                            else:
-                                set bind_host = val_str
+                            set has_api_bind = true
                         elif key == "default_response_format":
                             set default_response_format = val_str
+                            set has_api_default_fmt = true
                         elif key == "allowed_response_formats":
                             set allowed_response_formats = api_config_parse_string_list(val_raw)
+                            set has_api_allowed_fmt = true
+                        elif key == "default_endpoint_profile" or key == "default_profile":
+                            set default_endpoint_profile = val_str
                         elif key == "max_request_body_bytes":
                             let sz_res: Result[Number, Text] = api_config_parse_byte_size(val_str)
                             if not result_is_ok(sz_res): return err("invalid max_request_body_bytes: " + result_unwrap_error(sz_res))
                             let body_lim: Number = result_unwrap(sz_res)
                             if body_lim < 0: return err("max_request_body_bytes must be >= 0")
                             set max_request_body_bytes = body_lim
+                            set has_api_body = true
+                    elif current_section == "web":
+                        if key == "public_dir":
+                            if val_str != "": set web_public_dir = val_str
+                        elif key == "uploads_dir":
+                            if val_str != "": set web_uploads_dir = val_str
+                        elif key == "session_cookie":
+                            if val_str != "": set web_session_cookie = val_str
+                        elif key == "session_ttl_seconds":
+                            let ttl_res: Result[Number, Text] = number_try_parse(val_str)
+                            if not result_is_ok(ttl_res): return err("invalid [web].session_ttl_seconds: " + val_str)
+                            let parsed_ttl: Number = result_unwrap(ttl_res)
+                            if parsed_ttl < 60: return err("session_ttl_seconds must be >= 60")
+                            set web_session_ttl = parsed_ttl
                     elif current_section == "database":
                         if key == "kind" or key == "provider": set database_kind = val_str
                         elif key == "path": set database_path = val_str
+                        elif key == "url":
+                            if text_length(env_db_url) == 0 and text_length(val_str) > 0:
+                                set database_url = val_str
+                        elif key == "pool_size":
+                            let ps_res: Result[Number, Text] = number_try_parse(val_str)
+                            if not result_is_ok(ps_res): return err("invalid [database].pool_size: " + val_str)
+                            let ps_val: Number = result_unwrap(ps_res)
+                            if ps_val < 1 or ps_val > 256: return err("[database].pool_size must be between 1 and 256")
+                            set database_pool_size = ps_val
                         elif key == "username" or key == "user":
                             if text_length(env_db_user) == 0 and text_length(val_str) > 0:
                                 set database_username = val_str
@@ -309,10 +660,161 @@ fn api_config_parse(toml_content: Text) -> Result[ApiServiceConfig, Text]:
                                 if not result_is_ok(n_res): return err("invalid workers: expected 'auto' or a positive integer")
                                 set has_worker_override = true
                                 set ov_worker_threads = result_unwrap(n_res)
-                        elif key == "event_loop" or key == "io_vectorization":
-                            let _accepted_runtime_hint: Text = val_str
+                        elif key == "event_loop":
+                            set ov_event_loop = val_str
+                        elif key == "io_vectorization":
+                            let b_res: Result[Boolean, Text] = api_config_parse_bool(val_str)
+                            if not result_is_ok(b_res): return err("invalid io_vectorization: " + result_unwrap_error(b_res))
+                            set has_io_vec = true
+                            set ov_io_vec = result_unwrap(b_res)
+                        elif key == "reactor_threads":
+                            if val_str == "auto":
+                                set ov_reactor_threads = 0
+                            else:
+                                let r_res: Result[Number, Text] = number_try_parse(val_str)
+                                if not result_is_ok(r_res): return err("invalid reactor_threads: " + val_str)
+                                set ov_reactor_threads = result_unwrap(r_res)
+                        elif key == "read_timeout_ms":
+                            let rt_res: Result[Number, Text] = number_try_parse(val_str)
+                            if not result_is_ok(rt_res): return err("invalid read_timeout_ms: " + val_str)
+                            set ov_read_timeout_ms = result_unwrap(rt_res)
+                        elif key == "idle_timeout_ms":
+                            let it_res: Result[Number, Text] = number_try_parse(val_str)
+                            if not result_is_ok(it_res): return err("invalid idle_timeout_ms: " + val_str)
+                            set ov_idle_timeout_ms = result_unwrap(it_res)
+                        elif key == "max_header_bytes":
+                            let sz_res: Result[Number, Text] = api_config_parse_byte_size(val_str)
+                            if not result_is_ok(sz_res): return err("invalid max_header_bytes: " + result_unwrap_error(sz_res))
+                            set ov_max_header_bytes = result_unwrap(sz_res)
+                        elif key == "max_keepalive_requests":
+                            let ka_res: Result[Number, Text] = number_try_parse(val_str)
+                            if not result_is_ok(ka_res): return err("invalid max_keepalive_requests: " + val_str)
+                            set ov_max_keepalive = result_unwrap(ka_res)
                         else:
                             return err("unknown resource setting '" + key + "' in [api.resources]")
+                    elif current_profile_idx >= 0:
+                        if api_config_is_global_only_key(key):
+                            return err("[" + current_section + "]: global-only setting '" + key + "' cannot be configured per profile")
+                        var prof: EndpointProfileConfig = list_get(endpoint_profiles, current_profile_idx)
+                        if key == "request_arena_floor":
+                            let sz_res: Result[Number, Text] = api_config_parse_byte_size(val_str)
+                            if not result_is_ok(sz_res): return err("invalid request_arena_floor in [" + current_section + "]: " + result_unwrap_error(sz_res))
+                            set prof.request_arena_floor = result_unwrap(sz_res)
+                            set prof.has_floor = true
+                        elif key == "request_arena_initial":
+                            let sz_res: Result[Number, Text] = api_config_parse_byte_size(val_str)
+                            if not result_is_ok(sz_res): return err("invalid request_arena_initial in [" + current_section + "]: " + result_unwrap_error(sz_res))
+                            set prof.request_arena_initial = result_unwrap(sz_res)
+                            set prof.has_initial = true
+                        elif key == "request_arena_ceiling":
+                            let sz_res: Result[Number, Text] = api_config_parse_byte_size(val_str)
+                            if not result_is_ok(sz_res): return err("invalid request_arena_ceiling in [" + current_section + "]: " + result_unwrap_error(sz_res))
+                            set prof.request_arena_ceiling = result_unwrap(sz_res)
+                            set prof.has_ceiling = true
+                        elif key == "max_request_body_bytes":
+                            let sz_res: Result[Number, Text] = api_config_parse_byte_size(val_str)
+                            if not result_is_ok(sz_res): return err("invalid max_request_body_bytes in [" + current_section + "]: " + result_unwrap_error(sz_res))
+                            let b_lim: Number = result_unwrap(sz_res)
+                            if b_lim < 0: return err("max_request_body_bytes in [" + current_section + "] must be >= 0")
+                            set prof.max_request_body_bytes = b_lim
+                        elif key == "read_timeout_ms":
+                            let n_res: Result[Number, Text] = number_try_parse(val_str)
+                            if not result_is_ok(n_res) or result_unwrap(n_res) < 100: return err("invalid read_timeout_ms in [" + current_section + "] (must be >= 100)")
+                            set prof.read_timeout_ms = result_unwrap(n_res)
+                        elif key == "max_in_flight":
+                            let n_res: Result[Number, Text] = number_try_parse(val_str)
+                            if not result_is_ok(n_res) or result_unwrap(n_res) < 1: return err("invalid max_in_flight in [" + current_section + "] (must be >= 1)")
+                            set prof.max_in_flight = result_unwrap(n_res)
+                        elif key == "retry_after_sec":
+                            let n_res: Result[Number, Text] = number_try_parse(val_str)
+                            if not result_is_ok(n_res) or result_unwrap(n_res) < 1: return err("invalid retry_after_sec in [" + current_section + "] (must be >= 1)")
+                            set prof.retry_after_sec = result_unwrap(n_res)
+                        elif key == "max_query_work_units":
+                            let n_res: Result[Number, Text] = number_try_parse(val_str)
+                            if not result_is_ok(n_res) or result_unwrap(n_res) < 1: return err("invalid max_query_work_units in [" + current_section + "] (must be >= 1)")
+                            set prof.max_query_work_units = result_unwrap(n_res)
+                            set prof.has_work_units = true
+                        else:
+                            return err("unknown profile setting '" + key + "' in [" + current_section + "]")
+                        list_set(endpoint_profiles, current_profile_idx, prof)
+                    elif current_section == "api.routes":
+                        let r_res: Result[TextList, Text] = api_config_parse_shorthand_route_key(key)
+                        if not result_is_ok(r_res): return err("[api.routes]: " + result_unwrap_error(r_res))
+                        let rparts: TextList = result_unwrap(r_res)
+                        let m_pipe: Text = list_get(rparts, 0)
+                        let raw_pat: Text = list_get(rparts, 1)
+                        let is_pref: Boolean = text_ends_with(raw_pat, "*")
+                        var clean_pat: Text = raw_pat
+                        if is_pref:
+                            set clean_pat = text_slice(raw_pat, 0, text_length(raw_pat) - 1)
+                        let mlist: TextList = text_split(m_pipe, "|")
+                        list_push(route_policies, RoutePolicyRule(mlist, m_pipe, raw_pat, clean_pat, is_pref, val_str, -1, "route"))
+                    elif current_section == "api.endpoints" and current_group_idx >= 0:
+                        if api_config_is_global_only_key(key):
+                            return err("[[api.endpoints]]: global-only setting '" + key + "' cannot be configured per endpoint")
+                        var grp: EndpointGroupOverride = list_get(endpoint_groups, current_group_idx)
+                        if key == "match":
+                            let mv: Result[Boolean, Text] = api_config_validate_route_path(val_str)
+                            if not result_is_ok(mv): return err("[[api.endpoints]]: " + result_unwrap_error(mv))
+                            list_push(grp.matches, val_str)
+                        elif key == "matches":
+                            let m_items: TextList = api_config_parse_string_list(val_raw)
+                            var mi: Number = 0
+                            while mi < list_count(m_items):
+                                let pat_item: Text = list_get(m_items, mi)
+                                let mv: Result[Boolean, Text] = api_config_validate_route_path(pat_item)
+                                if not result_is_ok(mv): return err("[[api.endpoints]]: " + result_unwrap_error(mv))
+                                list_push(grp.matches, pat_item)
+                                set mi = mi + 1
+                        elif key == "method":
+                            let norm_m: TextList = api_config_normalize_methods_list(text_split(val_str, "|"))
+                            var mmi: Number = 0
+                            while mmi < list_count(norm_m):
+                                list_push(grp.methods, list_get(norm_m, mmi))
+                                set mmi = mmi + 1
+                        elif key == "methods":
+                            let norm_ms: TextList = api_config_normalize_methods_list(api_config_parse_string_list(val_raw))
+                            set grp.methods = norm_ms
+                        elif key == "profile":
+                            set grp.profile_name = val_str
+                        elif key == "max_in_flight":
+                            let n_res: Result[Number, Text] = number_try_parse(val_str)
+                            if not result_is_ok(n_res) or result_unwrap(n_res) < 1: return err("[[api.endpoints]]: invalid max_in_flight (must be >= 1)")
+                            set grp.max_in_flight = result_unwrap(n_res)
+                        elif key == "max_request_body_bytes":
+                            let sz_res: Result[Number, Text] = api_config_parse_byte_size(val_str)
+                            if not result_is_ok(sz_res) or result_unwrap(sz_res) < 0: return err("[[api.endpoints]]: invalid max_request_body_bytes")
+                            set grp.max_request_body_bytes = result_unwrap(sz_res)
+                        elif key == "read_timeout_ms":
+                            let n_res: Result[Number, Text] = number_try_parse(val_str)
+                            if not result_is_ok(n_res) or result_unwrap(n_res) < 100: return err("[[api.endpoints]]: invalid read_timeout_ms (must be >= 100)")
+                            set grp.read_timeout_ms = result_unwrap(n_res)
+                        elif key == "retry_after_sec":
+                            let n_res: Result[Number, Text] = number_try_parse(val_str)
+                            if not result_is_ok(n_res) or result_unwrap(n_res) < 1: return err("[[api.endpoints]]: invalid retry_after_sec (must be >= 1)")
+                            set grp.retry_after_sec = result_unwrap(n_res)
+                        elif key == "request_arena_floor":
+                            let sz_res: Result[Number, Text] = api_config_parse_byte_size(val_str)
+                            if not result_is_ok(sz_res): return err("[[api.endpoints]]: invalid request_arena_floor: " + result_unwrap_error(sz_res))
+                            set grp.request_arena_floor = result_unwrap(sz_res)
+                        elif key == "request_arena_initial":
+                            let sz_res: Result[Number, Text] = api_config_parse_byte_size(val_str)
+                            if not result_is_ok(sz_res): return err("[[api.endpoints]]: invalid request_arena_initial: " + result_unwrap_error(sz_res))
+                            set grp.request_arena_initial = result_unwrap(sz_res)
+                        elif key == "request_arena_ceiling":
+                            let sz_res: Result[Number, Text] = api_config_parse_byte_size(val_str)
+                            if not result_is_ok(sz_res): return err("[[api.endpoints]]: invalid request_arena_ceiling: " + result_unwrap_error(sz_res))
+                            set grp.request_arena_ceiling = result_unwrap(sz_res)
+                        elif key == "max_query_work_units":
+                            let n_res: Result[Number, Text] = number_try_parse(val_str)
+                            if not result_is_ok(n_res) or result_unwrap(n_res) < 1: return err("[[api.endpoints]]: invalid max_query_work_units")
+                            set grp.max_query_work_units = result_unwrap(n_res)
+                        else:
+                            return err("unknown setting '" + key + "' in [[api.endpoints]]")
+                        list_set(endpoint_groups, current_group_idx, grp)
+
+    if list_count(allowed_response_formats) > 0 and not api_config_list_contains(allowed_response_formats, default_response_format):
+        return err("default_response_format '" + default_response_format + "' is not listed in allowed_response_formats")
 
     # Resolve profile defaults
     let def_res: Result[ApiResourcesConfig, Text] = api_resources_default_for_profile(profile_name)
@@ -348,28 +850,221 @@ fn api_config_parse(toml_content: Text) -> Result[ApiServiceConfig, Text]:
     if has_worker_override:
         set base_res.worker_threads = ov_worker_threads
         set base_res.worker_threads_source = "explicit"
+    if ov_event_loop != "":
+        set base_res.event_loop = ov_event_loop
+    if has_io_vec:
+        set base_res.io_vectorization = ov_io_vec
+    if ov_reactor_threads > 0:
+        set base_res.reactor_threads = ov_reactor_threads
+    if ov_read_timeout_ms > 0:
+        set base_res.read_timeout_ms = ov_read_timeout_ms
+    if ov_idle_timeout_ms > 0:
+        set base_res.idle_timeout_ms = ov_idle_timeout_ms
+    if ov_max_header_bytes > 0:
+        set base_res.max_header_bytes = ov_max_header_bytes
+    if ov_max_keepalive > 0:
+        set base_res.max_keepalive_requests = ov_max_keepalive
 
-    # Validate all invariants
+    # Environment overrides for runtime deployment
+    let env_host: Text = env_get("YAZA_HOST")
+    if text_length(env_host) > 0:
+        set bind_host = env_host
+    var env_port: Text = env_get("YAZA_PORT")
+    if text_length(env_port) == 0:
+        set env_port = env_get("PORT")
+    if text_length(env_port) > 0:
+        let ep_res: Result[Number, Text] = number_try_parse(env_port)
+        if not result_is_ok(ep_res): return err("invalid YAZA_PORT/PORT env value: " + env_port)
+        let ep_val: Number = result_unwrap(ep_res)
+        if ep_val < 1 or ep_val > 65535: return err("YAZA_PORT/PORT out of range: " + env_port)
+        set bind_port = ep_val
+    let env_max_in_flight: Text = env_get("YAZA_MAX_IN_FLIGHT")
+    if text_length(env_max_in_flight) > 0:
+        let emf_res: Result[Number, Text] = number_try_parse(env_max_in_flight)
+        if not result_is_ok(emf_res): return err("invalid YAZA_MAX_IN_FLIGHT env value: " + env_max_in_flight)
+        set base_res.max_in_flight = result_unwrap(emf_res)
+        set base_res.max_in_flight_source = "env"
+    let env_workers: Text = env_get("YAZA_WORKER_THREADS")
+    if text_length(env_workers) > 0 and env_workers != "auto":
+        let ew_res: Result[Number, Text] = number_try_parse(env_workers)
+        if not result_is_ok(ew_res): return err("invalid YAZA_WORKER_THREADS env value: " + env_workers)
+        set base_res.worker_threads = result_unwrap(ew_res)
+        set base_res.worker_threads_source = "env"
+    let env_reactors: Text = env_get("YAZA_REACTOR_THREADS")
+    if text_length(env_reactors) > 0 and env_reactors != "auto":
+        let er_res: Result[Number, Text] = number_try_parse(env_reactors)
+        if not result_is_ok(er_res): return err("invalid YAZA_REACTOR_THREADS env value: " + env_reactors)
+        set base_res.reactor_threads = result_unwrap(er_res)
+    let env_public_dir: Text = env_get("YAZA_PUBLIC_DIR")
+    if text_length(env_public_dir) > 0:
+        set web_public_dir = env_public_dir
+    let env_uploads_dir: Text = env_get("YAZA_UPLOADS_DIR")
+    if text_length(env_uploads_dir) > 0:
+        set web_uploads_dir = env_uploads_dir
+    let env_sess_cookie: Text = env_get("YAZA_SESSION_COOKIE")
+    if text_length(env_sess_cookie) > 0:
+        set web_session_cookie = env_sess_cookie
+    let env_sess_ttl: Text = env_get("YAZA_SESSION_TTL_SECONDS")
+    if text_length(env_sess_ttl) > 0:
+        let st_res: Result[Number, Text] = number_try_parse(env_sess_ttl)
+        if result_is_ok(st_res) and result_unwrap(st_res) >= 60:
+            set web_session_ttl = result_unwrap(st_res)
+
+    # Validate global invariants
     let inv_res: Result[Boolean, Text] = api_resources_validate_invariants(base_res)
     if not result_is_ok(inv_res): return err(result_unwrap_error(inv_res))
 
-    return ok(ApiServiceConfig(service_name, bind_host, bind_port, default_response_format, allowed_response_formats, max_request_body_bytes, database_kind, database_path, database_username, database_password, base_res))
+    # Resolve & validate [api.profiles.*]
+    var pi: Number = 0
+    while pi < list_count(endpoint_profiles):
+        var ep: EndpointProfileConfig = list_get(endpoint_profiles, pi)
+        if not ep.has_floor: set ep.request_arena_floor = base_res.request_arena_floor
+        if not ep.has_initial: set ep.request_arena_initial = base_res.request_arena_initial
+        if not ep.has_ceiling: set ep.request_arena_ceiling = base_res.request_arena_ceiling
+        if not ep.has_work_units: set ep.max_query_work_units = base_res.max_query_work_units
+        if ep.read_timeout_ms <= 0: set ep.read_timeout_ms = base_res.read_timeout_ms
+        if ep.request_arena_floor < 0 or ep.request_arena_floor > ep.request_arena_initial:
+            return err("[api.profiles." + ep.name + "]: request_arena_floor cannot exceed request_arena_initial")
+        if ep.request_arena_initial > ep.request_arena_ceiling:
+            return err("[api.profiles." + ep.name + "]: request_arena_initial cannot exceed request_arena_ceiling")
+        if ep.request_arena_ceiling > base_res.process_arena_limit:
+            return err("[api.profiles." + ep.name + "]: request_arena_ceiling exceeds process_arena_limit")
+        if ep.max_in_flight > base_res.max_in_flight:
+            return err("[api.profiles." + ep.name + "]: max_in_flight (" + number_text(ep.max_in_flight) + ") exceeds global max_in_flight (" + number_text(base_res.max_in_flight) + ")")
+        list_set(endpoint_profiles, pi, ep)
+        set pi = pi + 1
+
+    if default_endpoint_profile != "":
+        if api_config_find_profile_idx(endpoint_profiles, default_endpoint_profile) < 0:
+            return err("[api].default_endpoint_profile '" + default_endpoint_profile + "' is not defined under [api.profiles.*]")
+
+    # Validate shorthand [api.routes] profiles
+    var ri: Number = 0
+    while ri < list_count(route_policies):
+        let rrule: RoutePolicyRule = list_get(route_policies, ri)
+        if api_config_find_profile_idx(endpoint_profiles, rrule.profile_name) < 0:
+            return err("[api.routes]: route '" + rrule.methods_pipe + " " + rrule.path_pattern + "' references unknown profile '" + rrule.profile_name + "'")
+        set ri = ri + 1
+
+    # Expand and validate [[api.endpoints]] groups into route_policies
+    var gi: Number = 0
+    while gi < list_count(endpoint_groups):
+        var grp: EndpointGroupOverride = list_get(endpoint_groups, gi)
+        if list_count(grp.matches) == 0:
+            return err("[[api.endpoints]] block #" + number_text(gi + 1) + " requires 'match' or 'matches'")
+        if grp.profile_name == "":
+            if default_endpoint_profile != "":
+                set grp.profile_name = default_endpoint_profile
+            else:
+                return err("[[api.endpoints]] block #" + number_text(gi + 1) + " missing 'profile' and no default_endpoint_profile configured")
+        let gp_idx: Number = api_config_find_profile_idx(endpoint_profiles, grp.profile_name)
+        if gp_idx < 0:
+            return err("[[api.endpoints]] block #" + number_text(gi + 1) + " references unknown profile '" + grp.profile_name + "'")
+        let ref_prof: EndpointProfileConfig = list_get(endpoint_profiles, gp_idx)
+        if grp.max_in_flight > base_res.max_in_flight:
+            return err("[[api.endpoints]] sub-cap max_in_flight (" + number_text(grp.max_in_flight) + ") exceeds global max_in_flight (" + number_text(base_res.max_in_flight) + ")")
+        if ref_prof.max_in_flight > 0 and grp.max_in_flight > ref_prof.max_in_flight:
+            return err("[[api.endpoints]] sub-cap max_in_flight (" + number_text(grp.max_in_flight) + ") exceeds profile '" + ref_prof.name + "' pool max_in_flight (" + number_text(ref_prof.max_in_flight) + ")")
+        var eff_f: Number = ref_prof.request_arena_floor
+        var eff_i: Number = ref_prof.request_arena_initial
+        var eff_c: Number = ref_prof.request_arena_ceiling
+        if grp.request_arena_floor >= 0: set eff_f = grp.request_arena_floor
+        if grp.request_arena_initial >= 0: set eff_i = grp.request_arena_initial
+        if grp.request_arena_ceiling >= 0: set eff_c = grp.request_arena_ceiling
+        if eff_f > eff_i or eff_i > eff_c or eff_c > base_res.process_arena_limit:
+            return err("[[api.endpoints]] arena invariant violation (floor <= initial <= ceiling <= process_arena_limit) on block #" + number_text(gi + 1))
+        let g_methods: TextList = api_config_normalize_methods_list(grp.methods)
+        let g_pipe: Text = api_config_methods_to_pipe(g_methods)
+        set grp.methods = g_methods
+        list_set(endpoint_groups, gi, grp)
+
+        var mi: Number = 0
+        while mi < list_count(grp.matches):
+            let pat: Text = list_get(grp.matches, mi)
+            let is_p: Boolean = text_ends_with(pat, "*")
+            var cl_p: Text = pat
+            if is_p: set cl_p = text_slice(pat, 0, text_length(pat) - 1)
+            list_push(route_policies, RoutePolicyRule(g_methods, g_pipe, pat, cl_p, is_p, grp.profile_name, gi, "endpoint_group"))
+            set mi = mi + 1
+        set gi = gi + 1
+
+    # Duplicate (method, path_pattern) detection
+    let seen_keys: TextList = text_list()
+    var rki: Number = 0
+    while rki < list_count(route_policies):
+        let rr: RoutePolicyRule = list_get(route_policies, rki)
+        var mxi: Number = 0
+        while mxi < list_count(rr.methods):
+            let composite: Text = list_get(rr.methods, mxi) + " " + rr.path_pattern
+            if api_config_list_contains(seen_keys, composite):
+                return err("duplicate endpoint/route definition for '" + composite + "'")
+            list_push(seen_keys, composite)
+            set mxi = mxi + 1
+        set rki = rki + 1
+
+    # Worst-case arena capacity bound across concurrency slots
+    var capped_slots_used: Number = 0
+    var worst_bytes: Number = 0
+    var max_uncapped_ceiling: Number = base_res.request_arena_ceiling
+    if default_endpoint_profile != "":
+        let dp_i: Number = api_config_find_profile_idx(endpoint_profiles, default_endpoint_profile)
+        if dp_i >= 0:
+            let dp: EndpointProfileConfig = list_get(endpoint_profiles, dp_i)
+            if dp.max_in_flight <= 0:
+                set max_uncapped_ceiling = dp.request_arena_ceiling
+    var wpi: Number = 0
+    while wpi < list_count(endpoint_profiles):
+        let wp: EndpointProfileConfig = list_get(endpoint_profiles, wpi)
+        var wp_max_ceil: Number = wp.request_arena_ceiling
+        var wgi: Number = 0
+        while wgi < list_count(endpoint_groups):
+            let wg: EndpointGroupOverride = list_get(endpoint_groups, wgi)
+            if wg.profile_name == wp.name and wg.request_arena_ceiling > wp_max_ceil:
+                set wp_max_ceil = wg.request_arena_ceiling
+            set wgi = wgi + 1
+        if wp.max_in_flight > 0:
+            var take_slots: Number = wp.max_in_flight
+            let rem_global: Number = base_res.max_in_flight - capped_slots_used
+            if rem_global < take_slots: set take_slots = rem_global
+            if take_slots > 0:
+                set worst_bytes = worst_bytes + take_slots * wp_max_ceil
+                set capped_slots_used = capped_slots_used + take_slots
+        elif wp_max_ceil > max_uncapped_ceiling:
+            set max_uncapped_ceiling = wp_max_ceil
+        set wpi = wpi + 1
+    let rem_uncapped: Number = base_res.max_in_flight - capped_slots_used
+    if rem_uncapped > 0:
+        set worst_bytes = worst_bytes + rem_uncapped * max_uncapped_ceiling
+    var worst_warning: Text = ""
+    if worst_bytes > base_res.process_arena_limit:
+        set worst_warning = "worst-case concurrent ceiling (" + api_config_format_bytes(worst_bytes) + ") exceeds process_arena_limit (" + api_config_format_bytes(base_res.process_arena_limit) + "); tighten profile max_in_flight caps or increase process_arena_limit"
+
+    let web_cfg: WebServiceConfig = WebServiceConfig(web_public_dir, web_uploads_dir, web_session_cookie, web_session_ttl)
+    return ok(ApiServiceConfig(service_name, bind_host, bind_port, default_response_format, allowed_response_formats, max_request_body_bytes, database_kind, database_path, database_username, database_password, base_res, database_url, database_pool_size, web_cfg, default_endpoint_profile, endpoint_profiles, endpoint_groups, route_policies, worst_bytes, worst_warning))
 
 fn api_config_format_diagnostics(config: ApiServiceConfig) -> Text:
     let r: ApiResourcesConfig = config.resources
+    let w: WebServiceConfig = config.web
     var out: Text = "YAZA API Configuration & Resource Profile Diagnostics\n"
     set out = out + "=====================================================\n"
     set out = out + "Service:\n"
     set out = out + "  Name                    : " + config.service_name + "\n"
     set out = out + "  Bind                    : " + config.bind_host + ":" + number_text(config.bind_port) + "\n"
     set out = out + "  Max Request Body        : " + number_text(config.max_request_body_bytes) + " bytes (" + api_config_format_bytes(config.max_request_body_bytes) + ")\n"
+    if config.default_endpoint_profile != "":
+        set out = out + "  Default Endpoint Profile: " + config.default_endpoint_profile + "\n"
     set out = out + "  Default Response Format : " + config.default_response_format + "\n"
     set out = out + "  Allowed Formats         : " + text_join(config.allowed_response_formats, ", ") + "\n"
+    set out = out + "Web:\n"
+    set out = out + "  Public Dir              : " + w.public_dir + "\n"
+    set out = out + "  Uploads Dir             : " + w.uploads_dir + "\n"
+    set out = out + "  Session Cookie          : " + w.session_cookie + " (ttl=" + number_text(w.session_ttl_seconds) + "s)\n"
     set out = out + "Database:\n"
     set out = out + "  Kind                    : " + config.database_kind + "\n"
     set out = out + "  Path                    : " + config.database_path + "\n"
+    set out = out + "  Pool Size               : " + number_text(config.database_pool_size) + "\n"
     set out = out + "  Username                : " + config.database_username + "\n"
-    set out = out + "Resource Envelope (AQB):\n"
+    set out = out + "Resource Envelope (AQB & Reactor):\n"
     set out = out + "  Selected Profile        : " + r.profile + " [" + r.profile_source + "]\n"
     set out = out + "  Arena Budget Mode       : " + r.arena_mode + " [" + r.arena_mode_source + "]\n"
     set out = out + "  Process Arena Limit     : " + number_text(r.process_arena_limit) + " bytes (" + api_config_format_bytes(r.process_arena_limit) + ") [" + r.process_limit_source + "]\n"
@@ -379,31 +1074,80 @@ fn api_config_format_diagnostics(config: ApiServiceConfig) -> Text:
     set out = out + "  Max Concurrency (Slots) : " + number_text(r.max_in_flight) + " in-flight [" + r.max_in_flight_source + "]\n"
     set out = out + "  Max Query Work Units    : " + number_text(r.max_query_work_units) + " units [" + r.work_units_source + "]\n"
     set out = out + "  Worker Threads          : " + number_text(r.worker_threads) + " [" + r.worker_threads_source + "]\n"
+    set out = out + "  Reactor Threads         : " + number_text(r.reactor_threads) + " (" + r.event_loop + ")\n"
+    set out = out + "  Endpoint Profiles       : " + number_text(list_count(config.endpoint_profiles)) + " profiles, " + number_text(list_count(config.route_policies)) + " routes\n"
+    set out = out + "  Worst-Case Arena Bound  : " + api_config_format_bytes(config.worst_case_arena_bytes)
+    if config.worst_case_arena_warning != "":
+        set out = out + " [WARNING: " + config.worst_case_arena_warning + "]"
+    set out = out + "\n"
     set out = out + "  Invariant Verification  : PASS (floor <= initial <= ceiling <= process_limit)"
     return out
 
 fn api_config_to_json(config: ApiServiceConfig) -> Text:
     let r: ApiResourcesConfig = config.resources
+    let w: WebServiceConfig = config.web
     let formats_json: List[Text] = List[Text]()
     var i: Number = 0
     while i < list_count(config.allowed_response_formats):
         list_push(formats_json, json_string(list_get(config.allowed_response_formats, i)))
         set i = i + 1
+    var io_vec_s: Text = "false"
+    if r.io_vectorization: set io_vec_s = "true"
+
+    let profs_json: List[Text] = List[Text]()
+    var pi: Number = 0
+    while pi < list_count(config.endpoint_profiles):
+        let ep: EndpointProfileConfig = list_get(config.endpoint_profiles, pi)
+        var pj: Text = "{"
+        set pj = pj + "\"name\":\"" + json_escape_text(ep.name) + "\","
+        set pj = pj + "\"request_arena_floor_bytes\":" + number_text(ep.request_arena_floor) + ","
+        set pj = pj + "\"request_arena_initial_bytes\":" + number_text(ep.request_arena_initial) + ","
+        set pj = pj + "\"request_arena_ceiling_bytes\":" + number_text(ep.request_arena_ceiling) + ","
+        set pj = pj + "\"max_request_body_bytes\":" + number_text(ep.max_request_body_bytes) + ","
+        set pj = pj + "\"read_timeout_ms\":" + number_text(ep.read_timeout_ms) + ","
+        set pj = pj + "\"max_in_flight\":" + number_text(ep.max_in_flight) + ","
+        set pj = pj + "\"retry_after_sec\":" + number_text(ep.retry_after_sec) + ","
+        set pj = pj + "\"max_query_work_units\":" + number_text(ep.max_query_work_units)
+        set pj = pj + "}"
+        list_push(profs_json, pj)
+        set pi = pi + 1
+
+    let routes_json: List[Text] = List[Text]()
+    var ri: Number = 0
+    while ri < list_count(config.route_policies):
+        let rr: RoutePolicyRule = list_get(config.route_policies, ri)
+        var rj: Text = "{"
+        set rj = rj + "\"methods\":\"" + json_escape_text(rr.methods_pipe) + "\","
+        set rj = rj + "\"pattern\":\"" + json_escape_text(rr.path_pattern) + "\","
+        set rj = rj + "\"profile\":\"" + json_escape_text(rr.profile_name) + "\","
+        set rj = rj + "\"group_id\":" + number_text(rr.group_id) + ","
+        set rj = rj + "\"source\":\"" + json_escape_text(rr.source) + "\""
+        set rj = rj + "}"
+        list_push(routes_json, rj)
+        set ri = ri + 1
 
     var out: Text = "{"
     set out = out + "\"schema\":\"yaza.api_config\","
-    set out = out + "\"schema_version\":1,"
+    set out = out + "\"schema_version\":2,"
     set out = out + "\"service\":{"
     set out = out + "\"name\":\"" + json_escape_text(config.service_name) + "\","
     set out = out + "\"bind_host\":\"" + json_escape_text(config.bind_host) + "\","
     set out = out + "\"bind_port\":" + number_text(config.bind_port) + ","
+    set out = out + "\"default_endpoint_profile\":\"" + json_escape_text(config.default_endpoint_profile) + "\","
     set out = out + "\"default_response_format\":\"" + json_escape_text(config.default_response_format) + "\","
     set out = out + "\"allowed_response_formats\":" + json_array(formats_json) + ","
     set out = out + "\"max_request_body_bytes\":" + number_text(config.max_request_body_bytes)
     set out = out + "},"
+    set out = out + "\"web\":{"
+    set out = out + "\"public_dir\":\"" + json_escape_text(w.public_dir) + "\","
+    set out = out + "\"uploads_dir\":\"" + json_escape_text(w.uploads_dir) + "\","
+    set out = out + "\"session_cookie\":\"" + json_escape_text(w.session_cookie) + "\","
+    set out = out + "\"session_ttl_seconds\":" + number_text(w.session_ttl_seconds)
+    set out = out + "},"
     set out = out + "\"database\":{"
     set out = out + "\"kind\":\"" + json_escape_text(config.database_kind) + "\","
     set out = out + "\"path\":\"" + json_escape_text(config.database_path) + "\","
+    set out = out + "\"pool_size\":" + number_text(config.database_pool_size) + ","
     set out = out + "\"username\":\"" + json_escape_text(config.database_username) + "\""
     set out = out + "},"
     set out = out + "\"resources\":{"
@@ -425,7 +1169,18 @@ fn api_config_to_json(config: ApiServiceConfig) -> Text:
     set out = out + "\"work_units_source\":\"" + json_escape_text(r.work_units_source) + "\","
     set out = out + "\"worker_threads\":" + number_text(r.worker_threads) + ","
     set out = out + "\"worker_threads_source\":\"" + json_escape_text(r.worker_threads_source) + "\","
+    set out = out + "\"event_loop\":\"" + json_escape_text(r.event_loop) + "\","
+    set out = out + "\"io_vectorization\":" + io_vec_s + ","
+    set out = out + "\"reactor_threads\":" + number_text(r.reactor_threads) + ","
+    set out = out + "\"read_timeout_ms\":" + number_text(r.read_timeout_ms) + ","
+    set out = out + "\"idle_timeout_ms\":" + number_text(r.idle_timeout_ms) + ","
+    set out = out + "\"max_header_bytes\":" + number_text(r.max_header_bytes) + ","
+    set out = out + "\"max_keepalive_requests\":" + number_text(r.max_keepalive_requests) + ","
+    set out = out + "\"worst_case_arena_bytes\":" + number_text(config.worst_case_arena_bytes) + ","
+    set out = out + "\"worst_case_arena_warning\":\"" + json_escape_text(config.worst_case_arena_warning) + "\","
     set out = out + "\"invariants_valid\":true"
-    set out = out + "}"
+    set out = out + "},"
+    set out = out + "\"endpoint_profiles\":" + json_array(profs_json) + ","
+    set out = out + "\"route_policies\":" + json_array(routes_json)
     set out = out + "}"
     return out

@@ -1,7 +1,7 @@
 # {{project_name}} — YAZA Fullstack Monolith (Arena-SSR MVC + Hypermedia Fragments)
 
 Single-binary **Backend + Frontend + Embedded YazaBase ACID SQL** monolith following **RFC 0009**:
-- **Zero-GC Arena-SSR:** Every request executes inside a bounded `arena_scope`, reclaimed on exit. The current server chooses its request arena cap in `src/main.yz`; the arena sizing keys in `yaza.toml` are advisory until runtime wiring is complete.
+- **Zero-GC Arena-SSR & Multi-Reactor:** Requests are accepted by non-blocking `kqueue`/`epoll` + `SO_REUSEPORT` reactor threads (`reactor_threads`) and processed by `worker_threads` inside bounded `request_arena_ceiling` + `render_budget` (`arena_scope`) configured via `yaza.toml`.
 - **Compiled Type-Safe Views (`src/views/`):** Native LLVM-compiled HTML components with `std/html.yz` XSS escaping and `html_href_is_safe` link checks.
 - **Tri-Mode Controllers (`src/controllers/`):** Serve Full HTML SSR (`GET /`), instant Hypermedia Fragment swaps (`X-Yaza-Fragment` via zero-dep `public/yaza-live.js`), and JSON API (`/api/v1/tasks`) from the same MVC controller & service layer.
 - **Web Security by Default:** Separate Argon2id web-admin credentials, HMAC-SHA256 signed `HttpOnly; SameSite=Lax` session cookies, session-bound CSRF tokens, login throttling, strict Web CSP (`script-src 'self'`), and confined static assets.
@@ -16,15 +16,8 @@ changes. A failed rebuild leaves the previous server running; stop the watcher
 with Ctrl+C. Watch mode is available on macOS and Linux. Use `yaza build
 --release` and a process supervisor for deployment.
 
-The generated `yaza.toml` uses `balanced` by default. Available profiles are
-`balanced`, `throughput`, and `low_memory`; available arena modes are
-`adaptive` and `fixed`. Uncomment only settings you intend to override.
-`max_in_flight`, `max_request_body_bytes`, and `workers` affect this server.
-`workers = "auto"` detects available CPUs and respects the profile's
-concurrency cap. Arena mode and arena budgets are currently parsed and shown
-by `yaza config`, but do not yet control request allocation. The same applies
-to `max_query_work_units`. The fullstack routes currently select HTML or JSON
-themselves; the response format keys do not negotiate YBIF yet.
+The generated `yaza.toml` uses `balanced` by default (`balanced`, `throughput`, and `low_memory`). Uncomment only settings you intend to override.
+`reactor_threads = "auto"` (`CPU/2` clamped `2..8`), `worker_threads = "auto"` (CPUs capped by `max_in_flight`), `max_in_flight`, `max_request_body_bytes`, `read_timeout_ms`, `idle_timeout_ms`, `max_header_bytes`, `max_keepalive_requests`, `request_arena_ceiling` / `render_budget`, and `[web]` (`public_dir`, `uploads_dir`, `session_cookie`, `session_ttl_seconds`) are all actively wired via `std/server.yz`. The MVC API mutation routes also enforce `X-CSRF-Token` validation (`web_api_verify_mutation_csrf`).
 
 1. Provision YazaBase service credentials and a separate web-admin account:
 ```sh
