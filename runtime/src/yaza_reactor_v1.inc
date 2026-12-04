@@ -1569,21 +1569,65 @@ int32_t yaza_reactor_v1_req_respond(int64_t req_id, const YazaBytesV1 *wire_byte
     }
     pthread_mutex_unlock(&srv->req_mutex);
 
+    int will_close = (close_conn != 0) || slot.close_conn;
     size_t send_len = (wire_bytes != NULL && wire_bytes->data != NULL) ? (size_t)wire_bytes->length : 0;
-    if (slot.is_head && send_len >= 4) {
-        size_t hend = 0;
-        if (yaza_reactor_find_header_end(wire_bytes->data, send_len, &hend)) {
-            send_len = hend;
-        }
+    size_t hend = 0;
+    if (send_len >= 4 && yaza_reactor_find_header_end(wire_bytes->data, send_len, &hend) && slot.is_head) {
+        send_len = hend;
     }
     unsigned char *copy = NULL;
     if (send_len > 0) {
-        copy = (unsigned char *)malloc(send_len);
-        if (copy == NULL) {
-            *out_error = (char *)"out of memory queuing reactor response";
-            return 0;
+        if (will_close && hend >= 4 && hend <= send_len) {
+            /* Enforce HTTP/1.1 Connection: close when server closes (e.g. max_keepalive_requests). */
+            size_t conn_line_start = SIZE_MAX;
+            size_t conn_line_end = SIZE_MAX;
+            size_t p = 0;
+            while (p < hend - 2) {
+                size_t eol = p;
+                while (eol + 1 < hend && !(wire_bytes->data[eol] == '\r' && wire_bytes->data[eol + 1] == '\n')) eol++;
+                if (eol - p >= 11 && yaza_reactor_strncasecmp_ascii((const char *)(wire_bytes->data + p), "Connection:", 11) == 0) {
+                    conn_line_start = p;
+                    conn_line_end = eol;
+                    break;
+                }
+                if (eol + 2 > hend) break;
+                p = eol + 2;
+            }
+            const char *rep = "Connection: close";
+            size_t rep_len = 17;
+            if (conn_line_start != SIZE_MAX) {
+                size_t new_len = conn_line_start + rep_len + (send_len - conn_line_end);
+                copy = (unsigned char *)malloc(new_len);
+                if (copy == NULL) {
+                    *out_error = (char *)"out of memory queuing reactor response";
+                    return 0;
+                }
+                memcpy(copy, wire_bytes->data, conn_line_start);
+                memcpy(copy + conn_line_start, rep, rep_len);
+                memcpy(copy + conn_line_start + rep_len, wire_bytes->data + conn_line_end, send_len - conn_line_end);
+                send_len = new_len;
+            } else {
+                const char *ins = "Connection: close\r\n";
+                size_t ins_len = 19;
+                size_t new_len = send_len + ins_len;
+                copy = (unsigned char *)malloc(new_len);
+                if (copy == NULL) {
+                    *out_error = (char *)"out of memory queuing reactor response";
+                    return 0;
+                }
+                memcpy(copy, wire_bytes->data, hend - 2);
+                memcpy(copy + (hend - 2), ins, ins_len);
+                memcpy(copy + (hend - 2) + ins_len, wire_bytes->data + (hend - 2), send_len - (hend - 2));
+                send_len = new_len;
+            }
+        } else {
+            copy = (unsigned char *)malloc(send_len);
+            if (copy == NULL) {
+                *out_error = (char *)"out of memory queuing reactor response";
+                return 0;
+            }
+            memcpy(copy, wire_bytes->data, send_len);
         }
-        memcpy(copy, wire_bytes->data, send_len);
     }
     YazaReactorRespMsg *msg = (YazaReactorRespMsg *)calloc(1, sizeof(YazaReactorRespMsg));
     if (msg == NULL) {
@@ -1593,7 +1637,7 @@ int32_t yaza_reactor_v1_req_respond(int64_t req_id, const YazaBytesV1 *wire_byte
     }
     msg->conn_idx = slot.conn_idx;
     msg->conn_gen = slot.conn_gen;
-    msg->close_after_write = (close_conn != 0) || slot.close_conn;
+    msg->close_after_write = will_close;
     msg->bytes = copy;
     msg->len = send_len;
 
