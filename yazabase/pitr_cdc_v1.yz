@@ -548,31 +548,50 @@ fn yaza_db_cdc_op_name_v1(op: Number) -> Text:
         return "DELETE"
     return "UNKNOWN"
 
+fn yaza_db_cdc_valid_consumer_id_v1(consumer_id: Text) -> Boolean:
+    let n: Number = text_length(consumer_id)
+    if n < 1 or n > 64:
+        return false
+    if consumer_id == "." or consumer_id == ".." or text_find(consumer_id, "..") >= 0:
+        return false
+    var i: Number = 0
+    while i < n:
+        let b: Number = text_byte(consumer_id, i)
+        let ok_ch: Boolean = (b >= 65 and b <= 90) or (b >= 97 and b <= 122) or (b >= 48 and b <= 57) or b == 45 or b == 46 or b == 95
+        if not ok_ch:
+            return false
+        set i = i + 1
+    return true
+
 fn yaza_db_cdc_cursor_file_v1(consumer_id: Text) -> Text:
     return "cdc-cursor-" + consumer_id + ".json"
 
 fn yaza_db_cdc_load_cursor_v1(root: Number, consumer_id: Text) -> Result[YazaDbCdcCursorV1, Text]:
-    if consumer_id == "":
-        return err("YDBv1 CDC consumer_id cannot be empty")
+    if not yaza_db_cdc_valid_consumer_id_v1(consumer_id):
+        return err("YDBv1 CDC consumer_id must be 1..64 safe identifier characters ([A-Za-z0-9._-])")
     let fname: Text = yaza_db_cdc_cursor_file_v1(consumer_id)
     let exists_b: Boolean = yaza_db_sync_file_exists_v1(root, fname)?
     if not exists_b:
         return ok(YazaDbCdcCursorV1(consumer_id, 0, 0))
     let raw: Bytes = yaza_db_pitr_read_file_bytes_v1(root, fname)?
-    let txt: Text = bytes_to_text(raw)
-    let acked: Number = option_unwrap(json_extract_number(txt, "acked_lsn"))
-    let ts: Number = option_unwrap(json_extract_number(txt, "last_poll_ts_ms"))
+    let txt: Text = bytes_try_to_text(raw)?
+    let acked_opt: Option[Number] = json_extract_number(txt, "acked_lsn")
+    let ts_opt: Option[Number] = json_extract_number(txt, "last_poll_ts_ms")
+    if not option_is_some(acked_opt) or not option_is_some(ts_opt):
+        return err("YDBv1 CDC cursor file is corrupted or missing acked_lsn/last_poll_ts_ms")
+    let acked: Number = option_unwrap(acked_opt)
+    let ts: Number = option_unwrap(ts_opt)
     return ok(YazaDbCdcCursorV1(consumer_id, acked, ts))
 
 fn yaza_db_cdc_save_cursor_v1(root: Number, cursor: YazaDbCdcCursorV1) -> Result[Boolean, Text]:
-    if cursor.consumer_id == "":
-        return err("YDBv1 CDC consumer_id cannot be empty")
-    let json_txt: Text = "{\"consumer_id\":\"" + cursor.consumer_id + "\",\"acked_lsn\":" + number_text(cursor.acked_lsn) + ",\"last_poll_ts_ms\":" + number_text(cursor.last_poll_ts_ms) + "}"
+    if not yaza_db_cdc_valid_consumer_id_v1(cursor.consumer_id):
+        return err("YDBv1 CDC consumer_id must be 1..64 safe identifier characters ([A-Za-z0-9._-])")
+    let json_txt: Text = "{\"consumer_id\":\"" + json_escape_text(cursor.consumer_id) + "\",\"acked_lsn\":" + number_text(cursor.acked_lsn) + ",\"last_poll_ts_ms\":" + number_text(cursor.last_poll_ts_ms) + "}"
     return yaza_db_crypto_write_atomic_file_v1(root, yaza_db_cdc_cursor_file_v1(cursor.consumer_id), bytes_from_text(json_txt))
 
 fn yaza_db_cdc_poll_v1(session: YazaDbSessionV1, consumer_id: Text, origin_id: Text, from_lsn: Number, max_events: Number) -> Result[YazaDbCdcPollResultV1, Text]:
-    if not session.is_open or consumer_id == "":
-        return err(yaza_db_pitr_err_text_v1("YDBv1 CDC poll requires an open session and consumer_id"))
+    if not session.is_open or not yaza_db_cdc_valid_consumer_id_v1(consumer_id):
+        return err(yaza_db_pitr_err_text_v1("YDBv1 CDC poll requires an open session and valid consumer_id"))
     var start_lsn: Number = from_lsn
     if start_lsn < 0:
         let cur: YazaDbCdcCursorV1 = yaza_db_cdc_load_cursor_v1(session.root, consumer_id)?
@@ -648,9 +667,15 @@ fn yaza_db_cdc_handle_http_v1(session: YazaDbSessionV1, request: HttpRequest, or
             let co: Option[Text] = yaza_db_cdc_query_param_v1(request.query, "consumer")
             if option_is_some(co): set consumer_id = option_unwrap(co)
             let fo: Option[Text] = yaza_db_cdc_query_param_v1(request.query, "from_lsn")
-            if option_is_some(fo): set from_lsn = number_parse(option_unwrap(fo))
+            if option_is_some(fo):
+                let fp: Result[Number, Text] = number_try_parse(option_unwrap(fo))
+                if not result_is_ok(fp): return ok(http_response_bad_request("invalid from_lsn query parameter", true))
+                set from_lsn = result_unwrap(fp)
             let lo: Option[Text] = yaza_db_cdc_query_param_v1(request.query, "limit")
-            if option_is_some(lo): set limit = number_parse(option_unwrap(lo))
+            if option_is_some(lo):
+                let lp: Result[Number, Text] = number_try_parse(option_unwrap(lo))
+                if not result_is_ok(lp): return ok(http_response_bad_request("invalid limit query parameter", true))
+                set limit = result_unwrap(lp)
         else:
             let co2: Option[Text] = json_extract_string(request.body_text, "consumer_id")
             if option_is_some(co2): set consumer_id = option_unwrap(co2)
@@ -658,6 +683,8 @@ fn yaza_db_cdc_handle_http_v1(session: YazaDbSessionV1, request: HttpRequest, or
             if option_is_some(fo2): set from_lsn = option_unwrap(fo2)
             let lo2: Option[Number] = json_extract_number(request.body_text, "limit")
             if option_is_some(lo2): set limit = option_unwrap(lo2)
+        if limit < 1: set limit = 1
+        if limit > 1000: set limit = 1000
         let poll_res: Result[YazaDbCdcPollResultV1, Text] = yaza_db_cdc_poll_v1(session, consumer_id, origin_id, from_lsn, limit)
         if not result_is_ok(poll_res):
             return ok(http_response_bad_request(result_unwrap_error(poll_res), true))
@@ -669,10 +696,14 @@ fn yaza_db_cdc_handle_http_v1(session: YazaDbSessionV1, request: HttpRequest, or
         if not option_is_some(co3) or not option_is_some(ao3):
             return ok(http_response_bad_request("missing consumer_id or acked_lsn", true))
         let cid: Text = option_unwrap(co3)
+        if not yaza_db_cdc_valid_consumer_id_v1(cid):
+            return ok(http_response_bad_request("invalid consumer_id", true))
         let ack_lsn: Number = option_unwrap(ao3)
+        if ack_lsn < 0:
+            return ok(http_response_bad_request("acked_lsn must be non-negative", true))
         let saved: Boolean = yaza_db_cdc_save_cursor_v1(session.root, YazaDbCdcCursorV1(cid, ack_lsn, time_now_unix_ms()))?
         if not saved:
             return ok(http_response_bad_request("failed to persist CDC cursor", true))
-        return ok(http_response_ok_json("{\"status\":\"ok\",\"consumer_id\":\"" + cid + "\",\"acked_lsn\":" + number_text(ack_lsn) + "}"))
+        return ok(http_response_ok_json("{\"status\":\"ok\",\"consumer_id\":\"" + json_escape_text(cid) + "\",\"acked_lsn\":" + number_text(ack_lsn) + "}"))
 
     return ok(http_response_not_found("unknown CDC endpoint", true))
