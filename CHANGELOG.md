@@ -4,6 +4,17 @@ All notable changes to the **YAZA Programming Language**, **YazaBase SQL Engine*
 
 ---
 
+## [v1.3.2] — 2026-12-05
+
+### Fullstack MVC YazaBase Session Pool, Credential Ring Cache & Scoped Read Optimization
+- **Persistent `yazabase session` Co-Process Pool (`runtime/src/yaza_yb_session_v1.inc`, `runtime/src/yaza_runtime_v1.c`, `std/db/yazabase.yz`):** Replaced per-request `yazabase` CLI subprocess spawning (`yazabase init` + `yazabase sql --csv-out`) with an 8-slot thread-safe persistent POSIX pipe session pool (`native_yb_session_query`, `native_yb_session_close`, `yazabase_close`) with clean `atexit` shutdown and automatic `YAZABASE_MODE=cli` / `YAZABASE_SESSION_POOL=0` fallback.
+- **DB Credential Verification Ring Cache (`runtime/src/yaza_yb_session_v1.inc`, `std/db/yazabase.yz`):** Added a 16-slot thread-safe HMAC/SHA-256 verification ring cache (`native_yb_cred_cache_check` / `native_yb_cred_cache_put`) for `yazabase_verify_credentials` so repeated DB queries skip redundant ~19 MiB Argon2id KDF allocations while keeping full Argon2id verification intact on user `/login` authentication.
+- **Zero-Leak Scoped `SELECT` Path (`compiler/yazabase_cli.yz`):** Added `--auto-init` support on `yazabase session`, fixed duplicate `END|KEEP` error terminators, and added `yaza_cli_db_session_try_scoped_read_v1` so repeat warmed `SELECT` statements run parsing, execution, and CSV/Base64 encoding inside a bounded `arena_scope 2097152` with zero outer session arena growth.
+- **Fullstack Starter Template Shared Connection (`templates/fullstack/`):** Opened one shared `YazaBaseConnection` at startup in `src/main.yz` and threaded `Option[YazaBaseConnection]` cleanly through controllers, services, and repositories (`app_dispatch_request_with_context`, `*_conn`) while preserving legacy parameterless helpers for backwards compatibility.
+- **Measured `v1.3.2` Template Impact (`05 Dec 2026`, `darwin arm64`, `--release`):** `yaza new --fullstack` `GET /` (SSR + live YazaBase SQL) jumped **159×** at `c=8` (`160` → **`25,494 req/s`**, `307 µs` p50) and **141×** at `c=32` (`189` → **`26,672 req/s`**, `1,172 µs` p50), warm-DB startup dropped **8.2×** (`361.3 ms` → **`44.0 ms`**), and memory fell **5–7×** (`200.06 MB` → **`28.69 MB`** server RSS / **`40.38 MB`** combined w/ YazaBase session).
+
+---
+
 ## [v1.3.1] — 2026-12-05
 
 ### AppSec Standard Library & YazaBase Network Security Hardening
