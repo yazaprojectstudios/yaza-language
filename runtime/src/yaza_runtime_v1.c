@@ -2069,9 +2069,7 @@ const YazaTextV1 *yaza_rt_v1_list_allocation_error(void) {
     return &error;
 }
 
-YazaTextV1 *yaza_rt_v1_try_text_concat(const YazaTextV1 *left, const YazaTextV1 *right) {
-    yaza_text_v1_require(left, "text_concat");
-    yaza_text_v1_require(right, "text_concat");
+static YazaTextV1 *yaza_rt_v1_try_text_concat_validated(const YazaTextV1 *left, const YazaTextV1 *right) {
     if (right->length > UINT64_MAX - left->length) return NULL;
     const uint64_t length = left->length + right->length;
     if (length > (uint64_t)SIZE_MAX - (uint64_t)sizeof(YazaTextV1) - 1) return NULL;
@@ -2085,6 +2083,12 @@ YazaTextV1 *yaza_rt_v1_try_text_concat(const YazaTextV1 *left, const YazaTextV1 
     result->data = data;
     result->length = length;
     return result;
+}
+
+YazaTextV1 *yaza_rt_v1_try_text_concat(const YazaTextV1 *left, const YazaTextV1 *right) {
+    yaza_text_v1_require(left, "text_concat");
+    yaza_text_v1_require(right, "text_concat");
+    return yaza_rt_v1_try_text_concat_validated(left, right);
 }
 
 const YazaTextV1 *yaza_rt_v1_text_repeat_count_error(void) {
@@ -2142,7 +2146,7 @@ YazaTextV1 *yaza_rt_v1_text_concat(const YazaTextV1 *left, const YazaTextV1 *rig
         fputs("YAZA runtime v1: Text concatenation size overflow\n", stderr);
         abort();
     }
-    YazaTextV1 *result = yaza_rt_v1_try_text_concat(left, right);
+    YazaTextV1 *result = yaza_rt_v1_try_text_concat_validated(left, right);
     if (result == NULL) {
         fputs("YAZA runtime v1: arena limit or allocation failure concatenating Text\n", stderr);
         abort();
@@ -3936,6 +3940,16 @@ static YazaListV1 *yaza_list_v1_begin(void *opaque, uint64_t expected_type) {
     return list;
 }
 
+static void yaza_list_v1_end_resolved(YazaListV1 *list, int tls_owned) {
+    YazaArenaV1 *owner = list->owner;
+    yaza_rt_v1_unlock(&list->lock);
+    if (!tls_owned) {
+        if (!yaza_rt_v1_release_current_access(owner)) {
+            yaza_list_v1_fail("List owner lease accounting failed");
+        }
+    }
+}
+
 static void yaza_list_v1_end_with_lease_mode(YazaListV1 *list, int allow_tls_elision) {
     YazaArenaV1 *owner = list->owner;
     yaza_rt_v1_unlock(&list->lock);
@@ -3976,17 +3990,29 @@ static void yaza_list_v1_note_typed_mutation(YazaListV1 *list) {
     (void)atomic_fetch_add_explicit(&list->mutation_generation, 1, memory_order_release);
 }
 
-static YazaListV1 *yaza_list_v1_begin_typed_with_lease_mode(void *opaque, const char *collection_type, uint64_t element_size, int allow_tls_elision) {
+static YazaListV1 *yaza_list_v1_begin_typed_with_lease_mode_ex(
+    void *opaque,
+    const char *collection_type,
+    uint64_t element_size,
+    int allow_tls_elision,
+    int *out_tls_owned
+) {
     YazaListV1 *list = (YazaListV1 *)opaque;
     if (list == NULL || list->owner == NULL || collection_type == NULL || collection_type[0] == '\0' || element_size == 0) {
         yaza_list_v1_fail("invalid typed List descriptor");
     }
-    const int tls_owned = allow_tls_elision && yaza_rt_v1_is_current_context_arena(list->owner);
+    const YazaArenaContextV1 *tls_context = allow_tls_elision
+        ? yaza_rt_v1_find_current_context_for_arena(list->owner)
+        : NULL;
+    const int tls_owned = tls_context != NULL;
     if (!tls_owned && !yaza_rt_v1_retain_for_current_access(list->owner)) {
         yaza_list_v1_fail("typed List owner region is closed");
     }
     yaza_rt_v1_lock(&list->lock);
-    if (list->owner_generation != yaza_arena_v1_generation(list->owner)) {
+    const uint64_t owner_generation = tls_context != NULL
+        ? tls_context->generation
+        : yaza_arena_v1_generation(list->owner);
+    if (list->owner_generation != owner_generation) {
         yaza_rt_v1_unlock(&list->lock);
         if (!tls_owned) {
             yaza_rt_v1_release_current_access(list->owner);
@@ -4001,7 +4027,14 @@ static YazaListV1 *yaza_list_v1_begin_typed_with_lease_mode(void *opaque, const 
         }
         yaza_list_v1_fail("typed List collection signature mismatch");
     }
+    if (out_tls_owned != NULL) {
+        *out_tls_owned = tls_owned;
+    }
     return list;
+}
+
+static YazaListV1 *yaza_list_v1_begin_typed_with_lease_mode(void *opaque, const char *collection_type, uint64_t element_size, int allow_tls_elision) {
+    return yaza_list_v1_begin_typed_with_lease_mode_ex(opaque, collection_type, element_size, allow_tls_elision, NULL);
 }
 
 static YazaListV1 *yaza_list_v1_begin_typed(void *opaque, const char *collection_type, uint64_t element_size) {
@@ -4044,34 +4077,16 @@ static uint64_t yaza_list_v1_legacy_max_items(void) {
     return maximum_items;
 }
 
-void *yaza_list_v1_create_typed(const char *collection_type, uint64_t element_size) {
-    if (collection_type == NULL || collection_type[0] == '\0' || element_size == 0 || element_size > yaza_rt_v1_config.max_list_vector_bytes) {
-        yaza_list_v1_fail("invalid typed List element descriptor");
-    }
-    YazaArenaV1 *owner = yaza_arena_v1_current();
-    YazaListV1 *list = (YazaListV1 *)yaza_arena_v1_alloc(owner, sizeof(YazaListV1));
-    if (list == NULL) {
-        yaza_list_v1_fail("arena limit exceeded creating typed List");
-    }
-    memset(list, 0, sizeof(*list));
-    atomic_init(&list->lock, false);
-    atomic_init(&list->mutation_generation, 0);
-    list->owner = owner;
-    list->owner_generation = yaza_arena_v1_generation(owner);
-    const size_t signature_length = strlen(collection_type);
-    char *owned_signature = (char *)yaza_arena_v1_alloc(owner, (uint64_t)signature_length + 1);
-    if (owned_signature == NULL) {
-        yaza_list_v1_fail("arena limit exceeded copying typed List signature");
-    }
-    memcpy(owned_signature, collection_type, signature_length + 1);
-    list->collection_type = owned_signature;
-    list->element_size = element_size;
-    return list;
-}
-
-void *yaza_list_v1_try_create_typed(const char *collection_type, uint64_t element_size) {
-    yaza_rt_v1_init();
-    if (collection_type == NULL || collection_type[0] == '\0' || element_size == 0 || element_size > yaza_rt_v1_config.max_list_vector_bytes) {
+static YazaListV1 *yaza_list_v1_alloc_typed_in_arena(
+    YazaArenaV1 *owner,
+    const char *collection_type,
+    uint64_t element_size,
+    uint64_t initial_length,
+    uint64_t initial_capacity
+) {
+    if (owner == NULL || collection_type == NULL || collection_type[0] == '\0' ||
+        element_size == 0 || element_size > yaza_rt_v1_config.max_list_vector_bytes ||
+        initial_length > initial_capacity) {
         return NULL;
     }
 
@@ -4086,8 +4101,29 @@ void *yaza_list_v1_try_create_typed(const char *collection_type, uint64_t elemen
         return NULL;
     }
 
-    const size_t allocation_size = sizeof(YazaListV1) + signature_length + 1U;
-    YazaArenaV1 *owner = yaza_arena_v1_current();
+    uint64_t maximum_capacity = configured_limit / element_size;
+    if (maximum_capacity > yaza_rt_v1_config.max_list_items) {
+        maximum_capacity = yaza_rt_v1_config.max_list_items;
+    }
+    if (initial_capacity > maximum_capacity || initial_capacity > SIZE_MAX / element_size) {
+        return NULL;
+    }
+
+    const size_t header_size = sizeof(YazaListV1) + signature_length + 1U;
+    size_t items_offset = 0;
+    size_t allocation_size = header_size;
+    if (initial_capacity > 0) {
+        if (header_size > SIZE_MAX - 15U) {
+            return NULL;
+        }
+        items_offset = (header_size + 15U) & ~(size_t)15U;
+        const size_t items_bytes = (size_t)(initial_capacity * element_size);
+        if (items_bytes > SIZE_MAX - items_offset) {
+            return NULL;
+        }
+        allocation_size = items_offset + items_bytes;
+    }
+
     YazaListV1 *list = (YazaListV1 *)yaza_arena_v1_alloc(owner, (uint64_t)allocation_size);
     if (list == NULL) {
         return NULL;
@@ -4102,6 +4138,74 @@ void *yaza_list_v1_try_create_typed(const char *collection_type, uint64_t elemen
     memcpy(owned_signature, collection_type, signature_length + 1U);
     list->collection_type = owned_signature;
     list->element_size = element_size;
+    list->length = initial_length;
+    list->capacity = initial_capacity;
+    list->items = initial_capacity > 0 ? ((unsigned char *)list) + items_offset : NULL;
+    return list;
+}
+
+void *yaza_list_v1_create_typed(const char *collection_type, uint64_t element_size) {
+    if (collection_type == NULL || collection_type[0] == '\0' || element_size == 0 || element_size > yaza_rt_v1_config.max_list_vector_bytes) {
+        yaza_list_v1_fail("invalid typed List element descriptor");
+    }
+    YazaListV1 *list = yaza_list_v1_alloc_typed_in_arena(yaza_arena_v1_current(), collection_type, element_size, 0, 0);
+    if (list == NULL) {
+        yaza_list_v1_fail("arena limit exceeded creating typed List");
+    }
+    return list;
+}
+
+void *yaza_list_v1_try_create_typed(const char *collection_type, uint64_t element_size) {
+    yaza_rt_v1_init();
+    return yaza_list_v1_alloc_typed_in_arena(yaza_arena_v1_current(), collection_type, element_size, 0, 0);
+}
+
+void *yaza_list_v1_try_create_from_buffer_typed(const char *collection_type, uint64_t element_size, uint64_t count, const void *items_buffer) {
+    yaza_rt_v1_init();
+    if (count > 0 && items_buffer == NULL) {
+        return NULL;
+    }
+    const int is_text_list = collection_type != NULL &&
+        (strcmp(collection_type, "List[Text]") == 0 || strcmp(collection_type, "TextList") == 0);
+    if (is_text_list && element_size != sizeof(char *)) {
+        return NULL;
+    }
+    const uint64_t initial_length = is_text_list ? 0 : count;
+    YazaListV1 *list = yaza_list_v1_alloc_typed_in_arena(
+        yaza_arena_v1_current(), collection_type, element_size, initial_length, count);
+    if (list == NULL) {
+        return NULL;
+    }
+    if (count == 0) {
+        return list;
+    }
+    if (!is_text_list) {
+        memcpy(list->items, items_buffer, (size_t)(count * element_size));
+        return list;
+    }
+    const unsigned char *source = (const unsigned char *)items_buffer;
+    for (uint64_t index = 0; index < count; index += 1) {
+        if (!yaza_list_v1_try_store_typed_item(list, source + index * element_size, list->items + index * element_size)) {
+            return NULL;
+        }
+        list->length = index + 1;
+    }
+    return list;
+}
+
+void *yaza_list_v1_create_from_buffer_typed(const char *collection_type, uint64_t element_size, uint64_t count, const void *items_buffer) {
+    if (collection_type == NULL || collection_type[0] == '\0' || element_size == 0 ||
+        element_size > yaza_rt_v1_config.max_list_vector_bytes || (count > 0 && items_buffer == NULL)) {
+        yaza_list_v1_fail("invalid typed List literal descriptor");
+    }
+    const int is_text_list = strcmp(collection_type, "List[Text]") == 0 || strcmp(collection_type, "TextList") == 0;
+    if (is_text_list && element_size != sizeof(char *)) {
+        yaza_list_v1_fail("Text list element size mismatch");
+    }
+    YazaListV1 *list = yaza_list_v1_try_create_from_buffer_typed(collection_type, element_size, count, items_buffer);
+    if (list == NULL) {
+        yaza_list_v1_fail("arena limit exceeded or invalid typed List literal item");
+    }
     return list;
 }
 
@@ -4701,21 +4805,22 @@ int32_t yaza_list_v1_try_reserve_typed(void *opaque, int64_t requested_capacity,
 }
 
 int32_t yaza_list_v1_get_typed(void *opaque, int64_t index, const char *collection_type, uint64_t element_size, void *out_value) {
-    YazaListV1 *list = yaza_list_v1_begin_typed(opaque, collection_type, element_size);
+    int tls_owned = 0;
+    YazaListV1 *list = yaza_list_v1_begin_typed_with_lease_mode_ex(opaque, collection_type, element_size, 1, &tls_owned);
     if (out_value == NULL) {
-        yaza_list_v1_end(list);
+        yaza_list_v1_end_resolved(list, tls_owned);
         yaza_list_v1_fail("typed List index or output is invalid");
     }
     if (index < 0 || (uint64_t)index >= list->length) {
         const char *message = strcmp(list->collection_type, "TextList") == 0
             ? "TextList index is out of range"
             : "typed List index is out of range";
-        yaza_list_v1_end(list);
+        yaza_list_v1_end_resolved(list, tls_owned);
         (void)yaza_rt_v1_fail(message);
         return 0;
     }
     memcpy(out_value, list->items + (uint64_t)index * list->element_size, (size_t)list->element_size);
-    yaza_list_v1_end(list);
+    yaza_list_v1_end_resolved(list, tls_owned);
     return 0;
 }
 
@@ -4723,14 +4828,15 @@ int32_t yaza_list_v1_try_get_typed(void *opaque, int64_t index, const char *coll
     if (out_value == NULL) {
         yaza_list_v1_fail("typed list_try_get output pointer cannot be null");
     }
-    YazaListV1 *list = yaza_list_v1_begin_typed(opaque, collection_type, element_size);
+    int tls_owned = 0;
+    YazaListV1 *list = yaza_list_v1_begin_typed_with_lease_mode_ex(opaque, collection_type, element_size, 1, &tls_owned);
     if (index < 0 || (uint64_t)index >= list->length) {
         memset(out_value, 0, (size_t)list->element_size);
-        yaza_list_v1_end(list);
+        yaza_list_v1_end_resolved(list, tls_owned);
         return 0;
     }
     memcpy(out_value, list->items + (uint64_t)index * list->element_size, (size_t)list->element_size);
-    yaza_list_v1_end(list);
+    yaza_list_v1_end_resolved(list, tls_owned);
     return 1;
 }
 

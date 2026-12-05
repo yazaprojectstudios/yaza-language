@@ -571,6 +571,9 @@ int64_t yaza_list_v1_set(void *list, int64_t index, uint64_t value, uint64_t ele
 void *yaza_list_v1_create_typed(const char *collection_type, uint64_t element_size);
 /* Returns NULL on invalid metadata or allocation/arena-limit failure. */
 void *yaza_list_v1_try_create_typed(const char *collection_type, uint64_t element_size);
+/* Single-allocation batch list literal constructors reading `count` elements from `items_buffer`. */
+void *yaza_list_v1_create_from_buffer_typed(const char *collection_type, uint64_t element_size, uint64_t count, const void *items_buffer);
+void *yaza_list_v1_try_create_from_buffer_typed(const char *collection_type, uint64_t element_size, uint64_t count, const void *items_buffer);
 uint64_t yaza_list_v1_count_typed(void *list, const char *collection_type, uint64_t element_size);
 void yaza_list_v1_iter_begin_typed(void *list, const char *collection_type, uint64_t element_size, YazaListBorrowV1 *borrow);
 uint64_t yaza_list_v1_iter_count(const YazaListBorrowV1 *borrow);

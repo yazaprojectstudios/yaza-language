@@ -430,7 +430,7 @@ Full reproducible measurements across the `YAZA LLVM 1.3.1` toolchain, Arena run
 | Subsystem | Measured Result (`-O2`) | Latency (`p50` / `p95`) | Memory / Artifact Footprint |
 | --- | --- | --- | --- |
 | **Core (7 Workloads) & 5M Binary Search** | **`4.425 ms`** Core mean · **`92.887 ms`** Search (`ListView`) | **Core beats Go (`4.865`), Rust (`5.948`), Nim (`6.483`)** | Sum 10M **`1.393 ms`** · `List[Number]` **`319.306 ms`** |
-| **Arena 1M Scope Cycles & 200K Soak** | **`20.28M ops/s`** (`49.31 ns`) · **`4.92M/s`** soak (`40.69 ms`) | Beats Node `v26` (`44.66 ms`) & Python (`68.35 ms`) | **`1.453 MiB`** / **`6.00 MB`** RSS · 11/11 gates PASS |
+| **Arena 1M Scope Cycles & 200K Soak** | **`20.28M ops/s`** (`49.31 ns`) · **`10.65M/s`** soak (`18.77 ms`) | Beats Node `v26` (`45.76 ms`) by **2.44×** & Python (`67.45 ms`) | **`1.453 MiB`** / **`5.95 MB`** RSS · 11/11 gates PASS |
 | **Cloud-Native Microservice (`c=8` / `c=32`)** | **`94,212`** / **`118,113 req/s`** Quote+HMAC · **`101,638`** `/healthz` | `79 µs` (`c=8`) · `237 µs` (`c=32`) | **`8.25 MiB`** RSS · `14.6 ms` cold start |
 | **Fullstack Arena-SSR (`c=8`)** | **`68,651`** Frag · **`80,783`** 304 ETag · **`40,677`** Full SSR req/s | `117 µs` / `69 µs` / **`137 µs`** | **`6.84 MB`** RSS · `297.8 KB` binary |
 | **YazaBase Warm Point `SELECT` & 10k Scans** | **`5.060 µs`** PK · **`120.5 µs`** Range · **`190.8 µs`** `SUM` | `0` disk reads · `500` INSERT `7.272 ms` p50 | `UPDATE` `10.12 ms`/500 · `DELETE` `8.98 ms`/500 · `22.41 MiB` RSS |
