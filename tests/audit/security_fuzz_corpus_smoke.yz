@@ -1,0 +1,209 @@
+# Adversarial Security Fuzz & Exploit Corpus Verification Suite:
+# Exercises HTTP/1.1 smuggling/CRLF/NUL fuzzing, Multipart polyglot/traversal fuzzing,
+# Form/URL/JSON/Static traversal fuzzing, XSS view sanitization fuzzing, and PG Wire binary framing fuzzing.
+
+use "std/http"
+use "std/json"
+use "std/security/headers"
+use "std/web/form"
+use "std/web/multipart"
+use "std/web/static"
+use "std/web/view"
+use "../../yazabase/pg_wire_v1"
+
+fn fuzz_lcg(state: Number) -> Number:
+    return (state * 1103515245 + 12345) % 2147483647
+
+fn fuzz_make_mutated_bytes(seed: Number, prefix: Text, max_tail: Number) -> Bytes:
+    let tail_len: Number = seed % max_tail
+    let prefix_b: Bytes = bytes_from_text(prefix)
+    let plen: Number = bytes_length(prefix_b)
+    let buf: Bytes = result_unwrap(bytes_try_new_zeroed(plen + tail_len))
+    var i: Number = 0
+    while i < plen:
+        let _ok: Boolean = bytes_try_set(buf, i, bytes_get(prefix_b, i))
+        set i = i + 1
+    let charset: Text = "GETPOST /api\r\n: ;=\"'\\<>/..%2e\t\0Content-LengthTransfer-Encodingchunked;boundary=X\n"
+    let clen: Number = text_length(charset)
+    var s: Number = seed
+    var j: Number = 0
+    while j < tail_len:
+        set s = fuzz_lcg(s)
+        var b: Number = 0
+        if (s % 13) != 0:
+            set b = text_byte(charset, (s / 7) % clen)
+        else:
+            set b = s % 256
+        let _ok2: Boolean = bytes_try_set(buf, plen + j, b)
+        set j = j + 1
+    return buf
+
+fn check_http_smuggling_and_fuzz() -> Number:
+    # Known smuggling & parser exploit vectors MUST fail closed (Err)
+    let exploits: TextList = text_list()
+    list_push(exploits, "GET / HTTP/1.1\nHost: localhost\r\n\r\n")
+    list_push(exploits, "GET / HTTP/1.1\rHost: localhost\r\n\r\n")
+    list_push(exploits, "POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: 5\r\nTransfer-Encoding: chunked\r\n\r\nhello")
+    list_push(exploits, "POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: 5\r\nContent-Length: 10\r\n\r\nhello")
+    list_push(exploits, "POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: -1\r\n\r\n")
+    list_push(exploits, "POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: 999999999999999999\r\n\r\n")
+    list_push(exploits, "GET / HTTP/1.1\r\nHost : localhost\r\n\r\n")
+    list_push(exploits, "GET / HTTP/1.1\r\nX Bad: 1\r\nHost: localhost\r\n\r\n")
+    list_push(exploits, "GET / HTTP/1.1\r\n\r\n")
+    list_push(exploits, "GET /admin HTTP/0.9\r\n\r\n")
+    list_push(exploits, "GET /\r\n\r\n")
+    list_push(exploits, "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n")
+    var idx: Number = 0
+    while idx < list_count(exploits):
+        let r: Result[HttpRequest, Text] = http_parse_request(bytes_from_text(list_get(exploits, idx)))
+        assert not result_is_ok(r)
+        set idx = idx + 1
+
+    # NUL byte inside request line / header MUST be rejected
+    let nul_req: Bytes = result_unwrap(bytes_try_new_zeroed(36))
+    let hdr_bytes: Bytes = bytes_from_text("GET /a HTTP/1.1\r\nHost: localhost\r\n\r\n")
+    var p: Number = 0
+    while p < 36:
+        let _s: Boolean = bytes_try_set(nul_req, p, bytes_get(hdr_bytes, p))
+        set p = p + 1
+    let _inject_nul: Boolean = bytes_try_set(nul_req, 6, 0)
+    assert not result_is_ok(http_parse_request(nul_req))
+
+    # Deterministic 640-iteration HTTP parser mutation fuzzing inside bounded arena
+    var state: Number = 135792468
+    var iter: Number = 0
+    while iter < 640:
+        set state = fuzz_lcg(state)
+        arena_scope 262144:
+            var prefix: Text = ""
+            if (iter % 3) == 0:
+                set prefix = "POST /api/items HTTP/1.1\r\nHost: app.local\r\n"
+            elif (iter % 3) == 1:
+                set prefix = "GET /assets/../"
+            let raw: Bytes = fuzz_make_mutated_bytes(state, prefix, 192)
+            let parsed: Result[HttpRequest, Text] = http_parse_request(raw)
+            if result_is_ok(parsed):
+                let req: HttpRequest = result_unwrap(parsed)
+                assert text_length(req.method) > 0 and text_length(req.path) > 0
+                assert text_find(req.path, "\r") < 0 and text_find(req.path, "\n") < 0
+        set iter = iter + 1
+    return 640
+
+fn check_multipart_and_upload_fuzz() -> Number:
+    let evil_svg: Bytes = bytes_from_text("<svg xmlns=\"http://www.w3.org/2000/svg\" onload=\"alert(1)\"/>")
+    assert not result_is_ok(security_validate_image_upload("avatar.png", "image/png", evil_svg))
+    assert not result_is_ok(security_validate_image_upload("avatar.jpg", "image/jpeg", bytes_from_text("<html><script>alert(1)</script></html>")))
+    assert not result_is_ok(security_validate_image_upload("../../etc/passwd.png", "image/png", evil_svg))
+
+    var state: Number = 246813579
+    var iter: Number = 0
+    while iter < 320:
+        set state = fuzz_lcg(state)
+        arena_scope 262144:
+            let body: Bytes = fuzz_make_mutated_bytes(state, "--B\r\nContent-Disposition: form-data; ", 180)
+            let res: Result[MultipartForm, Text] = multipart_parse("multipart/form-data; boundary=B", body, 8, 4096)
+            if result_is_ok(res):
+                let form: MultipartForm = result_unwrap(res)
+                assert list_count(form.files) + list_count(form.fields) <= 8
+        set iter = iter + 1
+    return 320
+
+fn check_xss_traversal_and_form_fuzz() -> Number:
+    # Traversal & encoded traversal rejection
+    let paths: TextList = text_list()
+    list_push(paths, "/public/../../etc/passwd")
+    list_push(paths, "/public/%2e%2e/%2e%2e/yaza.toml")
+    list_push(paths, "/public/..\\..\\secret")
+    list_push(paths, "/public/sub/%2E%2E/secret.txt")
+    list_push(paths, "/public/.env")
+    var idx: Number = 0
+    while idx < list_count(paths):
+        let norm: Result[TextList, Text] = static_normalize_rel_segments(list_get(paths, idx), "/public/")
+        if result_is_ok(norm):
+            let segs: TextList = result_unwrap(norm)
+            var si: Number = 0
+            while si < list_count(segs):
+                let seg: Text = list_get(segs, si)
+                assert seg != ".." and seg != "."
+                set si = si + 1
+        set idx = idx + 1
+
+    # XSS view attribute / URI / tag sanitization invariants
+    let xss_urls: TextList = text_list()
+    list_push(xss_urls, "javascript:alert(1)")
+    list_push(xss_urls, "JaVaScRiPt:alert(document.cookie)")
+    list_push(xss_urls, "  \tjavascript:alert(1)")
+    list_push(xss_urls, "vbscript:msgbox(1)")
+    list_push(xss_urls, "data:text/html,<script>alert(1)</script>")
+    set idx = 0
+    while idx < list_count(xss_urls):
+        let u: Text = list_get(xss_urls, idx)
+        assert view_safe_href(u) == "#"
+        assert view_attr("href", u) == " href=\"#\""
+        set idx = idx + 1
+
+    let evil_tags: TextList = text_list()
+    list_push(evil_tags, "script")
+    list_push(evil_tags, "SCRIPT")
+    list_push(evil_tags, "iframe")
+    list_push(evil_tags, "svg")
+    list_push(evil_tags, "math")
+    list_push(evil_tags, "object")
+    list_push(evil_tags, "embed")
+    set idx = 0
+    while idx < list_count(evil_tags):
+        assert not view_tag_name_is_safe(list_get(evil_tags, idx))
+        let rendered: Text = view_text_tag(list_get(evil_tags, idx), "\" onclick=\"alert(1)", "<img onerror=alert(1)>")
+        assert text_starts_with(rendered, "<span")
+        assert text_find(rendered, "<img") < 0
+        assert text_find(rendered, "<script") < 0
+        set idx = idx + 1
+
+    assert view_attr("onclick", "alert(1)") == ""
+    assert view_attr("onload", "alert(1)") == ""
+    assert view_attr("ONERROR", "alert(1)") == ""
+    assert view_attr("srcdoc", "<script>alert(1)</script>") == ""
+
+    # Form URL decoding & JSON extractor fuzzing
+    var state: Number = 975312468
+    var iter: Number = 0
+    while iter < 512:
+        set state = fuzz_lcg(state)
+        arena_scope 131072:
+            let f_bytes: Bytes = fuzz_make_mutated_bytes(state, "title=", 140)
+            let f_text: Result[Text, Text] = bytes_try_to_text(f_bytes)
+            if result_is_ok(f_text):
+                let s: Text = result_unwrap(f_text)
+                let _parsed_form: Result[List[FormField], Text] = form_parse_urlencoded(s, 8)
+                let _jstr: Option[Text] = json_extract_string(s, "title")
+                let _jnum: Option[Number] = json_extract_number(s, "id")
+        set iter = iter + 1
+    return 512
+
+fn check_pgwire_decoder_fuzz() -> Number:
+    assert not result_is_ok(yaza_db_pg_decode_param_value_v1(false, "maybe", 1))
+    assert not result_is_ok(yaza_db_pg_decode_param_value_v1(false, "not-an-int", 3))
+    assert not result_is_ok(yaza_db_pg_decode_param_value_v1(false, "not-an-int", 4))
+    assert not result_is_ok(yaza_db_pg_decode_param_value_v1(false, "not-a-float", 6))
+    assert not result_is_ok(yaza_db_pg_decode_param_value_v1(false, "\\xZZ", 16))
+    assert not result_is_ok(yaza_db_pg_read_u32_be_v1(bytes_from_text("abc"), 0))
+    assert not result_is_ok(yaza_db_pg_read_cstring_at_v1(bytes_from_text("unterminated"), 0))
+
+    var state: Number = 551199337
+    var iter: Number = 0
+    while iter < 512:
+        set state = fuzz_lcg(state)
+        arena_scope 131072:
+            let raw: Bytes = fuzz_make_mutated_bytes(state, "", 96)
+            let _u32: Result[Number, Text] = yaza_db_pg_read_u32_be_v1(raw, state % 16)
+            let _i32: Result[Number, Text] = yaza_db_pg_read_i32_be_v1(raw, state % 16)
+            let _cstr: Result[TextList, Text] = yaza_db_pg_read_cstring_at_v1(raw, state % 16)
+        set iter = iter + 1
+    return 512
+
+start:
+    let http_cases: Number = check_http_smuggling_and_fuzz()
+    let mp_cases: Number = check_multipart_and_upload_fuzz()
+    let xss_cases: Number = check_xss_traversal_and_form_fuzz()
+    let pg_cases: Number = check_pgwire_decoder_fuzz()
+    say "security-fuzz-corpus-ok total_cases=" + number_text(http_cases + mp_cases + xss_cases + pg_cases)

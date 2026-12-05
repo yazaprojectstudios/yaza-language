@@ -450,6 +450,7 @@ YAZA `v1.3.1` enforces **11 out of 11 verified runtime safety gates** plus **7 A
 4. **Public-Production AppSec Suite (`std/`):** SSRF-safe HTTP socket policy, CIDR `trusted_proxies`, 64-shard LRU token bucket rate limiter, safe CORS builder, JWT `expected_alg` pinning, timestamped HMAC webhook replay protection, and fail-closed YazaBase SCRAM-SHA-256 + admin RBAC.
 5. **Non-Reparse VFS Confinement (`yazabase_vfs_v1`):** Blocks directory traversal (`../`), null byte injections, and symlink escapes outside the database root under ASan, UBSan, and TSan.
 6. **Storage Fuzzing & Constant-Time Auth:** ARIES WAL CRC32C recovery, Argon2id (`std/crypto/password`), and HMAC-SHA256 constant-time JWT/YWT verification.
+7. **Adversarial Fuzzing, Multi-Line SQLi SAST & Live Fullstack DAST (`scripts/validate-security-adversarial.sh`):** Executes 1,984 parser/PG Wire mutation fuzz cases (`--release` + `ASan/UBSan`), cross-line `YZA-SEC-004` SQLi audit checks, and live HTTP DAST probes (SQLi login/stored payloads, stored XSS escaping, CSRF 403, brute-force 429, raw traversal, and CL+TE smuggling).
 
 ---
 
