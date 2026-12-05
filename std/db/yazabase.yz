@@ -104,6 +104,10 @@ fn yazabase_set_credentials(db_dir: Text, username: Text, new_password: Text) ->
         return err("YazaBase: failed to write credential file at " + cred_path)
     return ok(true)
 
+fn yazabase_cred_cache_key(db_dir: Text, username: Text, password: Text, stored_hash: Text) -> Text:
+    let payload: Text = crypto_sha256_hex(db_dir) + ":" + crypto_sha256_hex(username) + ":" + crypto_sha256_hex(password)
+    return crypto_hmac_sha256_hex(stored_hash, payload)
+
 fn yazabase_verify_credentials(db_dir: Text, username: Text, password: Text) -> Boolean:
     let cred_path: Text = db_dir + "/.yaza_credentials"
     if not file_exists(cred_path): return false
@@ -120,11 +124,19 @@ fn yazabase_verify_credentials(db_dir: Text, username: Text, password: Text) -> 
         set i = i + 1
     if stored_user == "" or stored_hash == "": return false
     if username != stored_user: return false
+    let cache_key: Text = yazabase_cred_cache_key(db_dir, username, password, stored_hash)
+    if native_yb_cred_cache_check(cache_key):
+        return true
+    var verified_ok: Boolean = false
     if text_starts_with(stored_hash, "$argon2id$"):
         let verify_result: Result[Boolean, PasswordHashError] = password_verify_argon2id(password, stored_hash)
-        if not result_is_ok(verify_result): return false
-        return result_unwrap(verify_result)
-    return yazabase_verify_legacy_pbkdf2(password, stored_hash)
+        if result_is_ok(verify_result):
+            set verified_ok = result_unwrap(verify_result)
+    else:
+        set verified_ok = yazabase_verify_legacy_pbkdf2(password, stored_hash)
+    if verified_ok:
+        let _cached: Boolean = native_yb_cred_cache_put(cache_key)
+    return verified_ok
 
 fn yazabase_db_name_is_safe(name: Text) -> Boolean:
     let len: Number = text_length(name)
@@ -151,6 +163,16 @@ fn yazabase_rand_hex_u32() -> Text:
         set i = i + 1
     return text_join(parts, "")
 
+fn yazabase_use_session_pool() -> Boolean:
+    return env_get("YAZABASE_MODE") != "cli" and env_get("YAZABASE_SESSION_POOL") != "0"
+
+fn yazabase_close(conn: YazaBaseConnection) -> Result[Boolean, Text]:
+    if not conn.connected:
+        return ok(true)
+    if yazabase_use_session_pool():
+        let _closed: Boolean = native_yb_session_close(conn.db_dir, conn.db_name)
+    return ok(true)
+
 fn yazabase_connect(db_dir: Text, db_name: Text, username: Text, password: Text) -> Result[YazaBaseConnection, Text]:
     var eff_dir: Text = db_dir
     if eff_dir == "": set eff_dir = "./data"
@@ -173,7 +195,7 @@ fn yazabase_connect(db_dir: Text, db_name: Text, username: Text, password: Text)
     let bin_path: Text = yazabase_locate_binary()
     let ydb_path: Text = eff_dir + "/" + eff_db
     let ydb_legacy_path: Text = eff_dir + "/" + eff_db + ".ydb"
-    if bin_path != "" and not file_exists(ydb_path) and not file_exists(ydb_legacy_path):
+    if not yazabase_use_session_pool() and bin_path != "" and not file_exists(ydb_path) and not file_exists(ydb_legacy_path):
         let lock_name: Text = "init_" + eff_db + ".lock"
         let root_res: Result[Number, Text] = vfs_root_open(eff_dir)
         if result_is_ok(root_res):
@@ -210,6 +232,20 @@ fn yazabase_run_sql_out(conn: YazaBaseConnection, sql: Text, typed_params: TextL
         return err("YazaBase connection is closed")
     if conn.binary_path == "":
         return err("YazaBase binary not found; install YAZA or set YAZABASE_BIN")
+    if yazabase_use_session_pool():
+        var s_attempt: Number = 0
+        while s_attempt < 25:
+            let s_res: Text = native_yb_session_query(conn.binary_path, conn.db_dir, conn.db_name, sql, typed_params)
+            if text_starts_with(s_res, "OK:"):
+                return ok(text_slice(s_res, 3, text_length(s_res) - 3))
+            if text_starts_with(s_res, "ERR:"):
+                let s_err: Text = text_slice(s_res, 4, text_length(s_res) - 4)
+                if (text_find(s_err, "locked") >= 0 or text_find(s_err, "Resource temporarily unavailable") >= 0) and s_attempt + 1 < 25:
+                    let _s_w: Boolean = sleep_ms(15)
+                    set s_attempt = s_attempt + 1
+                    continue
+                return err(s_err)
+            break
     var attempt: Number = 0
     while attempt < 25:
         let out_path: Text = conn.db_dir + "/.yb_sql_" + number_text(time_now_monotonic_ns()) + "_" + yazabase_rand_hex_u32() + "_" + number_text(attempt) + ".tmp"

@@ -930,16 +930,65 @@ fn yaza_cli_session_emit_statement_v1(statement: YazaDbSqlStatementResultV1) -> 
         return yaza_cli_session_encode_text_v1("T", option_unwrap(statement.explain_text))
     return false
 
-fn yaza_cli_db_session_v1(root_path: Text, database_name: Text) -> Number:
-    let root_result: Result[Number, Text] = root_open(root_path)
-    if not result_is_ok(root_result):
-        yaza_cli_session_error_v1("could not open database directory: " + result_unwrap_error(root_result), true)
-        return 1
-    let session_result: Result[YazaDbSessionV1, Text] = yaza_db_session_open_v1(result_unwrap(root_result), database_name)
+fn yaza_cli_db_session_open_with_init_v1(root_path: Text, database_name: Text, auto_init: Boolean) -> Result[YazaDbSessionV1, Text]:
+    if auto_init and not file_exists(root_path + "/" + database_name):
+        let root_boot: Number = root_open(root_path)?
+        let boot_res: Result[YazaDbCatalogBootstrapV1, Text] = yaza_db_catalog_create_v1(root_boot, database_name)
+        if result_is_ok(boot_res):
+            let boot: YazaDbCatalogBootstrapV1 = result_unwrap(boot_res)
+            let _wc: Result[Boolean, Text] = yaza_db_wal_log_close_v1(boot.wal)
+            let _sc: Result[Boolean, Text] = yaza_db_storage_close_v1(boot.storage)
+        elif result_unwrap_error(boot_res) != "YDBv1 database name already exists":
+            let _rc0: Result[Boolean, Text] = close(root_boot)
+            return err(result_unwrap_error(boot_res))
+        let _rc: Result[Boolean, Text] = close(root_boot)
+    let root: Number = root_open(root_path)?
+    return yaza_db_session_open_v1(root, database_name)
+
+fn yaza_cli_session_text_list_contains_v1(items: TextList, target: Text) -> Boolean:
+    var i: Number = 0
+    while i < list_count(items):
+        if list_get(items, i) == target:
+            return true
+        set i = i + 1
+    return false
+
+fn yaza_cli_db_session_try_scoped_read_v1(session: YazaDbSessionV1, line: Text, warm_sqls: TextList) -> Number:
+    # Returns: 1 = handled in scoped arena cleanly, 0 = needs outer execution, -1 = fatal error
+    if not text_starts_with(line, "Q1|") or not option_is_some(session.plan_cache) or not option_is_some(session.catalog_cache) or not option_is_some(session.index_rows_cache):
+        return 0
+    var outcome: Number = 0
+    arena_scope 2097152:
+        let req_res: Result[YazaCliSessionRequestV1, Text] = yaza_cli_session_parse_request_v1(line)
+        if result_is_ok(req_res):
+            let parsed_req: YazaCliSessionRequestV1 = result_unwrap(req_res)
+            if parsed_req.kind == 0 and yaza_cli_session_text_list_contains_v1(warm_sqls, parsed_req.entry.source):
+                let exec_res: YazaDbSessionExecutionV1 = yaza_db_session_execute_with_state_v1(session, parsed_req.entry.source, parsed_req.entry.parameters)
+                if not exec_res.ok:
+                    if not exec_res.session.is_open:
+                        yaza_cli_session_error_v1(exec_res.error_message, true)
+                        set outcome = -1
+                    else:
+                        if not yaza_cli_session_encode_text_v1("ERR", exec_res.error_message):
+                            say "ERR|"
+                        set outcome = 1
+                else:
+                    let stmt: YazaDbSqlStatementResultV1 = option_unwrap(exec_res.statement)
+                    if stmt.statement_kind == yaza_db_sql_statement_kind_select_v1():
+                        if not yaza_cli_session_emit_statement_v1(stmt):
+                            yaza_cli_session_error_v1("could not encode SQL response", true)
+                            set outcome = -1
+                        else:
+                            set outcome = 1
+    return outcome
+
+fn yaza_cli_db_session_v1(root_path: Text, database_name: Text, auto_init: Boolean) -> Number:
+    let session_result: Result[YazaDbSessionV1, Text] = yaza_cli_db_session_open_with_init_v1(root_path, database_name, auto_init)
     if not result_is_ok(session_result):
         yaza_cli_session_error_v1("could not open or recover database session: " + result_unwrap_error(session_result), true)
         return 1
     var session: YazaDbSessionV1 = result_unwrap(session_result)
+    var warm_sqls: TextList = text_list()
     say "YB1|READY"
     var statement_count: Number = 0
     while true:
@@ -955,34 +1004,60 @@ fn yaza_cli_db_session_v1(root_path: Text, database_name: Text) -> Number:
                 return 1
             say "END|CLOSE"
             return 0
+        let scoped_rc: Number = yaza_cli_db_session_try_scoped_read_v1(session, line, warm_sqls)
+        if scoped_rc == -1:
+            return 0
+        if scoped_rc == 1:
+            say "END|KEEP"
+            continue
         let request: Result[YazaCliSessionRequestV1, Text] = yaza_cli_session_parse_request_v1(line)
         if not result_is_ok(request):
-            yaza_cli_session_error_v1(result_unwrap_error(request), false)
+            if not yaza_cli_session_encode_text_v1("ERR", result_unwrap_error(request)):
+                say "ERR|"
         else:
             let parsed_request: YazaCliSessionRequestV1 = result_unwrap(request)
             if parsed_request.kind == 1:
                 let page_result: Result[YazaDbQueryPageV1, Text] = yaza_db_execute_select_page_v1(session.storage, session.wal, parsed_request.entry.source, parsed_request.entry.parameters, parsed_request.page_size, parsed_request.continuation)
                 if not result_is_ok(page_result):
-                    yaza_cli_session_error_v1(result_unwrap_error(page_result), false)
-                elif not yaza_cli_session_emit_query_page_v1(result_unwrap(page_result)):
-                    yaza_cli_session_error_v1("could not encode YazaBase page response", true)
-                    return 0
+                    if not yaza_cli_session_encode_text_v1("ERR", result_unwrap_error(page_result)):
+                        say "ERR|"
+                else:
+                    var emit_ok: Boolean = false
+                    arena_scope 1048576:
+                        set emit_ok = yaza_cli_session_emit_query_page_v1(result_unwrap(page_result))
+                    if not emit_ok:
+                        yaza_cli_session_error_v1("could not encode YazaBase page response", true)
+                        return 0
             else:
-                let executed: Result[YazaDbSessionStatementV1, Text] = yaza_db_session_execute_v1(session, parsed_request.entry.source, parsed_request.entry.parameters)
-                if not result_is_ok(executed):
-                    yaza_cli_session_error_v1(result_unwrap_error(executed), true)
-                    return 0
-                let session_statement: YazaDbSessionStatementV1 = result_unwrap(executed)
-                set session = session_statement.session
-                if not yaza_cli_session_emit_statement_v1(session_statement.statement):
-                    yaza_cli_session_error_v1("could not encode SQL response", true)
-                    return 0
+                let exec_res: YazaDbSessionExecutionV1 = yaza_db_session_execute_with_state_v1(session, parsed_request.entry.source, parsed_request.entry.parameters)
+                if not exec_res.ok:
+                    let fatal_err: Boolean = not exec_res.session.is_open
+                    if fatal_err:
+                        yaza_cli_session_error_v1(exec_res.error_message, true)
+                        return 0
+                    if not yaza_cli_session_encode_text_v1("ERR", exec_res.error_message):
+                        say "ERR|"
+                    set session = exec_res.session
+                else:
+                    set session = exec_res.session
+                    let stmt: YazaDbSqlStatementResultV1 = option_unwrap(exec_res.statement)
+                    if stmt.statement_kind == yaza_db_sql_statement_kind_select_v1():
+                        if list_count(warm_sqls) < 64 and not yaza_cli_session_text_list_contains_v1(warm_sqls, parsed_request.entry.source):
+                            list_push(warm_sqls, parsed_request.entry.source)
+                    else:
+                        set warm_sqls = text_list()
+                    var emit_ok2: Boolean = false
+                    arena_scope 1048576:
+                        set emit_ok2 = yaza_cli_session_emit_statement_v1(stmt)
+                    if not emit_ok2:
+                        yaza_cli_session_error_v1("could not encode SQL response", true)
+                        return 0
             set statement_count = statement_count + 1
-            if statement_count >= 512 or arena_used() >= 268435456:
+            if statement_count >= 100000 or arena_used() >= 134217728:
                 let ignored_close: Result[Boolean, Text] = yaza_db_session_close_v1(session)
                 say "END|ROTATE"
                 return 0
-            say "END|KEEP"
+        say "END|KEEP"
     return 0
 
 fn yaza_cli_db_api_v1(root_path: Text, database_name: Text) -> Number:
@@ -1828,7 +1903,8 @@ start:
     if arg_count() >= 3 and arg(1) == "serve": exit(yaza_cli_db_serve_v1(arg(2), arg(3)))
     if arg_count() >= 3 and arg(1) == "pg-serve": exit(yaza_cli_db_pg_serve_v1(arg(2), arg(3)))
     if arg_count() >= 2 and arg(1) == "cluster": exit(yaza_cli_db_cluster_v1())
-    if arg_count() == 3 and arg(1) == "session": exit(yaza_cli_db_session_v1(arg(2), arg(3)))
+    if arg_count() == 3 and arg(1) == "session": exit(yaza_cli_db_session_v1(arg(2), arg(3), false))
+    if arg_count() == 4 and arg(1) == "session" and arg(4) == "--auto-init": exit(yaza_cli_db_session_v1(arg(2), arg(3), true))
     if arg_count() == 3 and arg(1) == "init": exit(yaza_cli_db_init_v1(arg(2), arg(3)))
     if arg_count() == 4 and arg(1) == "backup": exit(yaza_cli_db_backup_restore_v1("backup", arg(2), arg(3), arg(4)))
     if arg_count() == 4 and arg(1) == "restore": exit(yaza_cli_db_backup_restore_v1("restore", arg(2), arg(3), arg(4)))

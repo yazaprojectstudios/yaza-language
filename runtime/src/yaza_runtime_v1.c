@@ -10092,8 +10092,10 @@ static void yaza_rt_v1_cleanup_async_resources(void) {
         limiter = next;
     }
     (void)yaza_rt_v1_ttl_cache_clear();
+    yaza_rt_v1_yb_sessions_shutdown();
 }
 
 #include "yaza_reactor_v1.inc"
 #include "yaza_transport_curl_v1.inc"
 #include "yaza_security_login_v1.inc"
+#include "yaza_yb_session_v1.inc"
