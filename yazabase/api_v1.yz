@@ -168,7 +168,7 @@ fn yaza_api_default_service_config(db_name: Text) -> ApiServiceConfig:
     list_push(formats, "yaza")
     list_push(formats, "ybif")
     let web_cfg: WebServiceConfig = WebServiceConfig("./public", "./uploads", "yaza_session", 3600)
-    return ApiServiceConfig("yazabase-api", "127.0.0.1", 8080, "json", formats, 65536, "yazabase", "./db/" + db_name, "", "", res, "", 16, web_cfg, "", List[EndpointProfileConfig](), List[EndpointGroupOverride](), List[RoutePolicyRule](), 32 * 67108864, "")
+    return ApiServiceConfig("yazabase-api", "127.0.0.1", 8080, "json", formats, 65536, "yazabase", "./db/" + db_name, "", "", res, "", 16, web_cfg, "", List[EndpointProfileConfig](), List[EndpointGroupOverride](), List[RoutePolicyRule](), 32 * 67108864, "", text_list())
 
 fn yaza_api_server_state_default(db_name: Text) -> YazaApiServerStateV1:
     return YazaApiServerStateV1(yaza_api_default_service_config(db_name), monotonic_ms(), 0, 0, 0)
@@ -258,6 +258,22 @@ fn yaza_api_verify_auth(request: HttpRequest, auth_secret: Text) -> Option[HttpR
         return some(http_response_unauthorized(result_unwrap_error(verified), true))
     return none
 
+# Enforces Bearer YWT authentication AND explicit role == "admin" for privileged SQL / diagnostics endpoints.
+fn yaza_api_verify_admin_auth(request: HttpRequest, auth_secret: Text) -> Option[HttpResponse]:
+    if text_length(auth_secret) < 32:
+        return some(http_response_unauthorized("API authentication secret is not configured (minimum 32 characters)", true))
+    if not text_starts_with(request.authorization, "Bearer "):
+        return some(http_response_unauthorized("missing or invalid Bearer authorization header", true))
+    let token: Text = text_slice(request.authorization, 7, text_length(request.authorization) - 7)
+    let now_s: Number = time_now_unix_ms() / 1000
+    let verified: Result[YwtClaims, Text] = ywt_verify_claims(token, "yazabase", now_s, auth_secret)
+    if not result_is_ok(verified):
+        return some(http_response_unauthorized(result_unwrap_error(verified), true))
+    let claims: YwtClaims = result_unwrap(verified)
+    if claims.role != "admin":
+        return some(http_response_forbidden("administrative role 'admin' required for this YazaBase endpoint", true))
+    return none
+
 # Executes SQL statement cleanly without closing/reopening healthy session on recoverable SQL errors.
 fn yaza_api_execute_sql_with_params(session: YazaDbSessionV1, root_path: Text, db_name: Text, sql: Text, params: List[YazaSqlValueV1]) -> YazaApiSqlOutcomeV1:
     let exec_res: YazaDbSessionExecutionV1 = yaza_db_session_execute_with_state_v1(session, sql, params)
@@ -303,16 +319,16 @@ fn yaza_api_route_request_state_with_role_v1(session: YazaDbSessionV1, root_path
     if request.path == "/livez":
         return ok(YazaApiSessionResponseV1(session, http_response_ok_json("{\"status\":\"alive\"}")))
 
-    # Diagnostic Config Inspection endpoint
+    # Diagnostic Config Inspection endpoint (admin-only)
     if request.path == "/config" or request.path == "/api/v1/config":
-        let auth_err: Option[HttpResponse] = yaza_api_verify_auth(request, auth_secret)
+        let auth_err: Option[HttpResponse] = yaza_api_verify_admin_auth(request, auth_secret)
         if option_is_some(auth_err):
             return ok(YazaApiSessionResponseV1(session, option_unwrap(auth_err)))
         return ok(YazaApiSessionResponseV1(session, http_response_ok_json(api_config_to_json(state.config))))
 
-    # Metrics endpoints
+    # Metrics endpoints (admin-only)
     if request.path == "/metrics" or request.path == "/api/v1/metrics":
-        let auth_err: Option[HttpResponse] = yaza_api_verify_auth(request, auth_secret)
+        let auth_err: Option[HttpResponse] = yaza_api_verify_admin_auth(request, auth_secret)
         if option_is_some(auth_err):
             return ok(YazaApiSessionResponseV1(session, option_unwrap(auth_err)))
         let uptime_s: Number = (monotonic_ms() - state.start_time_ms) / 1000
@@ -567,9 +583,9 @@ fn yaza_api_route_request_state_with_role_v1(session: YazaDbSessionV1, root_path
 
         return ok(YazaApiSessionResponseV1(session, http_response_method_not_allowed("method not supported for table endpoint", true)))
 
-    # Group Commit Batch SQL Endpoint: POST /api/v1/sql/group-commit
+    # Group Commit Batch SQL Endpoint: POST /api/v1/sql/group-commit (admin-only)
     if request.path == "/api/v1/sql/group-commit":
-        let auth_err: Option[HttpResponse] = yaza_api_verify_auth(request, auth_secret)
+        let auth_err: Option[HttpResponse] = yaza_api_verify_admin_auth(request, auth_secret)
         if option_is_some(auth_err):
             return ok(YazaApiSessionResponseV1(session, option_unwrap(auth_err)))
         if request.method != "POST":
@@ -597,9 +613,9 @@ fn yaza_api_route_request_state_with_role_v1(session: YazaDbSessionV1, root_path
         let gc_json: Text = "{\"status\":\"ok\",\"committed_count\":" + number_text(gc.committed_count) + ",\"failed_count\":" + number_text(gc.failed_count) + ",\"fsync_count\":" + number_text(gc.fsync_count) + ",\"elapsed_ns\":" + number_text(gc.elapsed_ns) + ",\"results\":" + json_array(item_jsons) + "}"
         return ok(YazaApiSessionResponseV1(gc.session, http_response_ok_json(gc_json)))
 
-    # Raw SQL Execution Endpoint: POST /api/v1/sql
+    # Raw SQL Execution Endpoint: POST /api/v1/sql (admin-only)
     if request.path == "/api/v1/sql":
-        let auth_err: Option[HttpResponse] = yaza_api_verify_auth(request, auth_secret)
+        let auth_err: Option[HttpResponse] = yaza_api_verify_admin_auth(request, auth_secret)
         if option_is_some(auth_err):
             return ok(YazaApiSessionResponseV1(session, option_unwrap(auth_err)))
 
@@ -837,6 +853,9 @@ fn yaza_api_handle_connection(session: YazaDbSessionV1, db_name: Text, conn: Num
 
 # Multi-reactor HTTP/1.1 serve loop returning the live updated database session.
 fn yaza_api_serve_loop_config_session(session: YazaDbSessionV1, root_path: Text, db_name: Text, config: ApiServiceConfig, max_requests: Number, auth_secret: Text, node_role: Text) -> Result[YazaApiServeResultV1, Text]:
+    let h: Text = text_trim(config.bind_host)
+    if h != "127.0.0.1" and h != "localhost" and h != "::1" and h != "[::1]" and text_length(auth_secret) < 32:
+        return err("refusing non-loopback YazaBase HTTP API bind '" + h + "' without 32+ char auth_secret")
     let srv: HttpServerHandle = server_start_from_config(config)?
     var current_session: YazaDbSessionV1 = session
     var current_state: YazaApiServerStateV1 = yaza_api_server_state_with_config(config)

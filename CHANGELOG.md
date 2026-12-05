@@ -4,6 +4,18 @@ All notable changes to the **YAZA Programming Language**, **YazaBase SQL Engine*
 
 ---
 
+## [v1.3.1] — 2026-12-05
+
+### AppSec Standard Library & YazaBase Network Security Hardening
+- **SSRF-Safe HTTP/HTTPS Client (`std/http_client.yz`, `runtime/src/yaza_runtime_v1.c`, `runtime/src/yaza_transport_curl_v1.inc`):** Added `yaza_net_v1_sockaddr_is_reserved` blocking loopback, RFC1918, CGNAT, link-local / cloud metadata (`169.254.169.254`), multicast/reserved IPv4, IPv6 ULA/link-local/multicast, and IPv4-mapped/6to4 IPv6 addresses inside libcurl `CURLOPT_OPENSOCKETFUNCTION` right at `connect()` after DNS resolution (defeating DNS rebinding) for both `https_request` and `rt_http_client_request` (`http_client_request_policy(..., allow_private_network)` opt-in for explicit local calls).
+- **Trusted Proxy CIDR & Real Client IP (`std/net.yz`, `std/config/api_config.yz`, `std/server.yz`):** Added validated `[api].trusted_proxies` / `YAZA_TRUSTED_PROXIES` CIDR parsing (`ip_matches_cidr`), right-to-left `X-Forwarded-For` proxy-stripping and `CF-Connecting-IP` / `X-Real-IP` fallback via `server_req_client_ip`, returning socket `peer_ip` when direct connections originate outside trusted proxies.
+- **Bounded Sharded LRU Token-Bucket Rate Limiter (`std/rate_limit.yz`, `std/middleware.yz`, `runtime/src/yaza_runtime_v1.c`):** Added 64-shard POSIX mutex-protected, O(1) LRU-evicting token bucket (`rate_limiter_create`, `rate_limiter_allow`, `rate_limiter_destroy`) and `middleware_token_bucket` returning HTTP `429 Too Many Requests`.
+- **Safe CORS Builder, Password Helpers, JWT Alg Pinning, Webhook Replay Guard & Upload Sniffing:** Added `std/web/cors.yz` (rejecting wildcard `*` + `allow_credentials=true` at construction), `crypto_password_hash` / `crypto_password_verify` / `password_validate_strength` in `std/crypto/password.yz`, `jwt_verify_with_alg` explicit alg pinning in `std/jwt.yz`, `std/security/webhook.yz` + `X-Yaza-Timestamp` replay-guarded signatures in `std/outbox.yz`, and `std/security/headers.yz` (`security_strict_headers_text`, `security_is_safe_relative_redirect`, `security_validate_image_upload` against SVG/HTML/JS polyglots).
+- **YazaBase Network Server Security (`yazabase/pg_wire_v1.yz`, `yazabase/api_v1.yz`, `compiler/yazabase_cli.yz`):** Implemented RFC 5802 `SCRAM-SHA-256` PG Wire server authentication (`--auth scram-sha-256`, `16.0 (YazaBase 1.3.1)`), fail-closed non-loopback bind guards rejecting unauthenticated/trust binds, and explicit `"admin"` role checks (`yaza_api_verify_admin_auth`) on `/api/v1/sql`, `/api/v1/sql/group-commit`, `/config`, and `/metrics`.
+- **Verification & Cross-Ecosystem `v1.3.1` Re-Benchmarks:** Added `tests/stdlib/security_appsec_v131_test.yz` and C ASan/UBSan + TSan sanitizer tests, rebuilt all host binaries cleanly, and freshly re-benchmarked the full ecosystem on `YAZA LLVM 1.3.1`.
+
+---
+
 ## [v1.3.0] — 2026-12-04
 
 ### Multi-Reactor Core, Static Asset Cache & Per-Endpoint QoS Bulkheads (RFC-0012 & RFC-0013)

@@ -144,6 +144,75 @@ static void test_ttl_cache_and_sync_handles(void) {
     assert(yaza_rt_v1_channel_destroy(ch) == 0);
 }
 
+typedef struct RlThreadCtx {
+    int64_t rl;
+    int tid;
+    _Atomic int allowed_total;
+} RlThreadCtx;
+
+static void *rl_worker(void *arg) {
+    RlThreadCtx *ctx = (RlThreadCtx *)arg;
+    for (int i = 0; i < 60; i++) {
+        char buf[32];
+        int len = snprintf(buf, sizeof(buf), "k-%d-%d", ctx->tid, i % 20);
+        YazaTextV1 k = {(const unsigned char *)buf, (uint64_t)len};
+        int64_t rc = yaza_rt_v1_rate_limit_allow(ctx->rl, &k, 1);
+        if (rc >= 0) atomic_fetch_add(&ctx->allowed_total, 1);
+    }
+    return NULL;
+}
+
+static void test_ssrf_and_rate_limiter(void) {
+    struct sockaddr_in a4;
+    memset(&a4, 0, sizeof(a4));
+    a4.sin_family = AF_INET;
+    assert(inet_pton(AF_INET, "127.0.0.1", &a4.sin_addr) == 1);
+    assert(yaza_net_v1_sockaddr_is_reserved(&a4) == 1);
+    assert(inet_pton(AF_INET, "169.254.169.254", &a4.sin_addr) == 1);
+    assert(yaza_net_v1_sockaddr_is_reserved(&a4) == 1);
+    assert(inet_pton(AF_INET, "10.12.0.5", &a4.sin_addr) == 1);
+    assert(yaza_net_v1_sockaddr_is_reserved(&a4) == 1);
+    assert(inet_pton(AF_INET, "172.16.0.1", &a4.sin_addr) == 1);
+    assert(yaza_net_v1_sockaddr_is_reserved(&a4) == 1);
+    assert(inet_pton(AF_INET, "192.168.1.1", &a4.sin_addr) == 1);
+    assert(yaza_net_v1_sockaddr_is_reserved(&a4) == 1);
+    assert(inet_pton(AF_INET, "1.1.1.1", &a4.sin_addr) == 1);
+    assert(yaza_net_v1_sockaddr_is_reserved(&a4) == 0);
+
+    struct sockaddr_in6 a6;
+    memset(&a6, 0, sizeof(a6));
+    a6.sin6_family = AF_INET6;
+    assert(inet_pton(AF_INET6, "::1", &a6.sin6_addr) == 1);
+    assert(yaza_net_v1_sockaddr_is_reserved(&a6) == 1);
+    assert(inet_pton(AF_INET6, "::ffff:127.0.0.1", &a6.sin6_addr) == 1);
+    assert(yaza_net_v1_sockaddr_is_reserved(&a6) == 1);
+    assert(inet_pton(AF_INET6, "::ffff:8.8.8.8", &a6.sin6_addr) == 1);
+    assert(yaza_net_v1_sockaddr_is_reserved(&a6) == 0);
+    assert(inet_pton(AF_INET6, "2002:0a00:0001::1", &a6.sin6_addr) == 1);
+    assert(yaza_net_v1_sockaddr_is_reserved(&a6) == 1);
+    assert(inet_pton(AF_INET6, "2606:4700:4700::1111", &a6.sin6_addr) == 1);
+    assert(yaza_net_v1_sockaddr_is_reserved(&a6) == 0);
+
+    int64_t rl = yaza_rt_v1_rate_limit_create(2, 1, 64);
+    assert(rl > 0);
+    YazaTextV1 k1 = {(const unsigned char *)"ip:1", 4};
+    assert(yaza_rt_v1_rate_limit_allow(rl, &k1, 1) == 1);
+    assert(yaza_rt_v1_rate_limit_allow(rl, &k1, 1) == 0);
+    assert(yaza_rt_v1_rate_limit_allow(rl, &k1, 1) < 0);
+
+    pthread_t th[4];
+    RlThreadCtx ctx = {rl, 0, 0};
+    for (int t = 0; t < 4; t++) {
+        (void)pthread_create(&th[t], NULL, rl_worker, &ctx);
+    }
+    for (int t = 0; t < 4; t++) {
+        (void)pthread_join(th[t], NULL);
+    }
+    assert(atomic_load(&ctx.allowed_total) > 0);
+    assert(yaza_rt_v1_rate_limit_destroy(rl) == 1);
+    assert(yaza_rt_v1_rate_limit_destroy(rl) == 0);
+}
+
 static void test_socket_limit_above_256(void) {
     char *err = NULL;
     int64_t handles[160];
@@ -161,6 +230,7 @@ static void test_socket_limit_above_256(void) {
 static void run_core_reactor_tests(void) {
     yaza_rt_v1_init();
     test_ttl_cache_and_sync_handles();
+    test_ssrf_and_rate_limiter();
     test_socket_limit_above_256();
 
     YazaTextV1 host = {(const unsigned char *)"127.0.0.1", 9};

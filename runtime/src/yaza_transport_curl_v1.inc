@@ -137,6 +137,23 @@ static void yaza_transport_free_secret_cstr_v1(char *secret) {
         free(secret);
     }
 }
+
+typedef struct YazaTransportSocketGuardV1 {
+    int allow_private;
+    int blocked;
+} YazaTransportSocketGuardV1;
+
+static curl_socket_t yaza_transport_ssrf_opensocket_v1(void *clientp, curlsocktype purpose,
+    struct curl_sockaddr *address) {
+    YazaTransportSocketGuardV1 *guard = (YazaTransportSocketGuardV1 *)clientp;
+    if (address == NULL) return CURL_SOCKET_BAD;
+    if (purpose == CURLSOCKTYPE_IPCXN && guard != NULL && !guard->allow_private &&
+        yaza_net_v1_sockaddr_is_reserved(&address->addr)) {
+        guard->blocked = 1;
+        return CURL_SOCKET_BAD;
+    }
+    return socket(address->family, address->socktype, address->protocol);
+}
 #endif
 
 int32_t yaza_net_v1_https_request(const YazaTextV1 *method, const YazaTextV1 *url,
@@ -190,11 +207,14 @@ int32_t yaza_net_v1_https_request(const YazaTextV1 *method, const YazaTextV1 *ur
         return 0;
     }
     YazaTransportWriteV1 output = {response, 0, (size_t)max_response_bytes, 0};
+    YazaTransportSocketGuardV1 ssrf_guard = {0, 0};
     CURLcode setup = CURLE_OK;
 #define YAZA_CURL_SET(option, value) do { if (setup == CURLE_OK) setup = curl_easy_setopt(curl, option, value); } while (0)
     YAZA_CURL_SET(CURLOPT_URL, url_c);
     YAZA_CURL_SET(CURLOPT_PROTOCOLS_STR, "https");
     YAZA_CURL_SET(CURLOPT_FOLLOWLOCATION, 0L);
+    YAZA_CURL_SET(CURLOPT_OPENSOCKETFUNCTION, yaza_transport_ssrf_opensocket_v1);
+    YAZA_CURL_SET(CURLOPT_OPENSOCKETDATA, &ssrf_guard);
     YAZA_CURL_SET(CURLOPT_SSLVERSION, (long)CURL_SSLVERSION_TLSv1_2);
     YAZA_CURL_SET(CURLOPT_SSL_VERIFYPEER, 1L);
     YAZA_CURL_SET(CURLOPT_SSL_VERIFYHOST, 2L);
@@ -250,8 +270,10 @@ int32_t yaza_net_v1_https_request(const YazaTextV1 *method, const YazaTextV1 *ur
     curl_easy_cleanup(curl);
     free(response); free(method_c); free(url_c); yaza_transport_free_secret_cstr_v1(bearer_c);
     if (result != CURLE_OK) {
-        *out_error = output.exceeded ? (char *)"HTTPS response exceeds configured byte limit"
-            : (char *)curl_easy_strerror(result);
+        *out_error = ssrf_guard.blocked
+            ? (char *)"SSRF guard blocked connection to private or reserved network address"
+            : (output.exceeded ? (char *)"HTTPS response exceeds configured byte limit"
+            : (char *)curl_easy_strerror(result));
         return 0;
     }
     return 1;
@@ -399,9 +421,11 @@ int32_t yaza_net_v1_http_client_request(const YazaTextV1 *method, const YazaText
         *out_error = (char *)"HTTP method or URL is invalid";
         return 0;
     }
+    const int allow_http_proto = (allow_http & 1LL) != 0LL;
+    const int allow_private_net = (allow_http & 2LL) != 0LL;
     int is_https = strncmp(url_c, "https://", 8) == 0;
     int is_http = strncmp(url_c, "http://", 7) == 0;
-    if (!is_https && !(allow_http != 0 && is_http)) {
+    if (!is_https && !(allow_http_proto && is_http)) {
         free(method_c); free(url_c);
         *out_error = (char *)"HTTP scheme disallowed (HTTPS required unless allow_http=1)";
         return 0;
@@ -432,6 +456,7 @@ int32_t yaza_net_v1_http_client_request(const YazaTextV1 *method, const YazaText
     }
     YazaTransportWriteV1 output = {response, 0, (size_t)max_response_bytes, 0};
     YazaTransportHeaderBufV1 resp_hdrs = {NULL, 0, 0, 0};
+    YazaTransportSocketGuardV1 ssrf_guard = {allow_private_net, 0};
     struct curl_slist *req_headers = NULL;
     CURLcode setup = CURLE_OK;
 
@@ -464,8 +489,10 @@ int32_t yaza_net_v1_http_client_request(const YazaTextV1 *method, const YazaText
 
 #define YAZA_HC_SET(option, value) do { if (setup == CURLE_OK) setup = curl_easy_setopt(curl, option, value); } while (0)
     YAZA_HC_SET(CURLOPT_URL, url_c);
-    YAZA_HC_SET(CURLOPT_PROTOCOLS_STR, allow_http != 0 ? "http,https" : "https");
+    YAZA_HC_SET(CURLOPT_PROTOCOLS_STR, allow_http_proto ? "http,https" : "https");
     YAZA_HC_SET(CURLOPT_FOLLOWLOCATION, 0L);
+    YAZA_HC_SET(CURLOPT_OPENSOCKETFUNCTION, yaza_transport_ssrf_opensocket_v1);
+    YAZA_HC_SET(CURLOPT_OPENSOCKETDATA, &ssrf_guard);
     if (is_https) {
         YAZA_HC_SET(CURLOPT_SSLVERSION, (long)CURL_SSLVERSION_TLSv1_2);
         YAZA_HC_SET(CURLOPT_SSL_VERIFYPEER, 1L);
@@ -517,8 +544,10 @@ int32_t yaza_net_v1_http_client_request(const YazaTextV1 *method, const YazaText
     free(resp_hdrs.data);
     free(response); free(method_c); free(url_c);
     if (result != CURLE_OK) {
-        *out_error = (output.exceeded || resp_hdrs.exceeded) ? (char *)"HTTP response exceeds configured byte limit"
-            : (char *)curl_easy_strerror(result);
+        *out_error = ssrf_guard.blocked
+            ? (char *)"SSRF guard blocked connection to private or reserved network address"
+            : ((output.exceeded || resp_hdrs.exceeded) ? (char *)"HTTP response exceeds configured byte limit"
+            : (char *)curl_easy_strerror(result));
         return 0;
     }
     return 1;

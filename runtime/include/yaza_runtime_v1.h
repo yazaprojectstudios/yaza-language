@@ -229,6 +229,7 @@ int32_t yaza_net_v1_smtp_secure_send(const YazaTextV1 *provider, const YazaTextV
 int32_t yaza_net_v1_close(int64_t handle, char **out_error);
 int32_t yaza_net_v1_pair_create(int64_t *out_handle, char **out_error);
 int32_t yaza_net_v1_pair_peer(int64_t handle, int64_t *out_peer_handle, char **out_error);
+int32_t yaza_net_v1_sockaddr_is_reserved(const void *sockaddr_ptr);
 int32_t yaza_net_v1_peer_is_loopback(int64_t connection, char **out_error);
 int32_t yaza_net_v1_peer_ip_bytes(int64_t connection, YazaBytesV1 *out_bytes, char **out_error);
 int32_t yaza_net_v1_tls_is_active(int64_t connection, char **out_error);
@@ -336,6 +337,9 @@ YazaTextV1 *yaza_rt_v1_ttl_cache_get(const YazaTextV1 *key);
 int32_t yaza_rt_v1_ttl_cache_set(const YazaTextV1 *key, const YazaTextV1 *value, int64_t ttl_ms);
 int32_t yaza_rt_v1_ttl_cache_remove(const YazaTextV1 *key);
 int64_t yaza_rt_v1_ttl_cache_clear(void);
+int64_t yaza_rt_v1_rate_limit_create(int64_t capacity, int64_t refill_per_sec, int64_t max_keys);
+int64_t yaza_rt_v1_rate_limit_allow(int64_t handle, const YazaTextV1 *key, int64_t cost);
+int32_t yaza_rt_v1_rate_limit_destroy(int64_t handle);
 /* POSIX thread primitive: spawn returns 0 on success or a pthread error code.
    join blocks, consumes the handle only on success, and returns 0 or an error.
    The context remains caller-owned and must stay valid until successful join.

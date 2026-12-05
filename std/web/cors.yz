@@ -1,0 +1,117 @@
+# Safe CORS Policy Builder & Validator for YAZA.
+# Prevents classic misconfigurations by rejecting wildcard '*' + allow_credentials=true,
+# validating explicit origin syntax, and avoiding blind reflection of untrusted Origin headers.
+
+use "std/http"
+
+shape CorsPolicy:
+    allowed_origins: TextList
+    allow_credentials: Boolean
+    allow_methods: Text
+    allow_headers: Text
+    expose_headers: Text
+    max_age_seconds: Number
+
+fn cors_is_valid_explicit_origin(origin: Text) -> Boolean:
+    let clean: Text = http_sanitize_header_value(text_trim(origin))
+    if clean == "" or clean != origin or clean == "null":
+        return false
+    if text_find(clean, "*") >= 0 or text_find(clean, " ") >= 0:
+        return false
+    var rest: Text = ""
+    if text_starts_with(clean, "https://"):
+        set rest = text_slice(clean, 8, text_length(clean) - 8)
+    elif text_starts_with(clean, "http://"):
+        set rest = text_slice(clean, 7, text_length(clean) - 7)
+    else:
+        return false
+    if rest == "" or text_find(rest, "/") >= 0 or text_find(rest, "?") >= 0 or text_find(rest, "#") >= 0:
+        return false
+    return true
+
+fn cors_policy_new(allowed_origins: TextList, allow_credentials: Boolean, max_age_seconds: Number) -> Result[CorsPolicy, Text]:
+    if max_age_seconds < 0 or max_age_seconds > 86400:
+        return err("CORS max_age_seconds must be between 0 and 86400")
+    let clean_origins: TextList = text_list()
+    var has_wildcard: Boolean = false
+    var i: Number = 0
+    while i < list_count(allowed_origins):
+        let orig: Text = text_trim(list_get(allowed_origins, i))
+        if orig == "*":
+            set has_wildcard = true
+            list_push(clean_origins, "*")
+        elif cors_is_valid_explicit_origin(orig):
+            list_push(clean_origins, orig)
+        else:
+            return err("invalid CORS origin (must be explicit http(s)://host[:port] or '*'): '" + orig + "'")
+        set i = i + 1
+    if allow_credentials and has_wildcard:
+        return err("CORS security error: wildcard origin '*' cannot be combined with allow_credentials=true")
+    if allow_credentials and list_count(clean_origins) == 0:
+        return err("CORS security error: allow_credentials=true requires at least one explicit allowed origin")
+    return ok(CorsPolicy(
+        clean_origins,
+        allow_credentials,
+        "GET, POST, PUT, DELETE, PATCH, OPTIONS, HEAD",
+        "Content-Type, Authorization, Accept, X-Request-Id, Idempotency-Key, X-CSRF-Token",
+        "X-Request-Id",
+        max_age_seconds
+    ))
+
+fn cors_policy_with_options(policy: CorsPolicy, allow_methods: Text, allow_headers: Text, expose_headers: Text) -> Result[CorsPolicy, Text]:
+    let sm: Text = http_sanitize_header_value(text_trim(allow_methods))
+    let sh: Text = http_sanitize_header_value(text_trim(allow_headers))
+    let se: Text = http_sanitize_header_value(text_trim(expose_headers))
+    if sm == "" or sh == "":
+        return err("CORS methods and headers must be valid ASCII header values")
+    return ok(CorsPolicy(policy.allowed_origins, policy.allow_credentials, sm, sh, se, policy.max_age_seconds))
+
+fn cors_match_origin(policy: CorsPolicy, origin_header: Text) -> Text:
+    let clean: Text = http_sanitize_header_value(text_trim(origin_header))
+    if clean == "":
+        return ""
+    var wildcard: Boolean = false
+    var i: Number = 0
+    while i < list_count(policy.allowed_origins):
+        let entry: Text = list_get(policy.allowed_origins, i)
+        if entry == "*":
+            set wildcard = true
+        elif entry == clean:
+            return entry
+        set i = i + 1
+    if wildcard and not policy.allow_credentials:
+        return "*"
+    return ""
+
+fn cors_extra_headers(policy: CorsPolicy, matched_origin: Text, is_preflight: Boolean) -> Text:
+    if matched_origin == "":
+        return ""
+    let parts: TextList = text_list()
+    list_push(parts, "Access-Control-Allow-Origin: " + matched_origin)
+    if policy.allow_credentials and matched_origin != "*":
+        list_push(parts, "Access-Control-Allow-Credentials: true")
+    if policy.expose_headers != "":
+        list_push(parts, "Access-Control-Expose-Headers: " + policy.expose_headers)
+    if is_preflight:
+        list_push(parts, "Access-Control-Allow-Methods: " + policy.allow_methods)
+        list_push(parts, "Access-Control-Allow-Headers: " + policy.allow_headers)
+        if policy.max_age_seconds > 0:
+            list_push(parts, "Access-Control-Max-Age: " + number_text(policy.max_age_seconds))
+    if matched_origin != "*":
+        list_push(parts, "Vary: Origin, Accept")
+    return text_join(parts, "\n")
+
+fn cors_format_response(policy: CorsPolicy, raw_request: Bytes, response: HttpResponse, request_id: Text, keep_alive: Boolean) -> Bytes:
+    let req_origin: Text = http_header_get(raw_request, "Origin")
+    let matched: Text = cors_match_origin(policy, req_origin)
+    let extra: Text = cors_extra_headers(policy, matched, false)
+    return http_format_response_custom(response, request_id, keep_alive, "", extra)
+
+fn cors_preflight_response(policy: CorsPolicy, raw_request: Bytes, request_id: Text, keep_alive: Boolean) -> Bytes:
+    let req_origin: Text = http_header_get(raw_request, "Origin")
+    let matched: Text = cors_match_origin(policy, req_origin)
+    if req_origin != "" and matched == "":
+        let rej: HttpResponse = http_response_forbidden("CORS origin is not allowed by policy", true)
+        return http_format_response_custom(rej, request_id, keep_alive, "", "Vary: Origin, Accept")
+    let extra: Text = cors_extra_headers(policy, matched, true)
+    return http_format_response_custom(http_response_no_content(), request_id, keep_alive, "", extra)
