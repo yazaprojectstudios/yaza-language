@@ -4,6 +4,7 @@
 # ('I','T','E'), and Terminate ('X') backed directly by YazaDbSessionV1.
 use "std/async"
 use "std/net"
+use "std/pg/scram"
 use "./catalog_snapshot_v1"
 use "./server_v1"
 use "./session_v1"
@@ -261,6 +262,136 @@ fn yaza_db_pg_encode_auth_ok_v1() -> Result[Bytes, Text]:
 fn yaza_db_pg_encode_auth_cleartext_v1() -> Result[Bytes, Text]:
     let three: Bytes = yaza_db_pg_u32_be_v1(3)?
     return yaza_db_pg_backend_frame_v1(82, three)
+
+fn yaza_db_pg_encode_auth_sasl_v1() -> Result[Bytes, Text]:
+    let ten: Bytes = yaza_db_pg_u32_be_v1(10)?
+    let trailing_nul: Bytes = bytes_try_new_zeroed(1)?
+    let mech: Bytes = bytes_concat(yaza_db_pg_cstring_v1("SCRAM-SHA-256"), trailing_nul)
+    return yaza_db_pg_backend_frame_v1(82, bytes_concat(ten, mech))
+
+fn yaza_db_pg_encode_auth_sasl_continue_v1(server_first: Text) -> Result[Bytes, Text]:
+    let eleven: Bytes = yaza_db_pg_u32_be_v1(11)?
+    return yaza_db_pg_backend_frame_v1(82, bytes_concat(eleven, bytes_from_text(server_first)))
+
+fn yaza_db_pg_encode_auth_sasl_final_v1(server_final: Text) -> Result[Bytes, Text]:
+    let twelve: Bytes = yaza_db_pg_u32_be_v1(12)?
+    return yaza_db_pg_backend_frame_v1(82, bytes_concat(twelve, bytes_from_text(server_final)))
+
+fn yaza_db_pg_is_loopback_host_v1(host: Text) -> Boolean:
+    let h: Text = text_trim(host)
+    return h == "127.0.0.1" or h == "localhost" or h == "::1" or h == "[::1]"
+
+fn yaza_db_pg_server_verify_scram_sha256_v1(conn: Number, user: Text, config: YazaDbPgServerConfigV1) -> Result[Boolean, Text]:
+    if config.expected_password == "":
+        return err("PG SCRAM-SHA-256 requires a non-empty expected_password")
+    let sasl_req: Bytes = yaza_db_pg_encode_auth_sasl_v1()?
+    let _ws: Boolean = yaza_db_pg_send_exact_v1(conn, sasl_req)?
+
+    let init_hdr: Bytes = yaza_db_pg_read_exact_v1(conn, 5, 5000)?
+    if bytes_get(init_hdr, 0) != 112:
+        return err("PG expected SASLInitialResponse message 'p'")
+    let init_pkt_len: Number = yaza_db_pg_read_u32_be_v1(init_hdr, 1)?
+    if init_pkt_len < 10 or init_pkt_len > 8192:
+        return err("PG invalid SASLInitialResponse packet length")
+    let init_body: Bytes = yaza_db_pg_read_exact_v1(conn, init_pkt_len - 4, 5000)?
+    let mech_res: TextList = yaza_db_pg_read_cstring_at_v1(init_body, 0)?
+    let mech: Text = list_get(mech_res, 0)
+    let off1: Number = number_parse(list_get(mech_res, 1))
+    if mech != "SCRAM-SHA-256":
+        return err("PG unsupported SASL mechanism '" + mech + "'")
+    if off1 + 4 > bytes_length(init_body):
+        return err("PG malformed SASLInitialResponse length")
+    let cf_len: Number = yaza_db_pg_read_u32_be_v1(init_body, off1)?
+    if cf_len < 7 or off1 + 4 + cf_len > bytes_length(init_body):
+        return err("PG invalid SCRAM client-first-message length")
+    let client_first: Text = bytes_try_to_text(bytes_try_slice(init_body, off1 + 4, cf_len)?)?
+    if not text_starts_with(client_first, "n,,"):
+        return err("PG SCRAM channel binding not supported; expected gs2-header 'n,,'")
+    let client_first_bare: Text = text_slice(client_first, 3, text_length(client_first) - 3)
+
+    let cf_attrs: TextList = text_split(client_first_bare, ",")
+    var cf_user: Text = ""
+    var cf_nonce: Text = ""
+    var ai: Number = 0
+    while ai < list_count(cf_attrs):
+        let attr: Text = list_get(cf_attrs, ai)
+        if text_starts_with(attr, "n="):
+            set cf_user = text_slice(attr, 2, text_length(attr) - 2)
+        elif text_starts_with(attr, "r="):
+            set cf_nonce = text_slice(attr, 2, text_length(attr) - 2)
+        set ai = ai + 1
+    if text_length(cf_nonce) < 8 or text_length(cf_nonce) > 256:
+        return err("PG SCRAM client nonce invalid")
+
+    let srv_rand: Bytes = secure_random_bytes_try(18)?
+    let srv_nonce_part: Text = pg_scram_base64_encode(srv_rand)?
+    let salt: Bytes = secure_random_bytes_try(16)?
+    let salt_b64: Text = pg_scram_base64_encode(salt)?
+    let combined_nonce: Text = cf_nonce + srv_nonce_part
+    let iterations: Number = 4096
+    let server_first: Text = "r=" + combined_nonce + ",s=" + salt_b64 + ",i=" + number_text(iterations)
+
+    let cont_frame: Bytes = yaza_db_pg_encode_auth_sasl_continue_v1(server_first)?
+    let _wc: Boolean = yaza_db_pg_send_exact_v1(conn, cont_frame)?
+
+    let fin_hdr: Bytes = yaza_db_pg_read_exact_v1(conn, 5, 5000)?
+    if bytes_get(fin_hdr, 0) != 112:
+        return err("PG expected SASLResponse message 'p'")
+    let fin_pkt_len: Number = yaza_db_pg_read_u32_be_v1(fin_hdr, 1)?
+    if fin_pkt_len < 12 or fin_pkt_len > 8192:
+        return err("PG invalid SASLResponse packet length")
+    let fin_body: Bytes = yaza_db_pg_read_exact_v1(conn, fin_pkt_len - 4, 5000)?
+    let client_final: Text = bytes_try_to_text(fin_body)?
+    let p_marker: Number = text_find(client_final, ",p=")
+    if p_marker <= 0:
+        return err("PG malformed SCRAM client-final-message")
+    let client_final_no_proof: Text = text_slice(client_final, 0, p_marker)
+    if client_final_no_proof != "c=biws,r=" + combined_nonce:
+        return err("PG SCRAM nonce or channel-binding mismatch")
+    let proof_b64: Text = text_slice(client_final, p_marker + 3, text_length(client_final) - p_marker - 3)
+    let client_proof: Bytes = pg_scram_base64_decode(proof_b64)?
+    if bytes_length(client_proof) != 32:
+        return err("PG SCRAM client proof must be 32 bytes")
+
+    let pw_bytes: Bytes = bytes_from_text(config.expected_password)
+    let salted: Bytes = crypto_pbkdf2_sha256(pw_bytes, salt, iterations, 32)?
+    let _zw0: Number = bytes_zeroize(pw_bytes)
+    let client_key: Bytes = crypto_hmac_sha256(salted, bytes_from_text("Client Key"))
+    let stored_key: Bytes = crypto_sha256(client_key)
+    let server_key: Bytes = crypto_hmac_sha256(salted, bytes_from_text("Server Key"))
+    let _zw1: Number = bytes_zeroize(salted)
+    let _zw2: Number = bytes_zeroize(client_key)
+
+    let auth_msg: Text = client_first_bare + "," + server_first + "," + client_final_no_proof
+    let auth_msg_bytes: Bytes = bytes_from_text(auth_msg)
+    let client_sig: Bytes = crypto_hmac_sha256(stored_key, auth_msg_bytes)
+    let cand_ck_res: Result[Bytes, Text] = pg_scram_xor(client_proof, client_sig)
+    if not result_is_ok(cand_ck_res):
+        let _zw3: Number = bytes_zeroize(stored_key)
+        let _zw4: Number = bytes_zeroize(server_key)
+        let _zw5: Number = bytes_zeroize(client_sig)
+        return err("PG SCRAM proof XOR failed")
+    let cand_ck: Bytes = result_unwrap(cand_ck_res)
+    let cand_stored: Bytes = crypto_sha256(cand_ck)
+    let proof_ok: Boolean = bytes_equal_constant_time(cand_stored, stored_key)
+    let server_sig: Bytes = crypto_hmac_sha256(server_key, auth_msg_bytes)
+
+    let _zw6: Number = bytes_zeroize(stored_key)
+    let _zw7: Number = bytes_zeroize(server_key)
+    let _zw8: Number = bytes_zeroize(client_sig)
+    let _zw9: Number = bytes_zeroize(cand_ck)
+    let _zw10: Number = bytes_zeroize(cand_stored)
+
+    let user_ok: Boolean = config.expected_user == "" or (user == config.expected_user and (cf_user == "" or cf_user == config.expected_user))
+    if not user_ok or not proof_ok:
+        let auth_err: Bytes = yaza_db_pg_encode_error_frame_v1("28P01", "SCRAM-SHA-256 authentication failed for user \"" + user + "\"")?
+        let _we: Result[Boolean, Text] = yaza_db_pg_send_exact_v1(conn, auth_err)
+        return err("PG SCRAM-SHA-256 authentication failed")
+
+    let v_b64: Text = pg_scram_base64_encode(server_sig)?
+    let fin_frame: Bytes = yaza_db_pg_encode_auth_sasl_final_v1("v=" + v_b64)?
+    let _wf: Boolean = yaza_db_pg_send_exact_v1(conn, fin_frame)?
+    return ok(true)
 
 fn yaza_db_pg_encode_backend_key_v1(pid: Number, secret_key: Number) -> Result[Bytes, Text]:
     let p: Bytes = yaza_db_pg_u32_be_v1(pid)?
@@ -659,7 +790,9 @@ fn yaza_db_pg_server_handle_startup_v1(conn: Number, session: YazaDbSessionV1, c
         if key == "user": set user = val
         elif key == "database": set database = val
 
-    if config.auth_mode == "password":
+    if config.auth_mode == "scram-sha-256":
+        let _scram_ok: Boolean = yaza_db_pg_server_verify_scram_sha256_v1(conn, user, config)?
+    elif config.auth_mode == "password":
         let auth_req: Bytes = yaza_db_pg_encode_auth_cleartext_v1()?
         let _w_req: Boolean = yaza_db_pg_send_exact_v1(conn, auth_req)?
         let p_hdr: Bytes = yaza_db_pg_read_exact_v1(conn, 5, 5000)?
@@ -679,7 +812,7 @@ fn yaza_db_pg_server_handle_startup_v1(conn: Number, session: YazaDbSessionV1, c
             return err("PG password authentication failed")
 
     var resp: Bytes = yaza_db_pg_encode_auth_ok_v1()?
-    let ps1: Bytes = yaza_db_pg_encode_param_status_v1("server_version", "16.0 (YazaBase 1.3.0)")?
+    let ps1: Bytes = yaza_db_pg_encode_param_status_v1("server_version", "16.0 (YazaBase 1.3.1)")?
     let ps2: Bytes = yaza_db_pg_encode_param_status_v1("client_encoding", "UTF8")?
     let ps3: Bytes = yaza_db_pg_encode_param_status_v1("server_encoding", "UTF8")?
     let ps4: Bytes = yaza_db_pg_encode_param_status_v1("standard_conforming_strings", "on")?
@@ -962,6 +1095,11 @@ fn yaza_db_pg_server_handle_connection_v1(conn: Number, session: YazaDbSessionV1
     return ok(out_session)
 
 fn yaza_db_pg_server_serve_v1(session: YazaDbSessionV1, config: YazaDbPgServerConfigV1, max_connections: Number) -> Result[YazaDbSessionV1, Text]:
+    if not yaza_db_pg_is_loopback_host_v1(config.bind_host):
+        if config.auth_mode == "trust" or config.expected_password == "":
+            return err("refusing non-loopback PG bind '" + config.bind_host + "' without password/SCRAM authentication")
+    if (config.auth_mode == "password" or config.auth_mode == "scram-sha-256") and config.expected_password == "":
+        return err("PG auth_mode '" + config.auth_mode + "' requires a non-empty expected_password")
     let _sig: Boolean = async_install_shutdown_signals()
     let listener: Number = tcp_listen(config.bind_host, config.bind_port, 128)?
     var cur_session: YazaDbSessionV1 = session

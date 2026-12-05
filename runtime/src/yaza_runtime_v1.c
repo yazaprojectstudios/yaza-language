@@ -8141,6 +8141,71 @@ int32_t yaza_net_v1_peer_ip_bytes(int64_t connection, YazaBytesV1 *out_bytes, ch
     return 1;
 }
 
+static int32_t yaza_net_v1_ipv4_is_reserved(uint32_t ip) {
+    if ((ip >> 24) == 0U) return 1;                      /* 0.0.0.0/8 */
+    if ((ip >> 24) == 10U) return 1;                     /* 10.0.0.0/8 (RFC 1918) */
+    if ((ip & 0xFFC00000U) == 0x64400000U) return 1;     /* 100.64.0.0/10 (CGNAT) */
+    if ((ip >> 24) == 127U) return 1;                    /* 127.0.0.0/8 (Loopback) */
+    if ((ip >> 16) == 0xA9FEU) return 1;                 /* 169.254.0.0/16 (Link-Local / Metadata) */
+    if ((ip >> 20) == 0xAC1U) return 1;                  /* 172.16.0.0/12 (RFC 1918) */
+    if ((ip & 0xFFFFFF00U) == 0xC0000000U) return 1;     /* 192.0.0.0/24 */
+    if ((ip & 0xFFFFFF00U) == 0xC0000200U) return 1;     /* 192.0.2.0/24 (TEST-NET-1) */
+    if ((ip >> 16) == 0xC0A8U) return 1;                 /* 192.168.0.0/16 (RFC 1918) */
+    if ((ip & 0xFFFE0000U) == 0xC6120000U) return 1;     /* 198.18.0.0/15 (Benchmarking) */
+    if ((ip & 0xFFFFFF00U) == 0xC6336400U) return 1;     /* 198.51.100.0/24 (TEST-NET-2) */
+    if ((ip & 0xFFFFFF00U) == 0xCB007100U) return 1;     /* 203.0.113.0/24 (TEST-NET-3) */
+    if ((ip >> 28) >= 14U) return 1;                     /* 224.0.0.0/4 Multicast & 240.0.0.0/4 Reserved */
+    return 0;
+}
+
+int32_t yaza_net_v1_sockaddr_is_reserved(const void *sockaddr_ptr) {
+    if (sockaddr_ptr == NULL) return 1;
+    struct sockaddr sa;
+    memcpy(&sa, sockaddr_ptr, sizeof(sa));
+    if (sa.sa_family == AF_INET) {
+        struct sockaddr_in in4;
+        memcpy(&in4, sockaddr_ptr, sizeof(in4));
+        return yaza_net_v1_ipv4_is_reserved(ntohl(in4.sin_addr.s_addr));
+    }
+    if (sa.sa_family == AF_INET6) {
+        struct sockaddr_in6 in6;
+        memcpy(&in6, sockaddr_ptr, sizeof(in6));
+        const unsigned char *b = (const unsigned char *)in6.sin6_addr.s6_addr;
+        int is_zero_prefix10 = 1;
+        for (int i = 0; i < 10; i++) {
+            if (b[i] != 0U) { is_zero_prefix10 = 0; break; }
+        }
+        /* ::/128, ::1/128, ::ffff:0:0/96 (IPv4-mapped), and ::0:0/96 (IPv4-compatible) */
+        if (is_zero_prefix10 && b[10] == 0xFFU && b[11] == 0xFFU) {
+            uint32_t mapped = ((uint32_t)b[12] << 24) | ((uint32_t)b[13] << 16) |
+                              ((uint32_t)b[14] << 8) | (uint32_t)b[15];
+            return yaza_net_v1_ipv4_is_reserved(mapped);
+        }
+        if (is_zero_prefix10 && b[10] == 0U && b[11] == 0U) {
+            if (b[12] == 0U && b[13] == 0U && b[14] == 0U && (b[15] == 0U || b[15] == 1U)) {
+                return 1;
+            }
+            uint32_t compat = ((uint32_t)b[12] << 24) | ((uint32_t)b[13] << 16) |
+                              ((uint32_t)b[14] << 8) | (uint32_t)b[15];
+            return yaza_net_v1_ipv4_is_reserved(compat);
+        }
+        /* 2002::/16 (6to4): validate embedded IPv4 address bytes 2..5 */
+        if (b[0] == 0x20U && b[1] == 0x02U) {
+            uint32_t v6to4 = ((uint32_t)b[2] << 24) | ((uint32_t)b[3] << 16) |
+                             ((uint32_t)b[4] << 8) | (uint32_t)b[5];
+            if (yaza_net_v1_ipv4_is_reserved(v6to4)) return 1;
+        }
+        /* fc00::/7 ULA, fe80::/10 Link-local, fec0::/10 Site-local, ff00::/8 Multicast, 2001:db8::/32 Doc */
+        if ((b[0] & 0xFEU) == 0xFCU) return 1;
+        if (b[0] == 0xFEU && (b[1] & 0xC0U) == 0x80U) return 1;
+        if (b[0] == 0xFEU && (b[1] & 0xC0U) == 0xC0U) return 1;
+        if (b[0] == 0xFFU) return 1;
+        if (b[0] == 0x20U && b[1] == 0x01U && b[2] == 0x0DU && b[3] == 0xB8U) return 1;
+        return 0;
+    }
+    return 1;
+}
+
 int32_t yaza_net_v1_peer_is_loopback(int64_t connection, char **out_error) {
     if (out_error == NULL) return 0;
     *out_error = NULL;
@@ -9716,6 +9781,251 @@ int64_t yaza_rt_v1_ttl_cache_clear(void) {
     return count;
 }
 
+/* Thread-safe 64-shard bounded LRU token-bucket rate limiter (prevents brute force without unbounded memory growth). */
+#define YAZA_RL_SHARDS_V1 64U
+#define YAZA_RL_MAGIC_V1 0x59524C31U
+#define YAZA_RL_MAX_KEY_V1 255U
+
+typedef struct YazaRlEntryV1 {
+    int used;
+    uint32_t hash;
+    char *key;
+    size_t key_len;
+    double tokens;
+    int64_t last_ns;
+    int32_t prev;
+    int32_t next;
+} YazaRlEntryV1;
+
+typedef struct YazaRlShardV1 {
+    pthread_mutex_t lock;
+    YazaRlEntryV1 *entries;
+    int32_t *buckets;
+    int32_t bucket_count;
+    int32_t capacity;
+    int32_t count;
+    int32_t lru_head;
+    int32_t lru_tail;
+} YazaRlShardV1;
+
+typedef struct YazaRateLimiterV1 {
+    uint32_t magic;
+    int64_t bucket_capacity;
+    int64_t refill_per_sec;
+    YazaRlShardV1 shards[YAZA_RL_SHARDS_V1];
+    struct YazaRateLimiterV1 *next;
+} YazaRateLimiterV1;
+
+static YazaRateLimiterV1 *yaza_rl_registry_head_v1 = NULL;
+
+static void yaza_rl_lru_detach_v1(YazaRlShardV1 *s, int32_t idx) {
+    YazaRlEntryV1 *e = &s->entries[idx];
+    if (e->prev >= 0) s->entries[e->prev].next = e->next;
+    else s->lru_head = e->next;
+    if (e->next >= 0) s->entries[e->next].prev = e->prev;
+    else s->lru_tail = e->prev;
+    e->prev = -1;
+    e->next = -1;
+}
+
+static void yaza_rl_lru_push_front_v1(YazaRlShardV1 *s, int32_t idx) {
+    YazaRlEntryV1 *e = &s->entries[idx];
+    e->prev = -1;
+    e->next = s->lru_head;
+    if (s->lru_head >= 0) s->entries[s->lru_head].prev = idx;
+    s->lru_head = idx;
+    if (s->lru_tail < 0) s->lru_tail = idx;
+}
+
+static void yaza_rl_rehash_shard_v1(YazaRlShardV1 *s) {
+    for (int32_t i = 0; i < s->bucket_count; i++) s->buckets[i] = -1;
+    uint32_t mask = (uint32_t)(s->bucket_count - 1);
+    for (int32_t idx = 0; idx < s->capacity; idx++) {
+        if (!s->entries[idx].used) continue;
+        uint32_t pos = s->entries[idx].hash & mask;
+        while (s->buckets[pos] >= 0) pos = (pos + 1U) & mask;
+        s->buckets[pos] = idx;
+    }
+}
+
+static void yaza_rl_free_limiter_v1(YazaRateLimiterV1 *lim) {
+    if (lim == NULL) return;
+    lim->magic = 0;
+    for (uint32_t s = 0; s < YAZA_RL_SHARDS_V1; s++) {
+        YazaRlShardV1 *sh = &lim->shards[s];
+        if (sh->entries != NULL) {
+            for (int32_t i = 0; i < sh->capacity; i++) free(sh->entries[i].key);
+            free(sh->entries);
+        }
+        free(sh->buckets);
+        (void)pthread_mutex_destroy(&sh->lock);
+    }
+    free(lim);
+}
+
+int64_t yaza_rt_v1_rate_limit_create(int64_t capacity, int64_t refill_per_sec, int64_t max_keys) {
+    yaza_rt_v1_init();
+    if (capacity < 1 || capacity > 1000000000LL || refill_per_sec < 1 || refill_per_sec > 1000000000LL ||
+        max_keys < 64 || max_keys > 4194304LL) {
+        return 0;
+    }
+    YazaRateLimiterV1 *lim = (YazaRateLimiterV1 *)yaza_rt_v1_system_calloc(1, sizeof(YazaRateLimiterV1));
+    if (lim == NULL) return 0;
+    lim->magic = YAZA_RL_MAGIC_V1;
+    lim->bucket_capacity = capacity;
+    lim->refill_per_sec = refill_per_sec;
+
+    int32_t per_shard = (int32_t)((max_keys + (int64_t)YAZA_RL_SHARDS_V1 - 1LL) / (int64_t)YAZA_RL_SHARDS_V1);
+    if (per_shard < 4) per_shard = 4;
+    int32_t bcount = 16;
+    while (bcount < per_shard * 2) bcount *= 2;
+
+    for (uint32_t s = 0; s < YAZA_RL_SHARDS_V1; s++) {
+        YazaRlShardV1 *sh = &lim->shards[s];
+        sh->capacity = per_shard;
+        sh->bucket_count = bcount;
+        sh->lru_head = -1;
+        sh->lru_tail = -1;
+        if (pthread_mutex_init(&sh->lock, NULL) != 0) {
+            for (uint32_t prev = 0; prev < s; prev++) (void)pthread_mutex_destroy(&lim->shards[prev].lock);
+            free(lim);
+            return 0;
+        }
+    }
+    pthread_mutex_lock(&yaza_rt_v1_async_registry_lock);
+    lim->next = yaza_rl_registry_head_v1;
+    yaza_rl_registry_head_v1 = lim;
+    pthread_mutex_unlock(&yaza_rt_v1_async_registry_lock);
+    return (int64_t)(intptr_t)lim;
+}
+
+int64_t yaza_rt_v1_rate_limit_allow(int64_t handle_val, const YazaTextV1 *key, int64_t cost) {
+    if (handle_val == 0 || key == NULL || key->data == NULL || key->length == 0 ||
+        key->length > YAZA_RL_MAX_KEY_V1 || cost < 1) {
+        return -1;
+    }
+    YazaRateLimiterV1 *lim = (YazaRateLimiterV1 *)(intptr_t)handle_val;
+    if (lim->magic != YAZA_RL_MAGIC_V1) return -1;
+    if (cost > lim->bucket_capacity) return -60000;
+
+    uint32_t h = yaza_ttl_shard_index_v1(key->data, key->length);
+    /* Mix bits so both shard selection and table probing avoid clustered modulo collisions. */
+    uint32_t full_hash = 2166136261U;
+    for (uint64_t i = 0; i < key->length; i++) {
+        full_hash ^= key->data[i];
+        full_hash *= 16777619U;
+    }
+    uint32_t si = (full_hash ^ (full_hash >> 16)) & (YAZA_RL_SHARDS_V1 - 1U);
+    (void)h;
+    YazaRlShardV1 *sh = &lim->shards[si];
+    int64_t now_ns = yaza_rt_v1_monotonic_ns();
+    if (now_ns <= 0) return -1;
+
+    pthread_mutex_lock(&sh->lock);
+    if (sh->entries == NULL) {
+        sh->entries = (YazaRlEntryV1 *)calloc((size_t)sh->capacity, sizeof(YazaRlEntryV1));
+        sh->buckets = (int32_t *)malloc((size_t)sh->bucket_count * sizeof(int32_t));
+        if (sh->entries == NULL || sh->buckets == NULL) {
+            free(sh->entries); sh->entries = NULL;
+            free(sh->buckets); sh->buckets = NULL;
+            pthread_mutex_unlock(&sh->lock);
+            return -1;
+        }
+        for (int32_t i = 0; i < sh->bucket_count; i++) sh->buckets[i] = -1;
+    }
+
+    uint32_t mask = (uint32_t)(sh->bucket_count - 1);
+    uint32_t pos = full_hash & mask;
+    int32_t idx = -1;
+    while (sh->buckets[pos] >= 0) {
+        int32_t cand = sh->buckets[pos];
+        YazaRlEntryV1 *ce = &sh->entries[cand];
+        if (ce->used && ce->hash == full_hash && ce->key_len == (size_t)key->length &&
+            memcmp(ce->key, key->data, ce->key_len) == 0) {
+            idx = cand;
+            break;
+        }
+        pos = (pos + 1U) & mask;
+    }
+
+    if (idx < 0) {
+        if (sh->count < sh->capacity) {
+            idx = sh->count++;
+        } else {
+            idx = sh->lru_tail;
+            yaza_rl_lru_detach_v1(sh, idx);
+            free(sh->entries[idx].key);
+            sh->entries[idx].key = NULL;
+            sh->entries[idx].used = 0;
+        }
+        char *kcopy = (char *)malloc((size_t)key->length + 1U);
+        if (kcopy == NULL) {
+            if (idx == sh->count - 1) sh->count--;
+            else yaza_rl_rehash_shard_v1(sh);
+            pthread_mutex_unlock(&sh->lock);
+            return -1;
+        }
+        memcpy(kcopy, key->data, (size_t)key->length);
+        kcopy[key->length] = '\0';
+        YazaRlEntryV1 *ne = &sh->entries[idx];
+        ne->used = 1;
+        ne->hash = full_hash;
+        ne->key = kcopy;
+        ne->key_len = (size_t)key->length;
+        ne->tokens = (double)lim->bucket_capacity;
+        ne->last_ns = now_ns;
+        ne->prev = -1;
+        ne->next = -1;
+        yaza_rl_rehash_shard_v1(sh);
+    } else {
+        yaza_rl_lru_detach_v1(sh, idx);
+        YazaRlEntryV1 *e = &sh->entries[idx];
+        if (now_ns > e->last_ns) {
+            double elapsed_s = (double)(now_ns - e->last_ns) / 1000000000.0;
+            e->tokens += elapsed_s * (double)lim->refill_per_sec;
+            if (e->tokens > (double)lim->bucket_capacity) e->tokens = (double)lim->bucket_capacity;
+            e->last_ns = now_ns;
+        }
+    }
+
+    yaza_rl_lru_push_front_v1(sh, idx);
+    YazaRlEntryV1 *target = &sh->entries[idx];
+    int64_t ret = -1;
+    if (target->tokens >= (double)cost) {
+        target->tokens -= (double)cost;
+        ret = (int64_t)target->tokens;
+        if (ret < 0) ret = 0;
+    } else {
+        double deficit = (double)cost - target->tokens;
+        int64_t wait_ms = (int64_t)ceil((deficit * 1000.0) / (double)lim->refill_per_sec);
+        if (wait_ms < 1) wait_ms = 1;
+        if (wait_ms > 86400000LL) wait_ms = 86400000LL;
+        ret = -wait_ms;
+    }
+    pthread_mutex_unlock(&sh->lock);
+    return ret;
+}
+
+int32_t yaza_rt_v1_rate_limit_destroy(int64_t handle_val) {
+    if (handle_val == 0) return 0;
+    YazaRateLimiterV1 *target = (YazaRateLimiterV1 *)(intptr_t)handle_val;
+    pthread_mutex_lock(&yaza_rt_v1_async_registry_lock);
+    YazaRateLimiterV1 **link = &yaza_rl_registry_head_v1;
+    int found = 0;
+    while (*link != NULL) {
+        if (*link == target) {
+            *link = target->next;
+            found = 1;
+            break;
+        }
+        link = &(*link)->next;
+    }
+    pthread_mutex_unlock(&yaza_rt_v1_async_registry_lock);
+    if (!found) return 0;
+    yaza_rl_free_limiter_v1(target);
+    return 1;
+}
+
 static void yaza_rt_v1_cleanup_async_resources(void) {
     pthread_mutex_lock(&yaza_rt_v1_async_registry_lock);
     struct YazaTaskV1 *task = yaza_rt_v1_task_registry_head;
@@ -9726,6 +10036,8 @@ static void yaza_rt_v1_cleanup_async_resources(void) {
     yaza_rt_v1_atomic_registry_head = NULL;
     YazaRtChannelHandle *channel = yaza_rt_v1_channel_registry_head;
     yaza_rt_v1_channel_registry_head = NULL;
+    YazaRateLimiterV1 *limiter = yaza_rl_registry_head_v1;
+    yaza_rl_registry_head_v1 = NULL;
     pthread_mutex_unlock(&yaza_rt_v1_async_registry_lock);
 
     const pthread_t self_thread = pthread_self();
@@ -9772,6 +10084,11 @@ static void yaza_rt_v1_cleanup_async_resources(void) {
         free(channel->buffer);
         free(channel);
         channel = next;
+    }
+    while (limiter != NULL) {
+        YazaRateLimiterV1 *next = limiter->next;
+        yaza_rl_free_limiter_v1(limiter);
+        limiter = next;
     }
     (void)yaza_rt_v1_ttl_cache_clear();
 }

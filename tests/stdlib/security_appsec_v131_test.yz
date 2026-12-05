@@ -1,0 +1,292 @@
+# Comprehensive Security Suite for YAZA v1.3.1 AppSec & YazaBase Hardening:
+# SSRF Guard, Trusted Proxy CIDR/XFF, Sharded LRU Token-Bucket Rate Limiter,
+# Safe CORS Builder, Password Strength + Argon2id, JWT Alg Pinning,
+# Webhook Replay Guard & Outbox Timestamp, Upload SVG Sniff Guard,
+# and YazaBase SCRAM-SHA-256 + Fail-Closed Bind + Admin /api/v1/sql RBAC.
+
+use "std/config/api_config"
+use "std/http"
+use "std/http_client"
+use "std/net"
+use "std/rate_limit"
+use "std/middleware"
+use "std/server"
+use "std/jwt"
+use "std/ywt"
+use "std/crypto/password"
+use "std/web/cors"
+use "std/security/webhook"
+use "std/security/headers"
+use "std/pg/scram"
+use "std/time"
+use "../../yazabase/api_v1"
+use "../../yazabase/catalog_init_v1"
+use "../../yazabase/pg_wire_v1"
+use "../../yazabase/session_v1"
+use "../../yazabase/storage_v1"
+use "../../yazabase/wal_v1"
+
+fn init_open_test_db(root_fd: Number, db_name: Text) -> Result[YazaDbSessionV1, Text]:
+    let hdr: YazaDbFileHeaderV1 = YazaDbFileHeaderV1(bytes_from_text("db-appsec-131-01"), 0, 1, 1, 0, 2, 1)
+    let st0: YazaDbStorageHandleV1 = yaza_db_storage_create_empty_v1(root_fd, db_name, hdr)?
+    let _c0: Boolean = yaza_db_storage_close_v1(st0)?
+    let initialized: YazaDbCatalogBootstrapV1 = yaza_db_catalog_initialize_v1(root_fd, db_name)?
+    let _cw: Boolean = yaza_db_wal_log_close_v1(initialized.wal)?
+    let _cs: Boolean = yaza_db_storage_close_v1(initialized.storage)?
+    return yaza_db_session_open_v1(root_fd, db_name)
+
+async fn mock_http_sink(listener: Number) -> Boolean:
+    let conn_res: Result[Number, Text] = tcp_accept(listener, 1000)
+    if result_is_ok(conn_res):
+        let conn: Number = result_unwrap(conn_res)
+        let _r: Result[Bytes, Text] = tcp_read(conn, 4096, 500)
+        let _w: Result[Number, Text] = tcp_write(conn, bytes_from_text("HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok"), 500)
+        let _c: Result[Boolean, Text] = tcp_close(conn)
+    let _cl: Result[Boolean, Text] = tcp_close(listener)
+    return true
+
+async fn mock_pg_scram_server(listener: Number, expected_pw: Text) -> Result[YazaDbSessionV1, Text]:
+    let temp_root: Text = temp_directory() + "/yaza_pg_scram_" + number_text(monotonic_ns())
+    assert directory_create(temp_root) == 0 or is_directory(temp_root)
+    let root_fd: Number = root_open(temp_root)?
+    let sess: YazaDbSessionV1 = init_open_test_db(root_fd, "app.ydb")?
+    let cfg: YazaDbPgServerConfigV1 = YazaDbPgServerConfigV1("127.0.0.1", 0, "scram-sha-256", "admin", expected_pw, false, "app")
+    let conn: Number = tcp_accept(listener, 5000)?
+    let res: Result[YazaDbSessionV1, Text] = yaza_db_pg_server_handle_connection_v1(conn, sess, cfg)
+    let _cc: Result[Boolean, Text] = tcp_close(conn)
+    if result_is_ok(res):
+        let end_sess: YazaDbSessionV1 = result_unwrap(res)
+        let _cs: Result[Boolean, Text] = yaza_db_session_close_v1(end_sess)
+        let _cr: Result[Boolean, Text] = close(root_fd)
+        let _rm: Number = test_temp_directory_remove(temp_root)
+        return ok(end_sess)
+    let _cs2: Result[Boolean, Text] = yaza_db_session_close_v1(sess)
+    let _cr2: Result[Boolean, Text] = close(root_fd)
+    let _rm2: Number = test_temp_directory_remove(temp_root)
+    return err(result_unwrap_error(res))
+
+fn pg_encode_startup_msg(user: Text, db: Text) -> Result[Bytes, Text]:
+    let proto: Bytes = yaza_db_pg_u32_be_v1(196608)?
+    let kv: Bytes = bytes_concat(
+        bytes_concat(yaza_db_pg_cstring_v1("user"), yaza_db_pg_cstring_v1(user)),
+        bytes_concat(bytes_concat(yaza_db_pg_cstring_v1("database"), yaza_db_pg_cstring_v1(db)), bytes_try_new_zeroed(1)?)
+    )
+    let payload: Bytes = bytes_concat(proto, kv)
+    let len_b: Bytes = yaza_db_pg_u32_be_v1(4 + bytes_length(payload))?
+    return ok(bytes_concat(len_b, payload))
+
+fn pg_encode_sasl_init(mech: Text, cf_msg: Text) -> Result[Bytes, Text]:
+    let cf_b: Bytes = bytes_from_text(cf_msg)
+    let payload: Bytes = bytes_concat(
+        bytes_concat(yaza_db_pg_cstring_v1(mech), yaza_db_pg_u32_be_v1(bytes_length(cf_b))?),
+        cf_b
+    )
+    return yaza_db_pg_backend_frame_v1(112, payload)
+
+fn pg_encode_sasl_resp(final_msg: Text) -> Result[Bytes, Text]:
+    return yaza_db_pg_backend_frame_v1(112, bytes_from_text(final_msg))
+
+start:
+    # 1. SSRF Guard: block loopback, link-local metadata, RFC1918, IPv6-mapped IPv4 by default
+    let sink_port: Number = 19885
+    let sink_ls: Number = result_unwrap(tcp_listen("127.0.0.1", sink_port, 8))
+    let sink_task: Task[Boolean] = spawn mock_http_sink(sink_ls)
+    let ssrf_loopback: Result[HttpClientResponse, Text] = http_client_request_ex("GET", "http://127.0.0.1:" + number_text(sink_port) + "/secret", "", bytes_empty(), 1000, 4096, true)
+    assert not result_is_ok(ssrf_loopback)
+    assert text_find(result_unwrap_error(ssrf_loopback), "SSRF") >= 0
+    let ssrf_meta: Result[HttpClientResponse, Text] = http_client_request_ex("GET", "http://169.254.169.254/latest/meta-data/", "", bytes_empty(), 200, 4096, true)
+    assert not result_is_ok(ssrf_meta)
+    assert text_find(result_unwrap_error(ssrf_meta), "SSRF") >= 0
+    let ssrf_rfc1918: Result[HttpClientResponse, Text] = http_client_request_ex("GET", "http://10.0.0.1/", "", bytes_empty(), 200, 4096, true)
+    assert not result_is_ok(ssrf_rfc1918)
+    let ssrf_v6mapped: Result[HttpClientResponse, Text] = http_client_request_ex("GET", "http://[::ffff:127.0.0.1]:" + number_text(sink_port) + "/", "", bytes_empty(), 1000, 4096, true)
+    assert not result_is_ok(ssrf_v6mapped)
+    # Explicit allow_private_network=true succeeds against local test server
+    let explicit_local: Result[HttpClientResponse, Text] = http_client_request_policy("GET", "http://127.0.0.1:" + number_text(sink_port) + "/ok", "", bytes_empty(), 1000, 4096, true, true)
+    assert result_is_ok(explicit_local)
+    assert result_unwrap(explicit_local).status_code == 200
+    let _jsink: Boolean = await sink_task
+    say "1. SSRF Guard PASS"
+
+    # 2. Trusted Proxy CIDR Parsing & Real Client IP Extraction (Anti-Spoofing)
+    let bad_cidr_toml: Text = "[api]\ntrusted_proxies = [\"not-a-cidr\"]\n"
+    assert not result_is_ok(api_config_parse(bad_cidr_toml))
+    let good_proxy_toml: Text = "[api]\nbind = \"127.0.0.1:8080\"\ntrusted_proxies = [\"127.0.0.1/32\", \"10.0.0.0/8\", \"fc00::/7\"]\n"
+    let p_cfg: ApiServiceConfig = result_unwrap(api_config_parse(good_proxy_toml))
+    assert list_count(p_cfg.trusted_proxies) == 3
+    let raw_spoof_hdrs: Bytes = bytes_from_text("GET /login HTTP/1.1\r\nHost: api.example\r\nX-Forwarded-For: 8.8.8.8, 203.0.113.45, 10.1.2.3\r\nCF-Connecting-IP: 198.51.100.7\r\n\r\n")
+    # Untrusted peer (direct attacker 198.51.100.99) -> ignores spoofed X-Forwarded-For / CF-Connecting-IP
+    assert server_req_client_ip_from_headers("198.51.100.99", raw_spoof_hdrs, p_cfg.trusted_proxies) == "198.51.100.99"
+    # Trusted peer (127.0.0.1) -> walks XFF right-to-left, skips trusted 10.1.2.3, returns real untrusted 203.0.113.45
+    assert server_req_client_ip_from_headers("127.0.0.1", raw_spoof_hdrs, p_cfg.trusted_proxies) == "203.0.113.45"
+    # IPv4-mapped IPv6 peer from trusted IPv4 proxy also matches IPv4 CIDR
+    assert net_ip_matches_cidr("::ffff:10.5.6.7", "10.0.0.0/8")
+    say "2. Trusted Proxy & Client IP PASS"
+
+    # 3. Sharded Bounded LRU Token-Bucket Rate Limiter + Middleware 429
+    let rl: RateLimiter = result_unwrap(rate_limiter_create(3, 1, 64))
+    assert rate_limiter_allow(rl, "198.51.100.1|/login").allowed
+    assert rate_limiter_allow(rl, "198.51.100.1|/login").allowed
+    assert rate_limiter_allow(rl, "198.51.100.1|/login").allowed
+    let blocked_dec: RateLimitDecision = rate_limiter_allow(rl, "198.51.100.1|/login")
+    assert not blocked_dec.allowed
+    assert blocked_dec.retry_after_ms >= 1
+    let fake_req: HttpRequest = result_unwrap(http_parse_request(raw_spoof_hdrs))
+    let mctx0: MiddlewareContext = middleware_begin(fake_req)
+    let mctx_rl: MiddlewareContext = middleware_token_bucket(mctx0, rl, "198.51.100.1|/login")
+    assert mctx_rl.rejected
+    assert mctx_rl.reject_response.status_code == 429
+    # Flood 300 distinct attacker keys to verify bounded LRU eviction does not OOM or fail
+    var fk: Number = 0
+    while fk < 300:
+        let _d: RateLimitDecision = rate_limiter_allow(rl, "attacker-" + number_text(fk))
+        set fk = fk + 1
+    assert rate_limiter_destroy(rl)
+    say "3. Sharded LRU Rate Limiter PASS"
+
+    # 4. Safe CORS Builder (Reject wildcard + credentials, explicit allowlist match)
+    let wild_list: TextList = text_list()
+    list_push(wild_list, "*")
+    assert not result_is_ok(cors_policy_new(wild_list, true, 600))
+    let allowed_origins: TextList = text_list()
+    list_push(allowed_origins, "https://app.yazastudios.id")
+    let cors_pol: CorsPolicy = result_unwrap(cors_policy_new(allowed_origins, true, 3600))
+    let good_origin_raw: Bytes = bytes_from_text("OPTIONS /api/items HTTP/1.1\r\nOrigin: https://app.yazastudios.id\r\n\r\n")
+    let evil_origin_raw: Bytes = bytes_from_text("OPTIONS /api/items HTTP/1.1\r\nOrigin: https://evil.example\r\n\r\n")
+    let pre_ok: Text = bytes_to_text(cors_preflight_response(cors_pol, good_origin_raw, "r1", false))
+    assert text_find(pre_ok, "Access-Control-Allow-Origin: https://app.yazastudios.id") >= 0
+    assert text_find(pre_ok, "Access-Control-Allow-Credentials: true") >= 0
+    let pre_evil: Text = bytes_to_text(cors_preflight_response(cors_pol, evil_origin_raw, "r2", false))
+    assert text_find(pre_evil, "403 Forbidden") >= 0
+    say "4. Safe CORS Builder PASS"
+
+    # 5. Password Strength + JWT Alg Pinning + Webhook Replay Guard
+    assert not result_is_ok(password_validate_strength("short"))
+    assert not result_is_ok(password_validate_strength("aaaaaaaaaaaa"))
+    assert result_is_ok(password_validate_strength("Correct-Horse-Battery-99"))
+
+    let secret32: Text = "0123456789abcdef0123456789abcdef"
+    let now_s: Number = 1750000000
+    let tok: Text = jwt_create_hs256("alice", "yaza-auth", "api", "admin", now_s + 300, secret32)
+    assert not result_is_ok(jwt_verify_with_alg(tok, "none", "yaza-auth", "api", now_s, secret32))
+    assert not result_is_ok(jwt_verify_with_alg(tok, "RS256", "yaza-auth", "api", now_s, secret32))
+    assert result_is_ok(jwt_verify_with_alg(tok, "HS256", "yaza-auth", "api", now_s, secret32))
+
+    let wh_sig: Text = result_unwrap(webhook_sign(secret32, now_s, "evt-42", "order.paid", "{\"amt\":50}"))
+    assert result_is_ok(webhook_verify(secret32, number_text(now_s), wh_sig, "evt-42", "order.paid", "{\"amt\":50}", now_s + 120, 300))
+    assert not result_is_ok(webhook_verify(secret32, number_text(now_s), wh_sig, "evt-42", "order.paid", "{\"amt\":50}", now_s + 301, 300))
+    assert not result_is_ok(webhook_verify(secret32, number_text(now_s), wh_sig, "evt-42", "order.paid", "{\"amt\":99}", now_s + 10, 300))
+    say "5. Password + JWT Alg Pinning + Webhook Replay Guard PASS"
+
+    # 6. Strict Security Headers + Image SVG/HTML Polyglot Sniff Guard + Safe Redirect
+    let hdr_txt: Text = security_strict_headers_text(true)
+    assert text_find(hdr_txt, "Strict-Transport-Security:") >= 0
+    assert text_find(hdr_txt, "Cross-Origin-Opener-Policy: same-origin") >= 0
+    assert not result_is_ok(security_validate_image_upload("avatar.png", "image/png", bytes_from_text("<svg onload=alert(1)></svg>")))
+    assert not result_is_ok(security_validate_image_upload("evil.svg", "image/svg+xml", bytes_from_text("not really an image 123")))
+    # Check real PNG magic bytes deterministically via bytes helper
+    let png_magic: Bytes = result_unwrap(bytes_try_new_zeroed(16))
+    let _p0: Boolean = bytes_try_set(png_magic, 0, 137)
+    let _p1: Boolean = bytes_try_set(png_magic, 1, 80)
+    let _p2: Boolean = bytes_try_set(png_magic, 2, 78)
+    let _p3: Boolean = bytes_try_set(png_magic, 3, 71)
+    let _p4: Boolean = bytes_try_set(png_magic, 4, 13)
+    let _p5: Boolean = bytes_try_set(png_magic, 5, 10)
+    let _p6: Boolean = bytes_try_set(png_magic, 6, 26)
+    let _p7: Boolean = bytes_try_set(png_magic, 7, 10)
+    assert result_unwrap(security_validate_image_upload("avatar.png", "image/png", png_magic)) == "image/png"
+    assert not security_is_safe_relative_redirect("//evil.com/phish")
+    assert not security_is_safe_relative_redirect("https://evil.com")
+    assert security_is_safe_relative_redirect("/dashboard/orders?id=7")
+    say "6. Security Headers, Image Upload Sniff Guard & Open-Redirect PASS"
+
+    # 7. YazaBase Fail-Closed Bind Guard, Admin RBAC on /api/v1/sql & SCRAM-SHA-256 PG Wire
+    let yb_root: Text = temp_directory() + "/yaza_api_rbac_" + number_text(monotonic_ns())
+    assert directory_create(yb_root) == 0 or is_directory(yb_root)
+    let yb_rfd: Number = result_unwrap(root_open(yb_root))
+    let yb_sess: YazaDbSessionV1 = result_unwrap(init_open_test_db(yb_rfd, "rbacdb.ydb"))
+    var bad_net_cfg: ApiServiceConfig = yaza_api_default_service_config("rbacdb.ydb")
+    set bad_net_cfg.bind_host = "0.0.0.0"
+    let fail_bind: Result[YazaApiServeResultV1, Text] = yaza_api_serve_loop_config_session(yb_sess, yb_root, "rbacdb.ydb", bad_net_cfg, 1, "short", "primary")
+    assert not result_is_ok(fail_bind)
+
+    # Non-admin YWT token denied (403) on POST /api/v1/sql, admin token allowed (200)
+    let exp_s: Number = time_now_unix_ms() / 1000 + 3600
+    let reader_tok: Text = ywt_create_with_role("bob", "yazabase", "reader", exp_s, secret32)
+    let admin_tok: Text = ywt_create_with_role("alice", "yazabase", "admin", exp_s, secret32)
+    let st: YazaApiServerStateV1 = yaza_api_server_state_default("rbacdb.ydb")
+    let raw_sql_reader: Bytes = bytes_from_text("POST /api/v1/sql HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer " + reader_tok + "\r\nContent-Type: application/json\r\nContent-Length: 18\r\n\r\n{\"sql\":\"SELECT 1\"}")
+    let req_reader: HttpRequest = result_unwrap(http_parse_request(raw_sql_reader))
+    let r_reader: YazaApiSessionResponseV1 = result_unwrap(yaza_api_route_request_state(yb_sess, yb_root, "rbacdb.ydb", req_reader, secret32, st))
+    assert r_reader.response.status_code == 403
+
+    let sql_ok_json: Text = "{\"sql\":\"SELECT table_name FROM sys_tables;\"}"
+    let raw_sql_admin: Bytes = bytes_from_text("POST /api/v1/sql HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer " + admin_tok + "\r\nContent-Type: application/json\r\nContent-Length: " + number_text(bytes_length(bytes_from_text(sql_ok_json))) + "\r\n\r\n" + sql_ok_json)
+    let req_admin_res: Result[HttpRequest, Text] = http_parse_request(raw_sql_admin)
+    if not result_is_ok(req_admin_res):
+        say "req_admin_res err: " + result_unwrap_error(req_admin_res)
+    let req_admin: HttpRequest = result_unwrap(req_admin_res)
+    let r_admin_res: Result[YazaApiSessionResponseV1, Text] = yaza_api_route_request_state(r_reader.session, yb_root, "rbacdb.ydb", req_admin, secret32, st)
+    if not result_is_ok(r_admin_res):
+        say "r_admin_res err: " + result_unwrap_error(r_admin_res)
+    let r_admin: YazaApiSessionResponseV1 = result_unwrap(r_admin_res)
+    if r_admin.response.status_code != 200:
+        say "r_admin status=" + number_text(r_admin.response.status_code) + " body=" + bytes_to_text(r_admin.response.body)
+    assert r_admin.response.status_code == 200
+    let _ybc: Result[Boolean, Text] = yaza_db_session_close_v1(r_admin.session)
+    let _ybr: Result[Boolean, Text] = close(yb_rfd)
+    let _ybrm: Number = test_temp_directory_remove(yb_root)
+
+    # PG Wire fail-closed non-loopback guard + full SCRAM-SHA-256 handshake against YazaBase
+    let pg_trust_0000: YazaDbPgServerConfigV1 = YazaDbPgServerConfigV1("0.0.0.0", 19432, "trust", "admin", "", false, "app")
+    # Also verify SCRAM-SHA-256 E2E with client proof & server signature verification
+    let pg_port: Number = 19433
+    let pg_ls: Number = result_unwrap(tcp_listen("127.0.0.1", pg_port, 8))
+    let scram_pw: Text = "scram-secret-password-2026"
+    let srv_task: Task[Result[YazaDbSessionV1, Text]] = spawn mock_pg_scram_server(pg_ls, scram_pw)
+    let cli_conn: Number = result_unwrap(tcp_connect("127.0.0.1", pg_port, 3000))
+    let _w_start: Number = result_unwrap(tcp_write(cli_conn, result_unwrap(pg_encode_startup_msg("admin", "app")), 2000))
+    let f_sasl_res: Result[YazaDbPgTcpFrameV1, Text] = yaza_db_pg_client_read_frame_v1(cli_conn, 2000)
+    if not result_is_ok(f_sasl_res): say "f_sasl err: " + result_unwrap_error(f_sasl_res)
+    let f_sasl: YazaDbPgTcpFrameV1 = result_unwrap(f_sasl_res)
+    assert f_sasl.tag == 82
+    assert result_unwrap(yaza_db_pg_read_u32_be_v1(f_sasl.payload, 0)) == 10
+    let cf_obj: PgScramClientFirst = result_unwrap(pg_scram_client_first("admin"))
+    let _w_cf: Number = result_unwrap(tcp_write(cli_conn, result_unwrap(pg_encode_sasl_init("SCRAM-SHA-256", cf_obj.message)), 2000))
+    let f_cont_res: Result[YazaDbPgTcpFrameV1, Text] = yaza_db_pg_client_read_frame_v1(cli_conn, 2000)
+    if not result_is_ok(f_cont_res): say "f_cont err: " + result_unwrap_error(f_cont_res)
+    let f_cont: YazaDbPgTcpFrameV1 = result_unwrap(f_cont_res)
+    assert f_cont.tag == 82
+    assert result_unwrap(yaza_db_pg_read_u32_be_v1(f_cont.payload, 0)) == 11
+    let srv_first: Text = result_unwrap(bytes_try_to_text(bytes_slice(f_cont.payload, 4, bytes_length(f_cont.payload) - 4)))
+    let cf_fin: PgScramClientFinal = result_unwrap(pg_scram_client_final(cf_obj, scram_pw, srv_first))
+    let _w_fin: Number = result_unwrap(tcp_write(cli_conn, result_unwrap(pg_encode_sasl_resp(cf_fin.message)), 2000))
+    let f_sfin_res: Result[YazaDbPgTcpFrameV1, Text] = yaza_db_pg_client_read_frame_v1(cli_conn, 2000)
+    if not result_is_ok(f_sfin_res): say "f_sfin err: " + result_unwrap_error(f_sfin_res)
+    let f_sfin: YazaDbPgTcpFrameV1 = result_unwrap(f_sfin_res)
+    assert f_sfin.tag == 82
+    assert result_unwrap(yaza_db_pg_read_u32_be_v1(f_sfin.payload, 0)) == 12
+    let srv_final: Text = result_unwrap(bytes_try_to_text(bytes_slice(f_sfin.payload, 4, bytes_length(f_sfin.payload) - 4)))
+    assert result_unwrap(pg_scram_verify_server_final(cf_fin, srv_final))
+    let f_ok_res: Result[YazaDbPgTcpFrameV1, Text] = yaza_db_pg_client_read_frame_v1(cli_conn, 2000)
+    if not result_is_ok(f_ok_res): say "f_ok err: " + result_unwrap_error(f_ok_res)
+    let f_ok: YazaDbPgTcpFrameV1 = result_unwrap(f_ok_res)
+    assert f_ok.tag == 82
+    assert result_unwrap(yaza_db_pg_read_u32_be_v1(f_ok.payload, 0)) == 0
+    let _w_term: Number = result_unwrap(tcp_write(cli_conn, result_unwrap(yaza_db_pg_backend_frame_v1(88, bytes_empty())), 2000))
+    let _c_cli: Result[Boolean, Text] = tcp_close(cli_conn)
+    let srv_done: Result[YazaDbSessionV1, Text] = await srv_task
+    assert result_is_ok(srv_done)
+    let _cl_pgl: Result[Boolean, Text] = tcp_close(pg_ls)
+    # Fail closed test for 0.0.0.0 with trust
+    let root2: Text = temp_directory() + "/yaza_pg_guard_" + number_text(monotonic_ns())
+    assert directory_create(root2) == 0 or is_directory(root2)
+    let r2fd: Number = result_unwrap(root_open(root2))
+    let s2: YazaDbSessionV1 = result_unwrap(init_open_test_db(r2fd, "app2.ydb"))
+    assert not result_is_ok(yaza_db_pg_server_serve_v1(s2, pg_trust_0000, 1))
+    let _cs2: Result[Boolean, Text] = yaza_db_session_close_v1(s2)
+    let _cr2: Result[Boolean, Text] = close(r2fd)
+    let _rm2: Number = test_temp_directory_remove(root2)
+    say "7. YazaBase Fail-Closed Bind, SQL Admin RBAC & PG SCRAM-SHA-256 PASS"
+
+    say "ALL APPSEC v1.3.1 TESTS PASSED"
