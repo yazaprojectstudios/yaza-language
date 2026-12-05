@@ -4,6 +4,17 @@ All notable changes to the **YAZA Programming Language**, **YazaBase SQL Engine*
 
 ---
 
+## [v1.3.3] — 2026-12-05
+
+### Native Batch List Literals (`10.65M scopes/s`), Expanded SQLi SAST, Parser Hardening & Live Fullstack DAST
+- **Single-Allocation Batch List Literals (`compiler/core_yir.yz`, `compiler/core_llvm.yz`, `runtime/src/yaza_runtime_v1.c`, `runtime/include/yaza_runtime_v1.h`):** Kept `list_literal` (`<= 128` elements) inline in YIR, collected function/thunk-scoped `%yaza.litbuf.*` stack buffers evaluated after all child SSA values, and lowered directly to single-allocation `yaza_list_v1_create_from_buffer_typed` / `yaza_list_v1_try_create_from_buffer_typed` plus resolved TLS context borrows (`yaza_list_v1_end_resolved`), cutting the `200,000`-Scope Soak from `40.69 ms` (`4.92M scopes/s`) down to **`18.77 ms` (`10.65M scopes/s`)** at `5.95 MB` RSS (**2.44× faster than Node.js `v26.0.0`**) and fixing `fallible_list_try_get` scratch collection.
+- **HTTP Header Whitespace Hardening (`std/http.yz`):** Tightened `http_parse_request_internal` to reject internal spaces and tabs inside header field names (`X Bad: 1`).
+- **Expanded Multi-Line SQLi SAST (`compiler/llvm_cli.yz`):** Extended `YZA-SEC-004` in `yaza audit --security` across `pg_query`, `yazabase_*`, `mysql_query`, `mssql_query`, and `yaza_db_execute_*` with per-function cross-line variable taint tracking (`+` / `{...}` string concatenation & interpolation).
+- **1,984-Case Adversarial Fuzzing & Live `--fullstack` DAST (`tests/audit/security_fuzz_corpus_smoke.yz`, `scripts/validate-security-adversarial.sh`):** Verified HTTP/1.1 smuggling (`CL+TE`, bare LF/CR, header whitespace, NUL bytes), Multipart SVG/HTML polyglots, XSS view helpers, static traversal, and PG Wire decoding under both `--release` and `ASan+UBSan`, plus a live multi-reactor `--fullstack` DAST probing SQLi auth bypass (`401`), stored SQLi/XSS payloads, CSRF (`403`), rate limit (`429`), raw traversal, and CL+TE smuggling.
+- **Complete `v1.3.3` Re-Benchmarks:** Freshly re-executed the entire ecosystem benchmark suite on `YAZA LLVM 1.3.3` (`yazabase 1.3.3`).
+
+---
+
 ## [v1.3.2] — 2026-12-05
 
 ### Fullstack MVC YazaBase Session Pool, Credential Ring Cache & Scoped Read Optimization
