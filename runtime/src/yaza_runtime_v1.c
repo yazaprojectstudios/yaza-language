@@ -9997,9 +9997,10 @@ int64_t yaza_rt_v1_rate_limit_allow(int64_t handle_val, const YazaTextV1 *key, i
         if (ret < 0) ret = 0;
     } else {
         double deficit = (double)cost - target->tokens;
-        int64_t wait_ms = (int64_t)ceil((deficit * 1000.0) / (double)lim->refill_per_sec);
+        double wait_ms_d = (deficit * 1000.0) / (double)lim->refill_per_sec;
+        int64_t wait_ms = (wait_ms_d >= 86400000.0) ? 86400000LL : (int64_t)wait_ms_d;
+        if ((double)wait_ms < wait_ms_d && wait_ms < 86400000LL) wait_ms++;
         if (wait_ms < 1) wait_ms = 1;
-        if (wait_ms > 86400000LL) wait_ms = 86400000LL;
         ret = -wait_ms;
     }
     pthread_mutex_unlock(&sh->lock);
