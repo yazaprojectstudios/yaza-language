@@ -11010,6 +11010,266 @@ void yaza_rt_v1_web_format_wire(
     out_bytes->length = (uint64_t)pos;
 }
 
+static int yaza_rt_v1_swar_has_non_ascii_or_nul(uint64_t w) {
+    uint64_t has_hi = w & 0x8080808080808080ULL;
+    uint64_t has_nul = (w - 0x0101010101010101ULL) & ~w & 0x8080808080808080ULL;
+    return (has_hi | has_nul) != 0ULL;
+}
+
+int32_t yaza_rt_v1_html_escape_strict(const YazaTextV1 *raw, uint64_t *out_text_bits, char **out_error) {
+    if (out_error) *out_error = NULL;
+    if (out_text_bits) *out_text_bits = 0ULL;
+    yaza_text_v1_require(raw, "rt_html_escape_strict");
+    const unsigned char *data = raw->data;
+    const size_t len = (size_t)raw->length;
+    if (len > 65536U) {
+        if (out_error) *out_error = (char *)"html: input exceeds the 64 KiB per-chunk limit";
+        return 0;
+    }
+    size_t i = 0;
+    while (i + 8U <= len) {
+        uint64_t w = 0;
+        memcpy(&w, data + i, 8U);
+        if (yaza_rt_v1_swar_has_non_ascii_or_nul(w) || yaza_rt_v1_swar_has_html_special(w)) break;
+        i += 8U;
+    }
+    while (i < len) {
+        unsigned char c = data[i];
+        if (c == 0U || c > 127U || c == '&' || c == '<' || c == '>' || c == '"' || c == '\'') break;
+        i++;
+    }
+    if (i == len) {
+        if (out_text_bits) *out_text_bits = (uint64_t)(uintptr_t)raw;
+        return 1;
+    }
+    int need_utf8_check = 0;
+    for (size_t k = i; k < len; k++) {
+        unsigned char c = data[k];
+        if (c == 0U) {
+            if (out_error) *out_error = (char *)"html: input is not valid non-NUL UTF-8";
+            return 0;
+        }
+        if (c > 127U) need_utf8_check = 1;
+    }
+    if (need_utf8_check && !yaza_bytes_v1_is_valid_text(data, (uint64_t)len)) {
+        if (out_error) *out_error = (char *)"html: input is not valid non-NUL UTF-8";
+        return 0;
+    }
+    YazaTextV1 *escaped = yaza_rt_v1_html_escape_fast(raw);
+    if (escaped->length > 393216ULL) {
+        if (out_error) *out_error = (char *)"html: escaped output exceeds the 384 KiB per-chunk limit";
+        return 0;
+    }
+    if (out_text_bits) *out_text_bits = (uint64_t)(uintptr_t)escaped;
+    return 1;
+}
+
+typedef struct YazaTextBufV1 {
+    YazaTextV1 *hdr;
+    unsigned char *data;
+    size_t len;
+    size_t cap;
+} YazaTextBufV1;
+
+static void yaza_rt_v1_tbuf_ensure(YazaTextBufV1 *b, size_t extra) {
+    if (b->len + extra <= b->cap) return;
+    size_t new_cap = b->cap > 0U ? b->cap * 2U : 256U;
+    while (new_cap < b->len + extra) {
+        if (new_cap > 33554432U) { new_cap = b->len + extra; break; }
+        new_cap *= 2U;
+    }
+    YazaTextV1 *nhdr = (YazaTextV1 *)yaza_rt_v1_alloc((uint64_t)sizeof(YazaTextV1) + (uint64_t)new_cap + 1ULL);
+    unsigned char *nd = (unsigned char *)(nhdr + 1);
+    if (b->len > 0U) memcpy(nd, b->data, b->len);
+    b->hdr = nhdr;
+    b->data = nd;
+    b->cap = new_cap;
+}
+
+int64_t yaza_rt_v1_tbuf_new(int64_t cap_hint) {
+    size_t cap = (cap_hint < 64) ? 64U : ((cap_hint > 16777216) ? 16777216U : (size_t)cap_hint);
+    YazaTextBufV1 *b = (YazaTextBufV1 *)yaza_rt_v1_alloc((uint64_t)sizeof(YazaTextBufV1));
+    YazaTextV1 *hdr = (YazaTextV1 *)yaza_rt_v1_alloc((uint64_t)sizeof(YazaTextV1) + (uint64_t)cap + 1ULL);
+    b->hdr = hdr;
+    b->data = (unsigned char *)(hdr + 1);
+    b->len = 0U;
+    b->cap = cap;
+    return (int64_t)(uintptr_t)b;
+}
+
+int64_t yaza_rt_v1_tbuf_push(int64_t handle, const YazaTextV1 *text) {
+    if (handle == 0) return 0;
+    yaza_text_v1_require(text, "rt_tbuf_push");
+    YazaTextBufV1 *b = (YazaTextBufV1 *)(uintptr_t)(uint64_t)handle;
+    size_t tlen = (size_t)text->length;
+    if (tlen > 0U) {
+        yaza_rt_v1_tbuf_ensure(b, tlen);
+        memcpy(b->data + b->len, text->data, tlen);
+        b->len += tlen;
+    }
+    return (int64_t)b->len;
+}
+
+int64_t yaza_rt_v1_tbuf_push_num(int64_t handle, int64_t val) {
+    if (handle == 0) return 0;
+    YazaTextBufV1 *b = (YazaTextBufV1 *)(uintptr_t)(uint64_t)handle;
+    char tmp[32];
+    size_t pos = 0U;
+    uint64_t mag = 0ULL;
+    if (val < 0) {
+        tmp[pos++] = '-';
+        mag = (uint64_t)(-(val + 1)) + 1ULL;
+    } else {
+        mag = (uint64_t)val;
+    }
+    pos += yaza_rt_v1_u64_to_ascii(mag, tmp + pos);
+    yaza_rt_v1_tbuf_ensure(b, pos);
+    memcpy(b->data + b->len, tmp, pos);
+    b->len += pos;
+    return (int64_t)b->len;
+}
+
+int64_t yaza_rt_v1_tbuf_push_json(int64_t handle, const YazaTextV1 *raw) {
+    if (handle == 0) return 0;
+    yaza_text_v1_require(raw, "rt_tbuf_push_json");
+    YazaTextBufV1 *b = (YazaTextBufV1 *)(uintptr_t)(uint64_t)handle;
+    const unsigned char *data = raw->data;
+    const size_t len = (size_t)raw->length;
+    if (len == 0U) return (int64_t)b->len;
+    size_t i = 0;
+    while (i + 8U <= len) {
+        uint64_t w = 0;
+        memcpy(&w, data + i, 8U);
+        if (yaza_rt_v1_swar_has_json_special(w)) break;
+        i += 8U;
+    }
+    while (i < len) {
+        unsigned char c = data[i];
+        if (c < 32U || c == '"' || c == '\\') break;
+        i++;
+    }
+    if (i == len) {
+        yaza_rt_v1_tbuf_ensure(b, len);
+        memcpy(b->data + b->len, data, len);
+        b->len += len;
+        return (int64_t)b->len;
+    }
+    yaza_rt_v1_tbuf_ensure(b, len * 6U);
+    if (i > 0U) {
+        memcpy(b->data + b->len, data, i);
+        b->len += i;
+    }
+    static const char hex[] = "0123456789abcdef";
+    size_t seg = i;
+    for (size_t k = i; k < len; k++) {
+        unsigned char c = data[k];
+        const char *rep = NULL;
+        size_t rlen = 2U;
+        char ubuf[7];
+        if (c == '"') rep = "\\\"";
+        else if (c == '\\') rep = "\\\\";
+        else if (c == '\n') rep = "\\n";
+        else if (c == '\r') rep = "\\r";
+        else if (c == '\t') rep = "\\t";
+        else if (c < 32U) {
+            ubuf[0] = '\\'; ubuf[1] = 'u'; ubuf[2] = '0'; ubuf[3] = '0';
+            ubuf[4] = hex[(c >> 4) & 0x0F];
+            ubuf[5] = hex[c & 0x0F];
+            rep = ubuf;
+            rlen = 6U;
+        }
+        if (rep != NULL) {
+            if (k > seg) {
+                memcpy(b->data + b->len, data + seg, k - seg);
+                b->len += (k - seg);
+            }
+            memcpy(b->data + b->len, rep, rlen);
+            b->len += rlen;
+            seg = k + 1U;
+        }
+    }
+    if (len > seg) {
+        memcpy(b->data + b->len, data + seg, len - seg);
+        b->len += (len - seg);
+    }
+    return (int64_t)b->len;
+}
+
+int64_t yaza_rt_v1_tbuf_push_html(int64_t handle, const YazaTextV1 *raw) {
+    if (handle == 0) return 0;
+    yaza_text_v1_require(raw, "rt_tbuf_push_html");
+    YazaTextBufV1 *b = (YazaTextBufV1 *)(uintptr_t)(uint64_t)handle;
+    const unsigned char *data = raw->data;
+    const size_t len = (size_t)raw->length;
+    if (len == 0U) return (int64_t)b->len;
+    size_t i = 0;
+    while (i + 8U <= len) {
+        uint64_t w = 0;
+        memcpy(&w, data + i, 8U);
+        if (yaza_rt_v1_swar_has_non_ascii_or_nul(w) || yaza_rt_v1_swar_has_html_special(w)) break;
+        i += 8U;
+    }
+    while (i < len) {
+        unsigned char c = data[i];
+        if (c == 0U || c > 127U || c == '&' || c == '<' || c == '>' || c == '"' || c == '\'') break;
+        i++;
+    }
+    if (i == len) {
+        yaza_rt_v1_tbuf_ensure(b, len);
+        memcpy(b->data + b->len, data, len);
+        b->len += len;
+        return (int64_t)b->len;
+    }
+    int need_utf8_check = 0;
+    for (size_t k = i; k < len; k++) {
+        unsigned char c = data[k];
+        if (c == 0U) return (int64_t)b->len;
+        if (c > 127U) need_utf8_check = 1;
+    }
+    if (need_utf8_check && !yaza_bytes_v1_is_valid_text(data, (uint64_t)len)) {
+        return (int64_t)b->len;
+    }
+    yaza_rt_v1_tbuf_ensure(b, len * 6U);
+    if (i > 0U) {
+        memcpy(b->data + b->len, data, i);
+        b->len += i;
+    }
+    size_t seg = i;
+    for (size_t k = i; k < len; k++) {
+        unsigned char c = data[k];
+        const char *rep = NULL;
+        size_t rlen = 0U;
+        if (c == '&') { rep = "&amp;"; rlen = 5U; }
+        else if (c == '<') { rep = "&lt;"; rlen = 4U; }
+        else if (c == '>') { rep = "&gt;"; rlen = 4U; }
+        else if (c == '"') { rep = "&quot;"; rlen = 6U; }
+        else if (c == '\'') { rep = "&#39;"; rlen = 5U; }
+        if (rep != NULL) {
+            if (k > seg) {
+                memcpy(b->data + b->len, data + seg, k - seg);
+                b->len += (k - seg);
+            }
+            memcpy(b->data + b->len, rep, rlen);
+            b->len += rlen;
+            seg = k + 1U;
+        }
+    }
+    if (len > seg) {
+        memcpy(b->data + b->len, data + seg, len - seg);
+        b->len += (len - seg);
+    }
+    return (int64_t)b->len;
+}
+
+YazaTextV1 *yaza_rt_v1_tbuf_finish(int64_t handle) {
+    if (handle == 0) return yaza_rt_v1_text_from_cstr("");
+    YazaTextBufV1 *b = (YazaTextBufV1 *)(uintptr_t)(uint64_t)handle;
+    b->data[b->len] = '\0';
+    b->hdr->data = b->data;
+    b->hdr->length = (uint64_t)b->len;
+    return b->hdr;
+}
+
 #include "yaza_reactor_v1.inc"
 #include "yaza_transport_curl_v1.inc"
 #include "yaza_security_login_v1.inc"

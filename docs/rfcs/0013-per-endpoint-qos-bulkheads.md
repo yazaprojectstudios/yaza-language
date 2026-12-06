@@ -109,14 +109,26 @@ arena_scope eff_req_budget:
 ```
 Because only scalar `Number` values cross into `arena_scope`, zero allocations escape into outer worker state and `O(1)` rewind reclaims all request/render buffers at scope exit.
 
+### 3.3 `direct_per_core` Execution Mode & Blocking I/O Guardrails
+
+By default, YAZA runs `event_loop = "async_edge_triggered"` (separated I/O reactor threads + worker pool) with `execution_mode = "worker_pool"` so blocking SQL queries, YazaBase `fsync` commits, outbound HTTP calls, and disk uploads cannot stall unrelated keep-alive sockets.
+
+For sub-millisecond **non-blocking / in-memory** workloads (probes, JSON transforms, cached `StaticAssetCache` SSR), YAZA supports `direct_per_core`:
+- **Per-Profile Declaration:** `[api.profiles.*]` accepts `execution_mode = "worker_pool"` (default when `event_loop = "async_edge_triggered"`) or `execution_mode = "direct_per_core"`.
+- **Reactor Inline Execution Guardrail:** When `[api.resources].event_loop = "direct_per_core"` is active, each worker drives a dedicated reactor loop directly with zero lock/context-switch overhead and round-robin `accept_rr` connection balancing (`runtime/src/yaza_reactor_v1.inc`). Consequently, **handlers MUST be strictly non-blocking**: any blocking YazaBase `fsync`, heavy SQL query, slow disk read, or outbound HTTP call stalls all keep-alive sockets on that loop.
+- **Fail-Closed Config Validation (`std/config/api_config.yz`):**
+  1. `event_loop` only accepts `"async_edge_triggered"` or `"direct_per_core"`.
+  2. When `event_loop = "direct_per_core"`, any `[api.profiles.*]` declaring `execution_mode = "worker_pool"` or any blocking external database configuration (`postgresql`, `mysql`, `mssql`, or `database.url != ""`) is rejected at config load.
+  3. **Template Defaults:** `--fullstack`, `--microservice`, and `--api` keep safe `event_loop = "async_edge_triggered"`, while `--minimal-api` and `--web` (stateless/in-memory SSR defaults) enable `event_loop = "direct_per_core"`.
+
 ---
 
 ## 4. Starter Template Bounds
 
-| Template | Default Endpoint Profile | Routed Profiles | Worst-Case Bound vs `512 MiB` Cap |
-|---|---|---|---|
-| `minimal-api` | `standard` (`4 MiB`) | `probe` (`0B` body) | `128 MiB` (`PASS`, 0 warnings) |
-| `web` | `web_ssr` (`8 MiB`) | `probe`, `static_asset` (`2 MiB`) | `256 MiB` (`PASS`, 0 warnings) |
-| `microservice` | `standard` (`4 MiB`) | `probe`, `orders_write` (`16 MiB`, cap `16`) | `320 MiB` (`PASS`, 0 warnings) |
+| Template | Default Event Loop | Default Endpoint Profile | Routed Profiles | Worst-Case Bound vs `512 MiB` Cap |
+|---|---|---|---|---|
+| `minimal-api` | `direct_per_core` | `standard` (`4 MiB`) | `probe` (`0B` body) | `128 MiB` (`PASS`, 0 warnings) |
+| `web` | `direct_per_core` | `web_ssr` (`8 MiB`) | `probe`, `static_asset` (`2 MiB`) | `256 MiB` (`PASS`, 0 warnings) |
+| `microservice` | `async_edge_triggered` | `standard` (`4 MiB`) | `probe`, `orders_write` (`16 MiB`, cap `16`) | `320 MiB` (`PASS`, 0 warnings) |
 | `api` | `standard` (`4 MiB`) | `probe`, `heavy_upload` (`64 MiB`, cap `6`, group `4`) | `488 MiB` (`PASS`, 0 warnings) |
 | `fullstack` | `standard` (`8 MiB`) | `probe`, `static_asset`, `heavy_upload` (`64 MiB`, cap `4`) | `480 MiB` (`PASS`, 0 warnings) |
