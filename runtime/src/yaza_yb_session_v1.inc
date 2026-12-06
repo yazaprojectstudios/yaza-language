@@ -689,8 +689,28 @@ static YazaTextV1 *yaza_yb_session_query_impl_v1(
     void *typed_params,
     int include_types
 ) {
-    (void)binary_path; (void)db_dir; (void)db_name; (void)sql; (void)typed_params;
+    (void)binary_path; (void)db_dir; (void)db_name; (void)sql; (void)typed_params; (void)include_types;
     return yaza_yb_prefixed_text_v1("UNAVAIL:", (const unsigned char *)"unavailable", 11);
+}
+
+YazaTextV1 *yaza_rt_v1_yb_session_query(
+    const YazaTextV1 *binary_path,
+    const YazaTextV1 *db_dir,
+    const YazaTextV1 *db_name,
+    const YazaTextV1 *sql,
+    void *typed_params
+) {
+    return yaza_yb_session_query_impl_v1(binary_path, db_dir, db_name, sql, typed_params, 0);
+}
+
+YazaTextV1 *yaza_rt_v1_yb_session_query_typed(
+    const YazaTextV1 *binary_path,
+    const YazaTextV1 *db_dir,
+    const YazaTextV1 *db_name,
+    const YazaTextV1 *sql,
+    void *typed_params
+) {
+    return yaza_yb_session_query_impl_v1(binary_path, db_dir, db_name, sql, typed_params, 1);
 }
 
 int32_t yaza_rt_v1_yb_session_close(const YazaTextV1 *db_dir, const YazaTextV1 *db_name) {

@@ -41,7 +41,10 @@ fi
 ARGON2_CFLAGS=""
 ARGON2_LDFLAGS=""
 if [ -n "$ARGON2_ROOT" ] && [ -f "$ARGON2_ROOT/include/argon2.h" ]; then
-  if [ -f "$ARGON2_ROOT/lib/libargon2.a" ]; then
+  if [ "$HOST_OS" = Linux ] && { [ -f "$ARGON2_ROOT/lib/x86_64-linux-gnu/libargon2.so" ] || [ -f "$ARGON2_ROOT/lib/aarch64-linux-gnu/libargon2.so" ] || [ -f "$ARGON2_ROOT/lib/libargon2.so" ]; }; then
+    ARGON2_CFLAGS="-DYAZA_RT_V1_WITH_ARGON2=1 -I$ARGON2_ROOT/include"
+    ARGON2_LDFLAGS="-largon2"
+  elif [ -f "$ARGON2_ROOT/lib/libargon2.a" ]; then
     ARGON2_CFLAGS="-DYAZA_RT_V1_WITH_ARGON2=1 -I$ARGON2_ROOT/include"
     ARGON2_LDFLAGS="$ARGON2_ROOT/lib/libargon2.a"
   elif [ -f "$ARGON2_ROOT/lib/x86_64-linux-gnu/libargon2.a" ]; then
