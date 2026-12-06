@@ -62,7 +62,7 @@ final class YazaBase
      * (e.g. [42, "Alice"] or ["bigint:42", "text:Alice"]).
      *
      * @param list<mixed> $params
-     * @return list<array<string, string|null>>
+     * @return list<array<string, int|float|bool|string|null>>
      */
     public function query(string $sql, array $params = []): array
     {

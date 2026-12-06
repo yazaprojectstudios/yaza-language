@@ -432,12 +432,13 @@ static int yaza_yb_text_is_cstr_safe_v1(const YazaTextV1 *t, size_t max_len) {
     return 1;
 }
 
-YazaTextV1 *yaza_rt_v1_yb_session_query(
+static YazaTextV1 *yaza_yb_session_query_impl_v1(
     const YazaTextV1 *binary_path,
     const YazaTextV1 *db_dir,
     const YazaTextV1 *db_name,
     const YazaTextV1 *sql,
-    void *typed_params
+    void *typed_params,
+    int include_types
 ) {
     if (!yaza_yb_text_is_cstr_safe_v1(binary_path, 4096) || binary_path->length == 0 ||
         !yaza_yb_text_is_cstr_safe_v1(db_dir, 4096) || db_dir->length == 0 ||
@@ -505,16 +506,17 @@ YazaTextV1 *yaza_rt_v1_yb_session_query(
     for (int attempt = 0; attempt < 2; attempt++) {
         YazaYbBufV1 err_buf = {0};
         YazaYbBufV1 out_buf = {0};
+        YazaYbBufV1 meta_buf = {0};
         if (slot->pid <= 0) {
             if (!yaza_yb_slot_spawn_v1(slot, &err_buf)) {
                 final_text = yaza_yb_prefixed_text_v1("ERR:", err_buf.data, err_buf.len);
-                free(err_buf.data); free(out_buf.data);
+                free(err_buf.data); free(out_buf.data); free(meta_buf.data);
                 break;
             }
         }
         if (!yaza_yb_write_all_v1(slot->to_child_fd, req.data, req.len)) {
             yaza_yb_slot_close_child_v1(slot, 0);
-            free(err_buf.data); free(out_buf.data);
+            free(err_buf.data); free(out_buf.data); free(meta_buf.data);
             continue;
         }
         YazaYbBufV1 line = {0};
@@ -554,6 +556,9 @@ YazaTextV1 *yaza_rt_v1_yb_session_query(
             } else if (line.len >= 4 && memcmp(line.data, "ERR|", 4) == 0) {
                 got_err = 1;
                 (void)yaza_yb_b64_decode_append_v1(&err_buf, (const char *)(line.data + 4), line.len - 4U);
+            } else if (include_types && is_query && line.len >= 2 && memcmp(line.data, "M|", 2) == 0) {
+                meta_buf.len = 0;
+                (void)yaza_yb_b64_decode_append_v1(&meta_buf, (const char *)(line.data + 2), line.len - 2U);
             } else if (is_query && line.len >= 2 && (memcmp(line.data, "H|", 2) == 0 || memcmp(line.data, "R|", 2) == 0)) {
                 (void)yaza_yb_b64_decode_append_v1(&out_buf, (const char *)(line.data + 2), line.len - 2U);
                 (void)yaza_yb_buf_append_v1(&out_buf, "\r\n", 2);
@@ -565,7 +570,7 @@ YazaTextV1 *yaza_rt_v1_yb_session_query(
         free(line.data);
         if (io_fail || !saw_end) {
             yaza_yb_slot_close_child_v1(slot, 0);
-            free(err_buf.data); free(out_buf.data);
+            free(err_buf.data); free(out_buf.data); free(meta_buf.data);
             if (attempt == 0) continue;
             final_text = yaza_yb_prefixed_text_v1("UNAVAIL:", (const unsigned char *)"session pipe closed", 19);
             break;
@@ -575,6 +580,14 @@ YazaTextV1 *yaza_rt_v1_yb_session_query(
         }
         if (got_err) {
             final_text = yaza_yb_prefixed_text_v1("ERR:", err_buf.data, err_buf.len);
+        } else if (got_ok && include_types && is_query && meta_buf.len > 0) {
+            YazaYbBufV1 combined = {0};
+            if (yaza_yb_buf_append_v1(&combined, meta_buf.data, meta_buf.len) &&
+                yaza_yb_buf_append_v1(&combined, "\n", 1) &&
+                yaza_yb_buf_append_v1(&combined, out_buf.data ? (const void *)out_buf.data : "", out_buf.len)) {
+                final_text = yaza_yb_prefixed_text_v1("OKT:", combined.data, combined.len);
+            }
+            free(combined.data);
         } else if (got_ok) {
             final_text = yaza_yb_prefixed_text_v1("OK:", out_buf.data, out_buf.len);
         } else {
@@ -582,6 +595,7 @@ YazaTextV1 *yaza_rt_v1_yb_session_query(
         }
         free(err_buf.data);
         free(out_buf.data);
+        free(meta_buf.data);
         break;
     }
     pthread_mutex_unlock(&slot->io_lock);
@@ -590,6 +604,26 @@ YazaTextV1 *yaza_rt_v1_yb_session_query(
         return yaza_yb_prefixed_text_v1("UNAVAIL:", (const unsigned char *)"allocation failed", 17);
     }
     return final_text;
+}
+
+YazaTextV1 *yaza_rt_v1_yb_session_query(
+    const YazaTextV1 *binary_path,
+    const YazaTextV1 *db_dir,
+    const YazaTextV1 *db_name,
+    const YazaTextV1 *sql,
+    void *typed_params
+) {
+    return yaza_yb_session_query_impl_v1(binary_path, db_dir, db_name, sql, typed_params, 0);
+}
+
+YazaTextV1 *yaza_rt_v1_yb_session_query_typed(
+    const YazaTextV1 *binary_path,
+    const YazaTextV1 *db_dir,
+    const YazaTextV1 *db_name,
+    const YazaTextV1 *sql,
+    void *typed_params
+) {
+    return yaza_yb_session_query_impl_v1(binary_path, db_dir, db_name, sql, typed_params, 1);
 }
 
 int32_t yaza_rt_v1_yb_session_close(const YazaTextV1 *db_dir, const YazaTextV1 *db_name) {
@@ -647,12 +681,13 @@ void yaza_rt_v1_yb_sessions_shutdown(void) {
 
 #else
 
-YazaTextV1 *yaza_rt_v1_yb_session_query(
+static YazaTextV1 *yaza_yb_session_query_impl_v1(
     const YazaTextV1 *binary_path,
     const YazaTextV1 *db_dir,
     const YazaTextV1 *db_name,
     const YazaTextV1 *sql,
-    void *typed_params
+    void *typed_params,
+    int include_types
 ) {
     (void)binary_path; (void)db_dir; (void)db_name; (void)sql; (void)typed_params;
     return yaza_yb_prefixed_text_v1("UNAVAIL:", (const unsigned char *)"unavailable", 11);

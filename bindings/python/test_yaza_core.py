@@ -65,7 +65,12 @@ def test_core_primitives():
         db.execute("INSERT INTO items VALUES (?, ?);", [1, "https://fastapi.yaza:9000/ok"])
         rows = db.execute("SELECT * FROM items WHERE id = ?;", [1])
         assert len(rows) == 1
+        assert rows[0]["id"] == 1 and type(rows[0]["id"]) is int
         assert rows[0]["title"] == "https://fastapi.yaza:9000/ok"
+        db.execute("CREATE TABLE metrics (id integer primary key, ratio double, active boolean, note text);")
+        db.execute("INSERT INTO metrics VALUES (?, ?, ?, ?);", [5, 1.75, True, None])
+        m = db.execute("SELECT * FROM metrics WHERE id = ?;", [5])
+        assert m[0]["id"] == 5 and type(m[0]["ratio"]) is float and m[0]["active"] is True and m[0]["note"] is None
 
     print(f"Python yaza_core tests passed! (core={YazaSecurity.version()}, argon2={YazaSecurity.has_argon2()})")
 

@@ -346,6 +346,7 @@ int32_t yaza_rt_v1_rate_limit_destroy(int64_t handle);
 int32_t yaza_rt_v1_yb_cred_cache_check(const YazaTextV1 *key);
 int32_t yaza_rt_v1_yb_cred_cache_put(const YazaTextV1 *key);
 YazaTextV1 *yaza_rt_v1_yb_session_query(const YazaTextV1 *binary_path, const YazaTextV1 *db_dir, const YazaTextV1 *db_name, const YazaTextV1 *sql, void *typed_params);
+YazaTextV1 *yaza_rt_v1_yb_session_query_typed(const YazaTextV1 *binary_path, const YazaTextV1 *db_dir, const YazaTextV1 *db_name, const YazaTextV1 *sql, void *typed_params);
 int32_t yaza_rt_v1_yb_session_close(const YazaTextV1 *db_dir, const YazaTextV1 *db_name);
 void yaza_rt_v1_yb_sessions_shutdown(void);
 /* POSIX thread primitive: spawn returns 0 on success or a pthread error code.

@@ -381,9 +381,11 @@ typedef struct YazaCoreJwtInspection {
     int alg_is_hs256;
     int has_crit;
     int has_exp;
-    int64_t exp_val;
+    double exp_val;
     int has_nbf;
-    int64_t nbf_val;
+    double nbf_val;
+    int has_iat;
+    double iat_val;
     int invalid_time_type;
 } YazaCoreJwtInspection;
 
@@ -420,7 +422,8 @@ static void yaza_core_inspect_json_object(const char *json, size_t len, YazaCore
         } else if (klen == 4 && memcmp(kdata, "crit", 4) == 0) {
             out->has_crit = 1;
         } else if ((klen == 3 && memcmp(kdata, "exp", 3) == 0) ||
-                   (klen == 3 && memcmp(kdata, "nbf", 3) == 0)) {
+                   (klen == 3 && memcmp(kdata, "nbf", 3) == 0) ||
+                   (klen == 3 && memcmp(kdata, "iat", 3) == 0)) {
             if (vlen == 0 || vlen > 32U) {
                 out->invalid_time_type = 1;
                 return;
@@ -436,13 +439,15 @@ static void yaza_core_inspect_json_object(const char *json, size_t len, YazaCore
                 out->invalid_time_type = 1;
                 return;
             }
-            int64_t val = (int64_t)dval;
             if (memcmp(kdata, "exp", 3) == 0) {
                 out->has_exp = 1;
-                out->exp_val = val;
-            } else {
+                out->exp_val = dval;
+            } else if (memcmp(kdata, "nbf", 3) == 0) {
                 out->has_nbf = 1;
-                out->nbf_val = val;
+                out->nbf_val = dval;
+            } else {
+                out->has_iat = 1;
+                out->iat_val = dval;
             }
         }
         p = yaza_core_json_skip_ws(v_end, end);
@@ -561,11 +566,17 @@ int32_t yaza_core_v1_jwt_verify_hs256(const char *token, size_t token_len,
         free(pay_dec.data);
         return YAZA_CORE_ERR_SECURITY;
     }
-    if (pay_info.has_exp && now_epoch_sec > pay_info.exp_val + clock_skew_sec) {
+    double now_d = (double)now_epoch_sec;
+    double skew_d = (double)clock_skew_sec;
+    if (pay_info.has_exp && now_d > pay_info.exp_val + skew_d) {
         free(pay_dec.data);
         return YAZA_CORE_ERR_SECURITY;
     }
-    if (pay_info.has_nbf && now_epoch_sec + clock_skew_sec < pay_info.nbf_val) {
+    if (pay_info.has_nbf && now_d + skew_d < pay_info.nbf_val) {
+        free(pay_dec.data);
+        return YAZA_CORE_ERR_SECURITY;
+    }
+    if (pay_info.has_iat && pay_info.iat_val > now_d + skew_d) {
         free(pay_dec.data);
         return YAZA_CORE_ERR_SECURITY;
     }
@@ -1149,8 +1160,75 @@ static int yaza_core_parse_csv_line(const char *line, size_t len,
     return 1;
 }
 
-/* Clean line-by-line RFC4180 CSV -> JSON serializer preserving pointer to each line start */
-static int yaza_core_serialize_csv_rows_to_json(const char *csv, size_t csv_len, YazaCoreBuf *json_out) {
+static int yaza_core_is_valid_json_int(const char *s, size_t len) {
+    if (len == 0) return 0;
+    size_t i = 0;
+    if (s[i] == '-') {
+        i++;
+        if (i == len) return 0;
+    }
+    if (s[i] == '0' && i + 1U < len) return 0;
+    for (; i < len; i++) {
+        if (!isdigit((unsigned char)s[i])) return 0;
+    }
+    return 1;
+}
+
+static int yaza_core_is_valid_json_number(const char *s, size_t len) {
+    if (len == 0) return 0;
+    size_t i = 0;
+    if (s[i] == '-') {
+        i++;
+        if (i == len) return 0;
+    }
+    if (s[i] == '0') {
+        i++;
+        if (i < len && isdigit((unsigned char)s[i])) return 0;
+    } else if (isdigit((unsigned char)s[i])) {
+        while (i < len && isdigit((unsigned char)s[i])) i++;
+    } else {
+        return 0;
+    }
+    if (i < len && s[i] == '.') {
+        i++;
+        if (i == len || !isdigit((unsigned char)s[i])) return 0;
+        while (i < len && isdigit((unsigned char)s[i])) i++;
+    }
+    if (i < len && (s[i] == 'e' || s[i] == 'E')) {
+        i++;
+        if (i < len && (s[i] == '+' || s[i] == '-')) i++;
+        if (i == len || !isdigit((unsigned char)s[i])) return 0;
+        while (i < len && isdigit((unsigned char)s[i])) i++;
+    }
+    return i == len;
+}
+
+static int yaza_core_json_append_typed_cell(YazaCoreBuf *out, int type_id, const char *val, size_t vlen) {
+    if (type_id == 1) {
+        if ((vlen == 4U && (memcmp(val, "TRUE", 4U) == 0 || memcmp(val, "true", 4U) == 0)) ||
+            (vlen == 1U && val[0] == '1')) {
+            return yaza_core_buf_append(out, "true", 4U);
+        }
+        if ((vlen == 5U && (memcmp(val, "FALSE", 5U) == 0 || memcmp(val, "false", 5U) == 0)) ||
+            (vlen == 1U && val[0] == '0')) {
+            return yaza_core_buf_append(out, "false", 5U);
+        }
+    } else if (type_id == 2 || type_id == 3 || type_id == 4) {
+        if (yaza_core_is_valid_json_int(val, vlen)) {
+            return yaza_core_buf_append(out, val, vlen);
+        }
+    } else if (type_id == 6) {
+        if (yaza_core_is_valid_json_number(val, vlen)) {
+            return yaza_core_buf_append(out, val, vlen);
+        }
+    }
+    return yaza_core_json_append_escaped(out, val, vlen);
+}
+
+/* Clean line-by-line RFC4180 CSV -> Typed JSON serializer using YazaBase column type_ids */
+static int yaza_core_serialize_csv_rows_to_json(const char *csv, size_t csv_len,
+                                                const int *col_types, size_t col_type_count,
+                                                YazaCoreBuf *json_out) {
     if (!yaza_core_buf_append(json_out, "{\"ok\":true,\"rows\":[", 19U)) return 0;
     const char *p = csv;
     const char *end = csv + csv_len;
@@ -1226,7 +1304,8 @@ static int yaza_core_serialize_csv_rows_to_json(const char *csv, size_t csv_len,
                         return 0;
                     }
                 } else {
-                    if (!yaza_core_json_append_escaped(json_out, val, vlen)) {
+                    int tid = (col_types && c < col_type_count) ? col_types[c] : 9;
+                    if (!yaza_core_json_append_typed_cell(json_out, tid, val, vlen)) {
                         yaza_core_csv_cols_free(&row_cols); free(row_flat.data);
                         yaza_core_csv_cols_free(&hdr_cols); free(hdr_flat.data);
                         return 0;
@@ -1301,7 +1380,7 @@ int32_t yaza_core_v1_db_query_json(YazaCoreDbV1 *db,
         }
     }
 
-    YazaTextV1 *raw = yaza_rt_v1_yb_session_query(&t_bin, &t_dir, &t_name, &t_sql, param_list);
+    YazaTextV1 *raw = yaza_rt_v1_yb_session_query_typed(&t_bin, &t_dir, &t_name, &t_sql, param_list);
     if (!raw || !raw->data) {
         snprintf(db->last_error, sizeof(db->last_error), "YazaBase session returned empty response");
         (void)yaza_rt_v1_scope_leave(scope);
@@ -1326,21 +1405,64 @@ int32_t yaza_core_v1_db_query_json(YazaCoreDbV1 *db,
         (void)yaza_rt_v1_scope_leave(scope);
         return YAZA_CORE_ERR_DB;
     }
-    if (slen < 3U || memcmp(s, "OK:", 3U) != 0) {
+
+    const char *body = NULL;
+    size_t body_len = 0;
+    int *col_types = NULL;
+    size_t col_type_count = 0;
+
+    if (slen >= 4U && memcmp(s, "OKT:", 4U) == 0) {
+        const char *meta_start = s + 4U;
+        const char *nl = (const char *)memchr(meta_start, '\n', slen - 4U);
+        if (nl) {
+            size_t meta_len = (size_t)(nl - meta_start);
+            size_t cap_types = 16U;
+            col_types = (int *)malloc(cap_types * sizeof(int));
+            if (col_types) {
+                size_t mp = 0;
+                while (mp < meta_len) {
+                    const char *comma = (const char *)memchr(meta_start + mp, ',', meta_len - mp);
+                    size_t tok_len = comma ? (size_t)(comma - (meta_start + mp)) : (meta_len - mp);
+                    if (col_type_count == cap_types) {
+                        cap_types *= 2U;
+                        int *grown = (int *)realloc(col_types, cap_types * sizeof(int));
+                        if (!grown) break;
+                        col_types = grown;
+                    }
+                    int tid = 9;
+                    if (tok_len > 0 && tok_len < 8U) {
+                        char tbuf[8];
+                        memcpy(tbuf, meta_start + mp, tok_len);
+                        tbuf[tok_len] = '\0';
+                        tid = atoi(tbuf);
+                    }
+                    col_types[col_type_count++] = tid;
+                    mp += tok_len + (comma ? 1U : 0U);
+                }
+            }
+            body = nl + 1;
+            body_len = (size_t)((s + slen) - body);
+        }
+    } else if (slen >= 3U && memcmp(s, "OK:", 3U) == 0) {
+        body = s + 3U;
+        body_len = slen - 3U;
+    }
+
+    if (!body) {
+        free(col_types);
         snprintf(db->last_error, sizeof(db->last_error), "Unexpected session response prefix");
         (void)yaza_rt_v1_scope_leave(scope);
         return YAZA_CORE_ERR_DB;
     }
 
-    const char *body = s + 3U;
-    size_t body_len = slen - 3U;
     YazaCoreBuf jbuf = {0};
     int ok = 1;
     if (body_len == 22U && memcmp(body, "Committed transaction\n", 22U) == 0) {
         ok = yaza_core_buf_append(&jbuf, "{\"ok\":true,\"committed\":true,\"rows\":[]}", 38U);
     } else {
-        ok = yaza_core_serialize_csv_rows_to_json(body, body_len, &jbuf);
+        ok = yaza_core_serialize_csv_rows_to_json(body, body_len, col_types, col_type_count, &jbuf);
     }
+    free(col_types);
     (void)yaza_rt_v1_scope_leave(scope);
 
     if (!ok) {

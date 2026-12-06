@@ -103,4 +103,17 @@ func TestYazaCoreAndYazaBase(t *testing.T) {
 	if err != nil || len(rows) != 1 || rows[0]["body"] != "https://go.yaza:8080/ok" {
 		t.Fatalf("unexpected rows: %+v err=%v", rows, err)
 	}
+	if idVal, ok := rows[0]["id"].(float64); !ok || idVal != 1 {
+		t.Fatalf("expected typed numeric id=1, got %T %v", rows[0]["id"], rows[0]["id"])
+	}
+	if _, err := db.Query("CREATE TABLE metrics (id integer primary key, ratio double, active boolean, note text);"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Query("INSERT INTO metrics VALUES (?, ?, ?, ?);", 3, 4.5, true, nil); err != nil {
+		t.Fatal(err)
+	}
+	mRows, err := db.Query("SELECT * FROM metrics WHERE id = ?;", 3)
+	if err != nil || len(mRows) != 1 || mRows[0]["active"] != true || mRows[0]["ratio"] != 4.5 || mRows[0]["note"] != nil {
+		t.Fatalf("unexpected typed metric rows: %+v err=%v", mRows, err)
+	}
 }

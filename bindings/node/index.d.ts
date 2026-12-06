@@ -28,10 +28,11 @@ export const YazaSecurity: {
 };
 
 export type YazaParam = string | number | bigint | boolean | null | undefined;
+export type YazaCellValue = string | number | boolean | null;
 
 export class YazaBaseClient {
   constructor(dirPath: string, dbName?: string, cliPath?: string | null);
-  query(sql: string, params?: YazaParam[]): Array<Record<string, string | null>>;
+  query(sql: string, params?: YazaParam[]): Array<Record<string, YazaCellValue>>;
   close(): void;
 }
 

@@ -84,12 +84,14 @@ int main(int argc, char **argv) {
     assert(yaza_core_v1_jwt_verify_hs256(alg_none, strlen(alg_none), (const uint8_t *)"sec", 3, now, 0, &dec_claims, &dlen) == YAZA_CORE_ERR_SECURITY);
     yaza_core_v1_free(tok);
 
-    // 4b. Float NumericDate JWT claims (RFC 7519 Python/JS interop)
-    const char *float_claims = "{\"sub\":\"u-float\",\"exp\":1800000060.5,\"nbf\":1799999990.25}";
+    // 4b. Float NumericDate JWT claims (exp/nbf/iat RFC 7519 interop)
+    const char *float_claims = "{\"sub\":\"u-float\",\"iat\":1799999995.5,\"exp\":1800000060.5,\"nbf\":1799999990.25}";
     assert(yaza_core_v1_jwt_sign_hs256(float_claims, strlen(float_claims), (const uint8_t *)"sec", 3, &tok, &tlen) == YAZA_CORE_OK);
     assert(yaza_core_v1_jwt_verify_hs256(tok, tlen, (const uint8_t *)"sec", 3, now, 0, &dec_claims, &dlen) == YAZA_CORE_OK);
     assert(strstr(dec_claims, "\"sub\":\"u-float\"") != NULL);
     yaza_core_v1_free(dec_claims);
+    // Reject token whose issued-at (iat) is before the earliest plausible epoch window
+    assert(yaza_core_v1_jwt_verify_hs256(tok, tlen, (const uint8_t *)"sec", 3, 1799999900LL, 0, &dec_claims, &dlen) == YAZA_CORE_ERR_SECURITY);
     yaza_core_v1_free(tok);
 
     // 5. Webhooks anti-replay
@@ -148,13 +150,14 @@ int main(int argc, char **argv) {
             return 1;
         }
         yaza_core_v1_free(j);
-        const char *q3 = "SELECT name FROM users WHERE id = ?;";
+        const char *q3 = "SELECT id, name FROM users WHERE id = ?;";
         const char *p3[1] = {"integer:1"};
         int32_t rc3 = yaza_core_v1_db_query_json(db, q3, strlen(q3), p3, 1, &j, &jl);
         if (rc3 != YAZA_CORE_OK) {
             fprintf(stderr, "DB q3 error: %s\n", yaza_core_v1_db_last_error(db));
             return 1;
         }
+        assert(strstr(j, "\"id\":1,") != NULL);
         assert(strstr(j, "' OR 1=1 --") != NULL);
         yaza_core_v1_free(j);
 

@@ -101,6 +101,11 @@ $db->query('CREATE TABLE tasks (id integer primary key, label text);');
 $db->query('INSERT INTO tasks VALUES (?, ?);', [1, 'https://laravel.yaza:8080/tasks']);
 $rows = $db->query('SELECT * FROM tasks WHERE id = ?;', [1]);
 assertTrue(count($rows) === 1 && $rows[0]['label'] === 'https://laravel.yaza:8080/tasks', 'YazaBase auto-typed param query from PHP FFI works');
+assertTrue($rows[0]['id'] === 1, 'Typed integer column decoded as PHP int');
+$db->query('CREATE TABLE metrics (id integer primary key, ratio double, active boolean, note text);');
+$db->query('INSERT INTO metrics VALUES (?, ?, ?, ?);', [9, 2.5, true, null]);
+$mRows = $db->query('SELECT * FROM metrics WHERE id = ?;', [9]);
+assertTrue($mRows[0]['id'] === 9 && abs($mRows[0]['ratio'] - 2.5) < 1e-9 && $mRows[0]['active'] === true && $mRows[0]['note'] === null, 'Typed double/bool/null decoded cleanly in PHP');
 $db->close();
 
 echo "PHP/Laravel FFI backend core tests passed successfully!\n";

@@ -64,6 +64,16 @@ try {
   const likeUsers = client.query("SELECT * FROM users WHERE name LIKE 'Ali%';");
   assert.strictEqual(likeUsers.length, 1);
   assert.strictEqual(likeUsers[0].name, 'Alice Smith');
+
+  client.query('CREATE TABLE metrics (id integer primary key, ratio double, active boolean, note text);');
+  client.query('INSERT INTO metrics VALUES (?, ?, ?, ?);', [7, 3.25, true, null]);
+  const mRows = client.query('SELECT * FROM metrics WHERE id = ?;', [7]);
+  assert.strictEqual(mRows.length, 1);
+  assert.strictEqual(mRows[0].id, 7);
+  assert.strictEqual(typeof mRows[0].id, 'number');
+  assert.ok(Math.abs(mRows[0].ratio - 3.25) < 1e-9);
+  assert.strictEqual(mRows[0].active, true);
+  assert.strictEqual(mRows[0].note, null);
 } finally {
   client.close();
 }
