@@ -385,7 +385,7 @@ Endpoints: `GET /healthz`, `GET /api/v1/quote` (math + HMAC-SHA256), `POST /api/
 | **Go `1.27.3` (`12.2 MB` bin)** | `36,586 req/s` (`178 µs`) | `37,087 req/s` (`182 µs`) | `74,760 req/s` (`101 µs`) | `64,957` / `82,576 req/s` | `22.78 MB` (`3.36×`) |
 | **Node.js `v26.0.0` (V8)** | `29,923 req/s` (`202 µs`) | `40,213 req/s` (`172 µs`) | `78,585 req/s` (`80 µs`) | `62,642` / `81,956 req/s` | `73.73 MB` (`10.9×`) |
 | **`yaza new --web` (`356.1 KB`, `14.1 ms`)** | `63,302 req/s` (`80,284` @ c=32) | — | `/healthz`: `65,470` (`83,099` @ c=32) | `61,665` / `64,524` (`79,265` @ c=32) | `9.08 MB` |
-| **`yaza new --minimal-api` (`337.7 KB`, `14.9 ms`)** | `64,127 req/s` (`79,188` @ c=32) | — | `64,970 req/s` (`59,667` @ c=32) | — | `7.53 MB` |
+| **`yaza new --minimal-api` (`337.7 KB`, `14.9 ms`)** | — | — | `GET /`: `64,127` (`79,188` @ c=32) · `/api/v1/items`: `64,970` (`59,667` @ c=32) | — | `7.53 MB` |
 | **`yaza new --fullstack` (`526.3 KB`, `65.1 ms`)** | `25,190 req/s` (`26,640` @ c=32 · live SQL) | — | `/healthz`: `65,047` (`61,347` @ c=32) | `61,576` / `63,942` (`58,008` @ c=32) | `28.66 MB` (`40.61 MB` w/ DB) |
 
 ### Data Science, Statistical Computing & SciPy Golden Cross-Validation (`std/data/*`, 05 Dec 2026)
