@@ -26,16 +26,17 @@ const (
 )
 
 type EngineConfig struct {
-	Mode               EngineMode
-	DbDir              string
-	DbName             string
-	CliPath            string
-	RateLimitCapacity  int64
-	RateLimitRefillSec int64
-	RateLimitMaxKeys   int64
-	JwtAlg             string
-	JwtKey             string
-	JwtSkewSec         int64
+	Mode                EngineMode
+	DbDir               string
+	DbName              string
+	CliPath             string
+	RateLimitCapacity   int64
+	RateLimitRefillSec  int64
+	RateLimitMaxKeys    int64
+	RateLimitSharedName string
+	JwtAlg              string
+	JwtKey              string
+	JwtSkewSec          int64
 }
 
 type Engine struct {
@@ -61,7 +62,15 @@ func SetupEngine(cfg EngineConfig) (*Engine, error) {
 	if cfg.RateLimitMaxKeys <= 0 {
 		cfg.RateLimitMaxKeys = 65536
 	}
-	lim, err := NewRateLimiter(cfg.RateLimitCapacity, cfg.RateLimitRefillSec, cfg.RateLimitMaxKeys)
+	var (
+		lim *RateLimiter
+		err error
+	)
+	if cfg.RateLimitSharedName != "" {
+		lim, err = NewSharedRateLimiter(cfg.RateLimitSharedName, cfg.RateLimitCapacity, cfg.RateLimitRefillSec, cfg.RateLimitMaxKeys)
+	} else {
+		lim, err = NewRateLimiter(cfg.RateLimitCapacity, cfg.RateLimitRefillSec, cfg.RateLimitMaxKeys)
+	}
 	if err != nil {
 		return nil, err
 	}

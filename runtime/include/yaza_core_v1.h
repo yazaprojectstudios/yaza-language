@@ -54,10 +54,15 @@ YAZA_CORE_API void yaza_core_v1_free(void *ptr);
 YAZA_CORE_API int32_t yaza_core_v1_constant_time_eq(const uint8_t *a, size_t a_len,
                                                    const uint8_t *b, size_t b_len);
 
-/* 64-shard thread-safe LRU token bucket rate limiter */
+/* 64-shard thread-safe & optional process-shared (PHP-FPM / Gunicorn) LRU token bucket rate limiter */
 YAZA_CORE_API int64_t yaza_core_v1_limiter_create(int64_t capacity,
                                                   int64_t refill_per_sec,
                                                   int64_t max_keys);
+YAZA_CORE_API int64_t yaza_core_v1_limiter_create_shared(const char *shm_name,
+                                                         int64_t capacity,
+                                                         int64_t refill_per_sec,
+                                                         int64_t max_keys);
+YAZA_CORE_API int32_t yaza_core_v1_limiter_unlink_shared(const char *shm_name);
 YAZA_CORE_API int32_t yaza_core_v1_limiter_allow(int64_t handle,
                                                  const char *key,
                                                  size_t key_len,

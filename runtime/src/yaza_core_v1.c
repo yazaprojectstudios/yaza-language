@@ -31,6 +31,10 @@
 #  include <dlfcn.h>
 #  include <fcntl.h>
 #  include <netinet/in.h>
+#  include <pthread.h>
+#  include <sched.h>
+#  include <stdatomic.h>
+#  include <sys/mman.h>
 #  include <sys/stat.h>
 #  include <unistd.h>
 #  define YAZA_CORE_MKDIR(d) mkdir((d), 0755)
@@ -283,8 +287,309 @@ int32_t yaza_core_v1_constant_time_eq(const uint8_t *a, size_t a_len,
     return diff == 0U ? 1 : 0;
 }
 
+#define YAZA_CORE_SHM_MAGIC UINT64_C(0x595A53484D524C31)
+#define YAZA_CORE_SHM_SHARDS 64U
+#define YAZA_CORE_SHM_KEY_MAX 128U
+#define YAZA_CORE_SHM_MAX_HANDLES 1024U
+#define YAZA_CORE_SHM_HANDLE_BASE INT64_C(0x5953000000000000)
+
+#if !defined(_WIN32)
+typedef struct YazaCoreShmEntry {
+    uint32_t used;
+    uint32_t hash;
+    uint32_t key_len;
+    int32_t prev;
+    int32_t next;
+    int32_t reserved;
+    double tokens;
+    int64_t last_ns;
+    char key[YAZA_CORE_SHM_KEY_MAX];
+} YazaCoreShmEntry;
+
+typedef struct YazaCoreShmShard {
+    pthread_mutex_t lock;
+    int32_t count;
+    int32_t lru_head;
+    int32_t lru_tail;
+    int32_t reserved;
+} YazaCoreShmShard;
+
+typedef struct YazaCoreShmHeader {
+    uint64_t magic;
+    uint32_t abi_version;
+    _Atomic uint32_t ready_state;
+    int64_t capacity;
+    int64_t refill_per_sec;
+    int32_t slots_per_shard;
+    int32_t bucket_count;
+    uint64_t total_bytes;
+    YazaCoreShmShard shards[YAZA_CORE_SHM_SHARDS];
+} YazaCoreShmHeader;
+
+typedef struct YazaCoreShmView {
+    YazaCoreShmHeader *hdr;
+    size_t mapped_bytes;
+    char os_name[32];
+} YazaCoreShmView;
+
+static pthread_mutex_t yaza_core_shm_reg_lock = PTHREAD_MUTEX_INITIALIZER;
+static _Atomic(YazaCoreShmView *) yaza_core_shm_views[YAZA_CORE_SHM_MAX_HANDLES];
+
+static void yaza_core_shm_format_paths(const char *shm_name, char os_name[32], char tmp_path[64]) {
+    uint8_t digest[32];
+    yaza_crypto_v1_sha256_raw((const unsigned char *)shm_name, (uint64_t)strlen(shm_name), digest);
+    char hex[17];
+    yaza_core_hex_encode(digest, 8U, hex);
+    snprintf(os_name, 32U, "/yzrl_%s", hex);
+    if (tmp_path) snprintf(tmp_path, 64U, "/tmp/yzrl_%s.shm", hex);
+}
+
+static int yaza_core_shm_open_fd(int use_file, const char *path, size_t total_bytes, int *out_created, int *out_blocked) {
+    *out_created = 0;
+    *out_blocked = 0;
+    int fd = use_file
+        ? open(path, O_RDWR | O_CREAT | O_EXCL, 0600)
+        : shm_open(path, O_RDWR | O_CREAT | O_EXCL, 0600);
+    if (fd >= 0) {
+        *out_created = 1;
+        if (ftruncate(fd, (off_t)total_bytes) != 0) {
+            close(fd);
+            if (use_file) (void)unlink(path); else (void)shm_unlink(path);
+            return -1;
+        }
+        return fd;
+    }
+    if (errno == EEXIST) {
+        fd = use_file ? open(path, O_RDWR, 0600) : shm_open(path, O_RDWR, 0600);
+        if (fd < 0) return -1;
+        for (int w = 0; w < 200; w++) {
+            struct stat st;
+            if (fstat(fd, &st) == 0 && (size_t)st.st_size >= sizeof(YazaCoreShmHeader)) break;
+            struct timespec sl = {0, 1000000L};
+            nanosleep(&sl, NULL);
+        }
+        return fd;
+    }
+    if (!use_file && (errno == EPERM || errno == EACCES || errno == ENOSYS || errno == ENOENT)) {
+        *out_blocked = 1;
+    }
+    return -1;
+}
+
+static int64_t yaza_core_shm_monotonic_ns(void) {
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return -1;
+    return (int64_t)ts.tv_sec * 1000000000LL + (int64_t)ts.tv_nsec;
+}
+
+static int32_t *yaza_core_shm_shard_buckets(YazaCoreShmHeader *hdr, uint32_t shard_idx) {
+    size_t buckets_off = sizeof(YazaCoreShmHeader) +
+        (size_t)shard_idx * (size_t)hdr->bucket_count * sizeof(int32_t);
+    return (int32_t *)((unsigned char *)hdr + buckets_off);
+}
+
+static YazaCoreShmEntry *yaza_core_shm_shard_entries(YazaCoreShmHeader *hdr, uint32_t shard_idx) {
+    size_t all_buckets = (size_t)YAZA_CORE_SHM_SHARDS * (size_t)hdr->bucket_count * sizeof(int32_t);
+    size_t entries_off = sizeof(YazaCoreShmHeader) + all_buckets +
+        (size_t)shard_idx * (size_t)hdr->slots_per_shard * sizeof(YazaCoreShmEntry);
+    return (YazaCoreShmEntry *)((unsigned char *)hdr + entries_off);
+}
+
+static void yaza_core_shm_lru_detach(YazaCoreShmShard *sh, YazaCoreShmEntry *entries, int32_t idx) {
+    int32_t p = entries[idx].prev;
+    int32_t n = entries[idx].next;
+    if (p >= 0) entries[p].next = n;
+    else sh->lru_head = n;
+    if (n >= 0) entries[n].prev = p;
+    else sh->lru_tail = p;
+    entries[idx].prev = -1;
+    entries[idx].next = -1;
+}
+
+static void yaza_core_shm_lru_push_front(YazaCoreShmShard *sh, YazaCoreShmEntry *entries, int32_t idx) {
+    entries[idx].prev = -1;
+    entries[idx].next = sh->lru_head;
+    if (sh->lru_head >= 0) entries[sh->lru_head].prev = idx;
+    sh->lru_head = idx;
+    if (sh->lru_tail < 0) sh->lru_tail = idx;
+}
+
+static void yaza_core_shm_rehash(YazaCoreShmHeader *hdr, uint32_t si) {
+    YazaCoreShmShard *sh = &hdr->shards[si];
+    int32_t *buckets = yaza_core_shm_shard_buckets(hdr, si);
+    YazaCoreShmEntry *entries = yaza_core_shm_shard_entries(hdr, si);
+    for (int32_t i = 0; i < hdr->bucket_count; i++) buckets[i] = -1;
+    uint32_t mask = (uint32_t)(hdr->bucket_count - 1);
+    for (int32_t idx = 0; idx < sh->count; idx++) {
+        if (!entries[idx].used) continue;
+        uint32_t pos = entries[idx].hash & mask;
+        while (buckets[pos] >= 0) pos = (pos + 1U) & mask;
+        buckets[pos] = idx;
+    }
+}
+
+static YazaCoreShmView *yaza_core_shm_lookup(int64_t handle) {
+    if (handle < YAZA_CORE_SHM_HANDLE_BASE ||
+        handle >= YAZA_CORE_SHM_HANDLE_BASE + (int64_t)YAZA_CORE_SHM_MAX_HANDLES) {
+        return NULL;
+    }
+    size_t idx = (size_t)(handle - YAZA_CORE_SHM_HANDLE_BASE);
+    return atomic_load_explicit(&yaza_core_shm_views[idx], memory_order_acquire);
+}
+#endif
+
 int64_t yaza_core_v1_limiter_create(int64_t capacity, int64_t refill_per_sec, int64_t max_keys) {
     return yaza_rt_v1_rate_limit_create(capacity, refill_per_sec, max_keys);
+}
+
+int64_t yaza_core_v1_limiter_create_shared(const char *shm_name,
+                                            int64_t capacity,
+                                            int64_t refill_per_sec,
+                                            int64_t max_keys) {
+    if (!shm_name || shm_name[0] == '\0' || capacity < 1 || capacity > 1000000000LL ||
+        refill_per_sec < 1 || refill_per_sec > 1000000000LL ||
+        max_keys < 64 || max_keys > 1048576LL) {
+        return 0;
+    }
+#if defined(_WIN32)
+    (void)shm_name;
+    return yaza_rt_v1_rate_limit_create(capacity, refill_per_sec, max_keys);
+#else
+    int32_t per_shard = (int32_t)((max_keys + (int64_t)YAZA_CORE_SHM_SHARDS - 1LL) / (int64_t)YAZA_CORE_SHM_SHARDS);
+    if (per_shard < 4) per_shard = 4;
+    int32_t bcount = 16;
+    while (bcount < per_shard * 2) bcount *= 2;
+
+    size_t total_bytes = sizeof(YazaCoreShmHeader) +
+        (size_t)YAZA_CORE_SHM_SHARDS * (size_t)bcount * sizeof(int32_t) +
+        (size_t)YAZA_CORE_SHM_SHARDS * (size_t)per_shard * sizeof(YazaCoreShmEntry);
+
+    char os_name[32];
+    char tmp_path[64];
+    yaza_core_shm_format_paths(shm_name, os_name, tmp_path);
+
+    int created = 0;
+    int blocked = 0;
+    int used_file = 0;
+    int fd = yaza_core_shm_open_fd(0, os_name, total_bytes, &created, &blocked);
+    if (fd < 0 && blocked) {
+        used_file = 1;
+        fd = yaza_core_shm_open_fd(1, tmp_path, total_bytes, &created, &blocked);
+    }
+    if (fd < 0) return 0;
+
+    struct stat st;
+    if (fstat(fd, &st) != 0 || (size_t)st.st_size < total_bytes) {
+        close(fd);
+        if (created) {
+            if (used_file) (void)unlink(tmp_path); else (void)shm_unlink(os_name);
+        }
+        return 0;
+    }
+
+    void *mapped = mmap(NULL, total_bytes, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    close(fd);
+    if (mapped == MAP_FAILED) {
+        if (created) {
+            if (used_file) (void)unlink(tmp_path); else (void)shm_unlink(os_name);
+        }
+        return 0;
+    }
+
+    YazaCoreShmHeader *hdr = (YazaCoreShmHeader *)mapped;
+    if (created) {
+        memset(hdr, 0, sizeof(YazaCoreShmHeader));
+        hdr->magic = YAZA_CORE_SHM_MAGIC;
+        hdr->abi_version = 1U;
+        hdr->capacity = capacity;
+        hdr->refill_per_sec = refill_per_sec;
+        hdr->slots_per_shard = per_shard;
+        hdr->bucket_count = bcount;
+        hdr->total_bytes = (uint64_t)total_bytes;
+
+        pthread_mutexattr_t mattr;
+        if (pthread_mutexattr_init(&mattr) != 0 ||
+            pthread_mutexattr_setpshared(&mattr, PTHREAD_PROCESS_SHARED) != 0) {
+            munmap(mapped, total_bytes);
+            if (used_file) (void)unlink(tmp_path); else (void)shm_unlink(os_name);
+            return 0;
+        }
+        for (uint32_t s = 0; s < YAZA_CORE_SHM_SHARDS; s++) {
+            YazaCoreShmShard *sh = &hdr->shards[s];
+            sh->count = 0;
+            sh->lru_head = -1;
+            sh->lru_tail = -1;
+            if (pthread_mutex_init(&sh->lock, &mattr) != 0) {
+                pthread_mutexattr_destroy(&mattr);
+                munmap(mapped, total_bytes);
+                if (used_file) (void)unlink(tmp_path); else (void)shm_unlink(os_name);
+                return 0;
+            }
+            int32_t *buckets = yaza_core_shm_shard_buckets(hdr, s);
+            for (int32_t b = 0; b < bcount; b++) buckets[b] = -1;
+            YazaCoreShmEntry *entries = yaza_core_shm_shard_entries(hdr, s);
+            memset(entries, 0, (size_t)per_shard * sizeof(YazaCoreShmEntry));
+        }
+        pthread_mutexattr_destroy(&mattr);
+        atomic_store_explicit(&hdr->ready_state, 2U, memory_order_release);
+    } else {
+        int ready = 0;
+        for (int w = 0; w < 2000; w++) {
+            if (atomic_load_explicit(&hdr->ready_state, memory_order_acquire) == 2U) {
+                ready = 1;
+                break;
+            }
+            struct timespec sl = {0, 100000L};
+            nanosleep(&sl, NULL);
+        }
+        if (!ready || hdr->magic != YAZA_CORE_SHM_MAGIC || hdr->abi_version != 1U ||
+            hdr->capacity != capacity || hdr->refill_per_sec != refill_per_sec ||
+            hdr->slots_per_shard != per_shard || hdr->bucket_count != bcount) {
+            munmap(mapped, total_bytes);
+            return 0;
+        }
+    }
+
+    YazaCoreShmView *view = (YazaCoreShmView *)calloc(1, sizeof(YazaCoreShmView));
+    if (!view) {
+        munmap(mapped, total_bytes);
+        return 0;
+    }
+    view->hdr = hdr;
+    view->mapped_bytes = total_bytes;
+    memcpy(view->os_name, os_name, sizeof(view->os_name));
+
+    int64_t handle = 0;
+    pthread_mutex_lock(&yaza_core_shm_reg_lock);
+    for (size_t i = 0; i < YAZA_CORE_SHM_MAX_HANDLES; i++) {
+        if (atomic_load_explicit(&yaza_core_shm_views[i], memory_order_relaxed) == NULL) {
+            atomic_store_explicit(&yaza_core_shm_views[i], view, memory_order_release);
+            handle = YAZA_CORE_SHM_HANDLE_BASE + (int64_t)i;
+            break;
+        }
+    }
+    pthread_mutex_unlock(&yaza_core_shm_reg_lock);
+    if (handle == 0) {
+        munmap(mapped, total_bytes);
+        free(view);
+        return 0;
+    }
+    return handle;
+#endif
+}
+
+int32_t yaza_core_v1_limiter_unlink_shared(const char *shm_name) {
+    if (!shm_name || shm_name[0] == '\0') return YAZA_CORE_ERR_INVALID_ARG;
+#if defined(_WIN32)
+    return YAZA_CORE_OK;
+#else
+    char os_name[32];
+    char tmp_path[64];
+    yaza_core_shm_format_paths(shm_name, os_name, tmp_path);
+    (void)shm_unlink(os_name);
+    (void)unlink(tmp_path);
+    return YAZA_CORE_OK;
+#endif
 }
 
 int32_t yaza_core_v1_limiter_allow(int64_t handle, const char *key, size_t key_len,
@@ -297,6 +602,96 @@ int32_t yaza_core_v1_limiter_allow(int64_t handle, const char *key, size_t key_l
     if (handle <= 0 || !key || key_len == 0 || cost < 1) {
         return YAZA_CORE_ERR_INVALID_ARG;
     }
+#if !defined(_WIN32)
+    YazaCoreShmView *view = yaza_core_shm_lookup(handle);
+    if (view != NULL) {
+        YazaCoreShmHeader *hdr = view->hdr;
+        if (key_len > YAZA_CORE_SHM_KEY_MAX) return YAZA_CORE_ERR_INVALID_ARG;
+        if (cost > hdr->capacity) {
+            out_decision->status = YAZA_CORE_ERR_RATE_LIMITED;
+            out_decision->retry_after_ms = 60000;
+            return YAZA_CORE_ERR_RATE_LIMITED;
+        }
+        uint32_t h = 2166136261U;
+        for (size_t i = 0; i < key_len; i++) {
+            h ^= (unsigned char)key[i];
+            h *= 16777619U;
+        }
+        uint32_t si = (h ^ (h >> 16)) & (YAZA_CORE_SHM_SHARDS - 1U);
+        int64_t now_ns = yaza_core_shm_monotonic_ns();
+        if (now_ns <= 0) return YAZA_CORE_ERR_INVALID_ARG;
+
+        YazaCoreShmShard *sh = &hdr->shards[si];
+        int32_t *buckets = yaza_core_shm_shard_buckets(hdr, si);
+        YazaCoreShmEntry *entries = yaza_core_shm_shard_entries(hdr, si);
+
+        pthread_mutex_lock(&sh->lock);
+        uint32_t mask = (uint32_t)(hdr->bucket_count - 1);
+        uint32_t pos = h & mask;
+        int32_t idx = -1;
+        while (buckets[pos] >= 0) {
+            int32_t cand = buckets[pos];
+            YazaCoreShmEntry *ce = &entries[cand];
+            if (ce->used && ce->hash == h && ce->key_len == (uint32_t)key_len &&
+                memcmp(ce->key, key, key_len) == 0) {
+                idx = cand;
+                break;
+            }
+            pos = (pos + 1U) & mask;
+        }
+        if (idx < 0) {
+            if (sh->count < hdr->slots_per_shard) {
+                idx = sh->count++;
+            } else {
+                idx = sh->lru_tail;
+                yaza_core_shm_lru_detach(sh, entries, idx);
+                entries[idx].used = 0;
+            }
+            YazaCoreShmEntry *ne = &entries[idx];
+            ne->used = 1U;
+            ne->hash = h;
+            ne->key_len = (uint32_t)key_len;
+            memcpy(ne->key, key, key_len);
+            ne->tokens = (double)hdr->capacity;
+            ne->last_ns = now_ns;
+            ne->prev = -1;
+            ne->next = -1;
+            yaza_core_shm_rehash(hdr, si);
+        } else {
+            yaza_core_shm_lru_detach(sh, entries, idx);
+            YazaCoreShmEntry *e = &entries[idx];
+            if (now_ns > e->last_ns) {
+                double elapsed_s = (double)(now_ns - e->last_ns) / 1000000000.0;
+                e->tokens += elapsed_s * (double)hdr->refill_per_sec;
+                if (e->tokens > (double)hdr->capacity) e->tokens = (double)hdr->capacity;
+                e->last_ns = now_ns;
+            }
+        }
+        yaza_core_shm_lru_push_front(sh, entries, idx);
+        YazaCoreShmEntry *target = &entries[idx];
+        int32_t ret = YAZA_CORE_OK;
+        if (target->tokens >= (double)cost) {
+            target->tokens -= (double)cost;
+            out_decision->allowed = 1;
+            out_decision->status = YAZA_CORE_OK;
+            out_decision->remaining = (int64_t)target->tokens;
+            out_decision->retry_after_ms = 0;
+        } else {
+            double deficit = (double)cost - target->tokens;
+            double wait_ms_d = (deficit * 1000.0) / (double)hdr->refill_per_sec;
+            int64_t wait_ms = (wait_ms_d >= 86400000.0) ? 86400000LL : (int64_t)wait_ms_d;
+            if ((double)wait_ms < wait_ms_d && wait_ms < 86400000LL) wait_ms++;
+            if (wait_ms < 1) wait_ms = 1;
+            out_decision->allowed = 0;
+            out_decision->status = YAZA_CORE_ERR_RATE_LIMITED;
+            out_decision->remaining = 0;
+            out_decision->retry_after_ms = wait_ms;
+            ret = YAZA_CORE_ERR_RATE_LIMITED;
+        }
+        pthread_mutex_unlock(&sh->lock);
+        return ret;
+    }
+#endif
     YazaTextV1 t = {(const unsigned char *)key, (uint64_t)key_len};
     int64_t raw = yaza_rt_v1_rate_limit_allow(handle, &t, cost);
     if (raw >= 0) {
@@ -317,6 +712,19 @@ int32_t yaza_core_v1_limiter_allow(int64_t handle, const char *key, size_t key_l
 }
 
 int32_t yaza_core_v1_limiter_destroy(int64_t handle) {
+#if !defined(_WIN32)
+    if (handle >= YAZA_CORE_SHM_HANDLE_BASE &&
+        handle < YAZA_CORE_SHM_HANDLE_BASE + (int64_t)YAZA_CORE_SHM_MAX_HANDLES) {
+        size_t idx = (size_t)(handle - YAZA_CORE_SHM_HANDLE_BASE);
+        pthread_mutex_lock(&yaza_core_shm_reg_lock);
+        YazaCoreShmView *view = atomic_exchange_explicit(&yaza_core_shm_views[idx], NULL, memory_order_acq_rel);
+        pthread_mutex_unlock(&yaza_core_shm_reg_lock);
+        if (!view) return YAZA_CORE_ERR_INVALID_ARG;
+        munmap(view->hdr, view->mapped_bytes);
+        free(view);
+        return YAZA_CORE_OK;
+    }
+#endif
     return yaza_rt_v1_rate_limit_destroy(handle) ? YAZA_CORE_OK : YAZA_CORE_ERR_INVALID_ARG;
 }
 

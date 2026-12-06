@@ -4,6 +4,7 @@ const fs = require('fs');
 function loadNative() {
   const candidates = [
     process.env.YAZA_NODE_NATIVE,
+    path.resolve(__dirname, `prebuilds/${process.platform}-${process.arch}/yaza_node_native.node`),
     path.resolve(__dirname, 'build/yaza_node_native.node'),
     path.resolve(__dirname, '../../build/yaza_node_native.node'),
   ].filter(Boolean);
@@ -20,8 +21,18 @@ function loadNative() {
 const native = loadNative();
 
 class YazaRateLimiter {
-  constructor(capacity = 120, refillPerSec = 20, maxKeys = 65536) {
-    this._handle = native.limiterCreate(capacity, refillPerSec, maxKeys);
+  constructor(capacity = 120, refillPerSec = 20, maxKeys = 65536, options = {}) {
+    if (options && options.sharedName) {
+      this._sharedName = String(options.sharedName);
+      this._handle = native.limiterCreateShared(this._sharedName, capacity, refillPerSec, maxKeys);
+    } else {
+      this._sharedName = null;
+      this._handle = native.limiterCreate(capacity, refillPerSec, maxKeys);
+    }
+  }
+
+  static unlinkShared(sharedName) {
+    native.limiterUnlinkShared(String(sharedName));
   }
 
   allow(key, cost = 1) {
@@ -183,7 +194,8 @@ function createEngine(options = {}) {
   const limiter = new YazaRateLimiter(
     options.rateLimitCapacity ?? 120,
     options.rateLimitRefillPerSec ?? 20,
-    options.rateLimitMaxKeys ?? 65536
+    options.rateLimitMaxKeys ?? 65536,
+    options.sharedLimiterName ? { sharedName: options.sharedLimiterName } : {}
   );
   const dbDir = options.dbDir || process.env.YAZABASE_DIR || null;
   const dbName = options.dbName || process.env.YAZABASE_NAME || 'main';

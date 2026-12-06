@@ -36,6 +36,8 @@ void yaza_core_v1_free(void *ptr);
 int32_t yaza_core_v1_constant_time_eq(const uint8_t *a, size_t a_len, const uint8_t *b, size_t b_len);
 
 int64_t yaza_core_v1_limiter_create(int64_t capacity, int64_t refill_per_sec, int64_t max_keys);
+int64_t yaza_core_v1_limiter_create_shared(const char *shm_name, int64_t capacity, int64_t refill_per_sec, int64_t max_keys);
+int32_t yaza_core_v1_limiter_unlink_shared(const char *shm_name);
 int32_t yaza_core_v1_limiter_allow(int64_t handle, const char *key, size_t key_len, int64_t cost, YazaCoreRateLimitDecisionV1 *out_decision);
 int32_t yaza_core_v1_limiter_destroy(int64_t handle);
 

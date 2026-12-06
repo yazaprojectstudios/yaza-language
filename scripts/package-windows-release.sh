@@ -47,6 +47,15 @@ printf '==> Cross-compiling Windows runtime v1 & DLL...\n'
   -static -lm \
   -o "$BUILD_DIR/libyazabase.dll"
 
+"$CC_BIN" --target=x86_64-w64-mingw32 -std=c11 -O2 -Wall -Wextra -Werror \
+  -DYAZA_CORE_BUILD -DYAZA_RT_V1_WITH_ARGON2=1 -shared \
+  -I"$PROJECT_DIR/runtime/include" -I"$ARGON2_ROOT/include" \
+  "$PROJECT_DIR/runtime/src/yaza_core_v1.c" \
+  "$PROJECT_DIR/runtime/src/yaza_runtime_v1.c" \
+  "$ARGON2_ROOT/lib/libargon2.a" \
+  -static -pthread -lws2_32 -lbcrypt -lm \
+  -o "$BUILD_DIR/yaza_core.dll"
+
 printf '==> Linking yaza-llvm.exe from Windows bootstrap IR...\n'
 xz -dc "$PROJECT_DIR/bootstrap/llvm_cli.x86_64-w64-mingw32.ll.xz" > "$BUILD_DIR/llvm_cli.ll"
 "$CC_BIN" --target=x86_64-w64-mingw32 -Wno-override-module -O2 \
@@ -80,8 +89,12 @@ cp "$BUILD_DIR/yaza-llvm.exe" "$YAZA_STAGE/bin/yaza-llvm.exe"
 cp "$BUILD_DIR/yazabase-cli.exe" "$YAZA_STAGE/bin/yazabase.exe"
 cp "$BUILD_DIR/yazabase-cli.exe" "$YAZA_STAGE/bin/yazabase-cli.exe"
 cp "$BUILD_DIR/libyazabase.dll" "$YAZA_STAGE/lib/"
+cp "$BUILD_DIR/yaza_core.dll" "$YAZA_STAGE/lib/"
 cp "$PROJECT_DIR/runtime/include/yazabase.h" "$YAZA_STAGE/include/"
+cp "$PROJECT_DIR/runtime/include/yaza_core_v1.h" "$YAZA_STAGE/include/"
+cp "$PROJECT_DIR/runtime/include/yaza_core_v1.h" "$YAZA_STAGE/runtime/include/"
 cp "$PROJECT_DIR/runtime/include/yaza_runtime_v1.h" "$YAZA_STAGE/runtime/include/"
+cp "$PROJECT_DIR/runtime/src/yaza_core_v1.c" "$YAZA_STAGE/runtime/src/"
 cp "$PROJECT_DIR/runtime/src/yaza_runtime_v1.c" "$YAZA_STAGE/runtime/src/"
 cp "$PROJECT_DIR/runtime/src/"*.inc "$YAZA_STAGE/runtime/src/"
 cp "$PROJECT_DIR/runtime/watch-run.sh" "$YAZA_STAGE/runtime/"

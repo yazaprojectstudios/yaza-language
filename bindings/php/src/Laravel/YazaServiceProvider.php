@@ -33,7 +33,8 @@ class YazaServiceProvider
             $capacity = (int)(getenv('YAZA_RL_CAPACITY') ?: 120);
             $refill = (int)(getenv('YAZA_RL_REFILL_PER_SEC') ?: 20);
             $maxKeys = (int)(getenv('YAZA_RL_MAX_KEYS') ?: 65536);
-            return YazaRateLimiter::create($capacity, $refill, $maxKeys);
+            $shared = getenv('YAZA_RL_SHARED_NAME');
+            return YazaRateLimiter::create($capacity, $refill, $maxKeys, null, is_string($shared) && $shared !== '' ? $shared : null);
         });
 
         $this->app->singleton(YazaBase::class, function () {

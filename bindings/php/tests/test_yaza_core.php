@@ -135,4 +135,20 @@ $rowObj = $sel->fetch(YazaPDO::FETCH_OBJ);
 assertTrue($rowObj->id === 11 && $rowObj->name === 'Laravel PDO' && abs($rowObj->balance - 125.75) < 1e-9 && $rowObj->active === true, 'YazaPDO FETCH_OBJ & named params work');
 $engine->close();
 
+// 6. Cross-process mmap Shared-Memory Rate Limiter + clusterStore hook
+$shmName = 'php_shm_' . getmypid();
+YazaRateLimiter::unlinkShared($shmName);
+$sh1 = YazaRateLimiter::create(2, 1, 256, null, $shmName);
+$sh2 = YazaRateLimiter::create(2, 1, 256, null, $shmName);
+assertTrue($sh1->allow('k:shm')['allowed'] === true, 'SHM 1st ok');
+assertTrue($sh2->allow('k:shm')['allowed'] === true, 'SHM 2nd ok across 2nd handle');
+assertTrue($sh1->allow('k:shm')['allowed'] === false, 'SHM 3rd blocked');
+$sh1->close();
+$sh2->close();
+YazaRateLimiter::unlinkShared($shmName);
+
+$clusterMw = new YazaRateLimit(null, fn (string $k, int $c) => ['allowed' => false, 'retry_after_ms' => 1500]);
+$clRes = $clusterMw->handle($req, fn ($r) => ['status' => 200]);
+assertTrue(($clRes['status'] ?? 0) === 429, 'Laravel clusterStore hook triggers 429');
+
 echo "PHP/Laravel FFI backend core tests passed successfully!\n";

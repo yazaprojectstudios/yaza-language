@@ -148,6 +148,62 @@ static napi_value fn_limiter_create(napi_env env, napi_callback_info info) {
     return ext;
 }
 
+static napi_value fn_limiter_create_shared(napi_env env, napi_callback_info info) {
+    size_t argc = 4;
+    napi_value args[4];
+    if (napi_get_cb_info(env, info, &argc, args, NULL, NULL) != napi_ok || argc < 4) {
+        return throw_err(env, "EINVAL", "limiterCreateShared expects (shmName, capacity, refillPerSec, maxKeys)");
+    }
+    char *shm_name = NULL;
+    size_t slen = 0;
+    if (!get_utf8_alloc(env, args[0], &shm_name, &slen)) {
+        return throw_err(env, "EINVAL", "shmName must be a string");
+    }
+    int64_t cap = 0, refill = 0, max_keys = 0;
+    if (napi_get_value_int64(env, args[1], &cap) != napi_ok ||
+        napi_get_value_int64(env, args[2], &refill) != napi_ok ||
+        napi_get_value_int64(env, args[3], &max_keys) != napi_ok) {
+        free(shm_name);
+        return throw_err(env, "EINVAL", "Rate limiter parameters must be integers");
+    }
+    int64_t h = yaza_core_v1_limiter_create_shared(shm_name, cap, refill, max_keys);
+    free(shm_name);
+    if (h <= 0) {
+        return throw_err(env, "EINVAL", "Failed to create/attach shared memory rate limiter");
+    }
+    YazaNodeLimiterWrap *w = (YazaNodeLimiterWrap *)calloc(1, sizeof(YazaNodeLimiterWrap));
+    if (!w) {
+        (void)yaza_core_v1_limiter_destroy(h);
+        return throw_err(env, "ENOMEM", "Out of memory");
+    }
+    w->handle = h;
+    napi_value ext;
+    if (napi_create_external(env, w, limiter_finalize, NULL, &ext) != napi_ok) {
+        (void)yaza_core_v1_limiter_destroy(h);
+        free(w);
+        return throw_err(env, "EINTERNAL", "Failed to wrap shared limiter handle");
+    }
+    return ext;
+}
+
+static napi_value fn_limiter_unlink_shared(napi_env env, napi_callback_info info) {
+    size_t argc = 1;
+    napi_value args[1];
+    if (napi_get_cb_info(env, info, &argc, args, NULL, NULL) != napi_ok || argc < 1) {
+        return throw_err(env, "EINVAL", "limiterUnlinkShared expects (shmName)");
+    }
+    char *shm_name = NULL;
+    size_t slen = 0;
+    if (!get_utf8_alloc(env, args[0], &shm_name, &slen)) {
+        return throw_err(env, "EINVAL", "shmName must be a string");
+    }
+    (void)yaza_core_v1_limiter_unlink_shared(shm_name);
+    free(shm_name);
+    napi_value undef;
+    napi_get_undefined(env, &undef);
+    return undef;
+}
+
 static napi_value fn_limiter_allow(napi_env env, napi_callback_info info) {
     size_t argc = 3;
     napi_value args[3];
@@ -771,6 +827,8 @@ static napi_value init_module(napi_env env, napi_value exports) {
         {"hasAsymmetricJwt", NULL, fn_has_asymmetric_jwt, NULL, NULL, NULL, napi_default, NULL},
         {"constantTimeEquals", NULL, fn_constant_time_eq, NULL, NULL, NULL, napi_default, NULL},
         {"limiterCreate", NULL, fn_limiter_create, NULL, NULL, NULL, napi_default, NULL},
+        {"limiterCreateShared", NULL, fn_limiter_create_shared, NULL, NULL, NULL, napi_default, NULL},
+        {"limiterUnlinkShared", NULL, fn_limiter_unlink_shared, NULL, NULL, NULL, napi_default, NULL},
         {"limiterAllow", NULL, fn_limiter_allow, NULL, NULL, NULL, napi_default, NULL},
         {"limiterClose", NULL, fn_limiter_close, NULL, NULL, NULL, napi_default, NULL},
         {"sha256Hex", NULL, fn_sha256_hex, NULL, NULL, NULL, napi_default, NULL},

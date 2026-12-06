@@ -88,6 +88,19 @@ def test_core_primitives():
     finally:
         eng.close()
 
+    shm_name = f"py_shm_{os.getpid()}"
+    YazaRateLimiter.unlink_shared(shm_name)
+    s1 = YazaRateLimiter(capacity=2, refill_per_sec=1, max_keys=256, shared_name=shm_name)
+    s2 = YazaRateLimiter(capacity=2, refill_per_sec=1, max_keys=256, shared_name=shm_name)
+    try:
+        assert s1.allow("py:shared").allowed is True
+        assert s2.allow("py:shared").allowed is True
+        assert s1.allow("py:shared").allowed is False
+    finally:
+        s1.close()
+        s2.close()
+        YazaRateLimiter.unlink_shared(shm_name)
+
     print(
         f"Python yaza_core tests passed! (core={YazaSecurity.version()}, "
         f"argon2={YazaSecurity.has_argon2()}, asym_jwt={YazaSecurity.has_asymmetric_jwt()})"

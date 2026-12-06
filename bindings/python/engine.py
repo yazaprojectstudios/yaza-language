@@ -36,6 +36,7 @@ def create_engine(
     rate_limit_capacity: int = 120,
     rate_limit_refill_per_sec: int = 20,
     rate_limit_max_keys: int = 65536,
+    shared_limiter_name: Optional[str] = None,
 ) -> YazaEngine:
     if mode not in ("accelerate", "full"):
         raise ValueError("mode must be 'accelerate' or 'full'")
@@ -43,6 +44,7 @@ def create_engine(
         capacity=rate_limit_capacity,
         refill_per_sec=rate_limit_refill_per_sec,
         max_keys=rate_limit_max_keys,
+        shared_name=shared_limiter_name,
     )
     db = None
     if db_dir:

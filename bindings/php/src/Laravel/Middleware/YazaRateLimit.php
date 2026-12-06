@@ -13,10 +13,23 @@ use Yaza\Core\YazaRateLimiter;
 final class YazaRateLimit
 {
     private YazaRateLimiter $limiter;
+    /** @var callable(string, int): array{allowed: bool, retry_after_ms?: int}|null */
+    private $clusterStore;
 
-    public function __construct(?YazaRateLimiter $limiter = null)
+    /**
+     * @param callable(string, int): array{allowed: bool, retry_after_ms?: int}|null $clusterStore
+     */
+    public function __construct(?YazaRateLimiter $limiter = null, ?callable $clusterStore = null)
     {
-        $this->limiter = $limiter ?? YazaRateLimiter::create(120, 20, 65536);
+        $shared = getenv('YAZA_RL_SHARED_NAME');
+        $this->limiter = $limiter ?? YazaRateLimiter::create(
+            120,
+            20,
+            65536,
+            null,
+            is_string($shared) && $shared !== '' ? $shared : null
+        );
+        $this->clusterStore = $clusterStore;
     }
 
     /**
@@ -30,6 +43,17 @@ final class YazaRateLimit
         $path = method_exists($request, 'path') ? (string)$request->path() : ($_SERVER['REQUEST_URI'] ?? '/');
         $key = $ip . ':' . $path;
         $decision = $this->limiter->allow($key, $cost);
+
+        if ($decision['allowed'] && $this->clusterStore !== null) {
+            $cd = ($this->clusterStore)($key, $cost);
+            if (($cd['allowed'] ?? true) === false) {
+                $decision = [
+                    'allowed' => false,
+                    'remaining' => 0,
+                    'retry_after_ms' => (int)($cd['retry_after_ms'] ?? 1000),
+                ];
+            }
+        }
 
         if (!$decision['allowed']) {
             $retrySec = max(1, (int)ceil($decision['retry_after_ms'] / 1000));

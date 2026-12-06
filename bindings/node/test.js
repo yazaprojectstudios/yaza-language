@@ -115,7 +115,37 @@ try {
         jwMw(req, { statusCode: 200, setHeader() {}, end() {} }, () => {});
         assert.strictEqual(req.yazaClaims.sub, 'rs-node');
       }
-      console.log('Node.js N-API + Full Mode (Pg/Sqlite/RS256 JWK) tests passed!');
+
+      // 5. Process-shared mmap limiter + clusterStore hook
+      const shmName = `node_shm_${process.pid}`;
+      YazaRateLimiter.unlinkShared(shmName);
+      const s1 = new YazaRateLimiter(3, 1, 256, { sharedName: shmName });
+      const s2 = new YazaRateLimiter(3, 1, 256, { sharedName: shmName });
+      assert.strictEqual(s1.allow('ip:shared').allowed, true);
+      assert.strictEqual(s2.allow('ip:shared').allowed, true);
+      assert.strictEqual(s1.allow('ip:shared').allowed, true);
+      assert.strictEqual(s2.allow('ip:shared').allowed, false);
+      s1.close();
+      s2.close();
+      YazaRateLimiter.unlinkShared(shmName);
+
+      // Verify optional clusterStore middleware hook (e.g. Redis) triggers 429 cleanly
+      await new Promise((resolve, reject) => {
+        const clMw = middleware.rateLimit({
+          capacity: 100,
+          refillPerSec: 10,
+          clusterStore: { allow: async () => ({ allowed: false, retryAfterMs: 2500 }) },
+        });
+        const r = { statusCode: 200, headers: {}, body: '', setHeader(k, v) { this.headers[k] = v; }, end(b) { this.body = b; resolve(); } };
+        clMw({ ip: '1.2.3.4', path: '/api' }, r, () => reject(new Error('must be denied by clusterStore')));
+        setTimeout(() => {
+          assert.strictEqual(r.statusCode, 429);
+          clMw.close();
+          resolve();
+        }, 20);
+      });
+
+      console.log('Node.js N-API + Full Mode (Pg/Sqlite/RS256/SHM/Cluster) tests passed!');
     } finally {
       eng.close();
       client.close();

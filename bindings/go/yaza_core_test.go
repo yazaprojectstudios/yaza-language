@@ -169,6 +169,29 @@ func TestYazaCoreAndYazaBase(t *testing.T) {
 	if HasAsymmetricJwt() {
 		testAsymmetricJWTs(t, now)
 	}
+
+	shmName := "go_shm_test"
+	UnlinkSharedRateLimiter(shmName)
+	defer UnlinkSharedRateLimiter(shmName)
+	sh1, err := NewSharedRateLimiter(shmName, 2, 1, 256)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sh1.Close()
+	sh2, err := NewSharedRateLimiter(shmName, 2, 1, 256)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sh2.Close()
+	if d, err := sh1.Allow("go:shm", 1); err != nil || !d.Allowed {
+		t.Fatalf("expected 1st SHM allow, got %+v err=%v", d, err)
+	}
+	if d, err := sh2.Allow("go:shm", 1); err != nil || !d.Allowed {
+		t.Fatalf("expected 2nd SHM allow, got %+v err=%v", d, err)
+	}
+	if d, err := sh1.Allow("go:shm", 1); err != nil || d.Allowed {
+		t.Fatalf("expected 3rd SHM deny, got %+v err=%v", d, err)
+	}
 }
 
 func makeSignedJWT(header any, claims any, sign func([]byte) ([]byte, error)) string {

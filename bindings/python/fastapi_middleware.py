@@ -13,11 +13,23 @@ from yaza_core import YazaCoreError, YazaRateLimiter, YazaSecurity
 
 
 class YazaRateLimitMiddleware:
-    """ASGI HTTP middleware enforcing native 64-shard LRU token-bucket rate limits."""
+    """ASGI HTTP middleware enforcing native 64-shard LRU (or process-shared) token-bucket limits."""
 
-    def __init__(self, app: Callable, capacity: int = 120, refill_per_sec: int = 20, max_keys: int = 65536):
+    def __init__(
+        self,
+        app: Callable,
+        capacity: int = 120,
+        refill_per_sec: int = 20,
+        max_keys: int = 65536,
+        shared_name: str | None = None,
+        cluster_store: Any = None,
+    ):
         self.app = app
-        self.limiter = YazaRateLimiter(capacity=capacity, refill_per_sec=refill_per_sec, max_keys=max_keys)
+        self.cluster_store = cluster_store
+        eff_shared = shared_name or os.environ.get("YAZA_RL_SHARED_NAME") or None
+        self.limiter = YazaRateLimiter(
+            capacity=capacity, refill_per_sec=refill_per_sec, max_keys=max_keys, shared_name=eff_shared
+        )
 
     async def __call__(self, scope: dict, receive: Callable, send: Callable) -> None:
         if scope.get("type") != "http":
@@ -26,10 +38,20 @@ class YazaRateLimitMiddleware:
 
         client = scope.get("client") or ("127.0.0.1", 0)
         path = scope.get("path") or "/"
-        decision = self.limiter.allow(f"{client[0]}:{path}", 1)
-        if not decision.allowed:
-            retry_sec = str(max(1, math.ceil(decision.retry_after_ms / 1000.0))).encode("ascii")
-            body = json.dumps({"error": "rate_limited", "retry_after_ms": decision.retry_after_ms}).encode("utf-8")
+        rl_key = f"{client[0]}:{path}"
+        decision = self.limiter.allow(rl_key, 1)
+        allowed = decision.allowed
+        retry_ms = decision.retry_after_ms
+        if allowed and self.cluster_store is not None:
+            cres = self.cluster_store.allow(rl_key, 1)
+            if hasattr(cres, "__await__"):
+                cres = await cres
+            if isinstance(cres, dict) and cres.get("allowed") is False:
+                allowed = False
+                retry_ms = int(cres.get("retry_after_ms", 1000))
+        if not allowed:
+            retry_sec = str(max(1, math.ceil(retry_ms / 1000.0))).encode("ascii")
+            body = json.dumps({"error": "rate_limited", "retry_after_ms": retry_ms}).encode("utf-8")
             await send({
                 "type": "http.response.start",
                 "status": 429,

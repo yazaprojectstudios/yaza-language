@@ -87,6 +87,12 @@ def get_core_lib(lib_path: Optional[str] = None) -> ctypes.CDLL:
 
     lib.yaza_core_v1_limiter_create.argtypes = [ctypes.c_int64, ctypes.c_int64, ctypes.c_int64]
     lib.yaza_core_v1_limiter_create.restype = ctypes.c_int64
+    lib.yaza_core_v1_limiter_create_shared.argtypes = [
+        ctypes.c_char_p, ctypes.c_int64, ctypes.c_int64, ctypes.c_int64
+    ]
+    lib.yaza_core_v1_limiter_create_shared.restype = ctypes.c_int64
+    lib.yaza_core_v1_limiter_unlink_shared.argtypes = [ctypes.c_char_p]
+    lib.yaza_core_v1_limiter_unlink_shared.restype = ctypes.c_int32
     lib.yaza_core_v1_limiter_allow.argtypes = [
         ctypes.c_int64,
         ctypes.c_char_p,
@@ -190,11 +196,28 @@ def _consume_owned_str(lib: ctypes.CDLL, ptr_box: ctypes.c_void_p, len_box: ctyp
 
 
 class YazaRateLimiter:
-    def __init__(self, capacity: int = 120, refill_per_sec: int = 20, max_keys: int = 65536):
+    def __init__(
+        self,
+        capacity: int = 120,
+        refill_per_sec: int = 20,
+        max_keys: int = 65536,
+        shared_name: Optional[str] = None,
+    ):
         self._lib = get_core_lib()
-        self._handle = int(self._lib.yaza_core_v1_limiter_create(capacity, refill_per_sec, max_keys))
+        if shared_name:
+            self._handle = int(
+                self._lib.yaza_core_v1_limiter_create_shared(
+                    shared_name.encode("utf-8"), capacity, refill_per_sec, max_keys
+                )
+            )
+        else:
+            self._handle = int(self._lib.yaza_core_v1_limiter_create(capacity, refill_per_sec, max_keys))
         if self._handle <= 0:
             raise YazaCoreError("Failed to create native rate limiter")
+
+    @staticmethod
+    def unlink_shared(shared_name: str) -> None:
+        get_core_lib().yaza_core_v1_limiter_unlink_shared(shared_name.encode("utf-8"))
 
     def allow(self, key: str, cost: int = 1) -> RateLimitDecision:
         if self._handle <= 0:

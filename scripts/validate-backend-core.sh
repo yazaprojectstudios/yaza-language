@@ -191,6 +191,48 @@ int main(int argc, char **argv) {
     for (int i = 0; i < 8; i++) assert(pthread_join(threads[i], NULL) == 0);
     assert(yaza_core_v1_limiter_destroy(mt_lim) == YAZA_CORE_OK);
 
+    // 8d. Cross-process mmap Shared-Memory Rate Limiter across 4 forked processes
+    char shm_id[64];
+    snprintf(shm_id, sizeof(shm_id), "yaza_val_shm_%ld", (long)getpid());
+    yaza_core_v1_limiter_unlink_shared(shm_id);
+    int64_t sh_parent = yaza_core_v1_limiter_create_shared(shm_id, 10, 1, 256);
+    assert(sh_parent > 0);
+    int pipes[4][2];
+    pid_t kids[4];
+    for (int p = 0; p < 4; p++) {
+        assert(pipe(pipes[p]) == 0);
+        kids[p] = fork();
+        if (kids[p] == 0) {
+            close(pipes[p][0]);
+            int64_t sh_child = yaza_core_v1_limiter_create_shared(shm_id, 10, 1, 256);
+            assert(sh_child > 0);
+            int allowed_cnt = 0;
+            YazaCoreRateLimitDecisionV1 sdec;
+            for (int r = 0; r < 10; r++) {
+                if (yaza_core_v1_limiter_allow(sh_child, "shared-client", 13, 1, &sdec) == YAZA_CORE_OK && sdec.allowed == 1) {
+                    allowed_cnt++;
+                }
+            }
+            (void)yaza_core_v1_limiter_destroy(sh_child);
+            assert(write(pipes[p][1], &allowed_cnt, sizeof(allowed_cnt)) == sizeof(allowed_cnt));
+            close(pipes[p][1]);
+            _exit(0);
+        }
+        close(pipes[p][1]);
+    }
+    int total_allowed = 0;
+    for (int p = 0; p < 4; p++) {
+        int c_cnt = 0;
+        assert(read(pipes[p][0], &c_cnt, sizeof(c_cnt)) == sizeof(c_cnt));
+        close(pipes[p][0]);
+        int wst = 0;
+        assert(waitpid(kids[p], &wst, 0) == kids[p] && WIFEXITED(wst) && WEXITSTATUS(wst) == 0);
+        total_allowed += c_cnt;
+    }
+    assert(total_allowed == 10);
+    assert(yaza_core_v1_limiter_destroy(sh_parent) == YAZA_CORE_OK);
+    assert(yaza_core_v1_limiter_unlink_shared(shm_id) == YAZA_CORE_OK);
+
     // 9. Compiled .yz --shared modules (numeric & request)
     if (argc >= 5) {
         YazaCoreModuleV1 *m_num = yaza_core_v1_module_open(argv[3]);

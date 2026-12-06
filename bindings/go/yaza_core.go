@@ -65,6 +65,30 @@ func NewRateLimiter(capacity, refillPerSec, maxKeys int64) (*RateLimiter, error)
 	return &RateLimiter{handle: h}, nil
 }
 
+// NewSharedRateLimiter creates or attaches to a process-shared mmap 64-shard rate limiter.
+func NewSharedRateLimiter(shmName string, capacity, refillPerSec, maxKeys int64) (*RateLimiter, error) {
+	if len(shmName) == 0 {
+		return nil, errors.New("shmName must not be empty")
+	}
+	cName := C.CString(shmName)
+	defer C.free(unsafe.Pointer(cName))
+	h := int64(C.yaza_core_v1_limiter_create_shared(cName, C.int64_t(capacity), C.int64_t(refillPerSec), C.int64_t(maxKeys)))
+	if h <= 0 {
+		return nil, errors.New("failed to create or attach shared memory rate limiter")
+	}
+	return &RateLimiter{handle: h}, nil
+}
+
+// UnlinkSharedRateLimiter removes the named POSIX shared memory segment.
+func UnlinkSharedRateLimiter(shmName string) {
+	if len(shmName) == 0 {
+		return
+	}
+	cName := C.CString(shmName)
+	defer C.free(unsafe.Pointer(cName))
+	C.yaza_core_v1_limiter_unlink_shared(cName)
+}
+
 func (l *RateLimiter) Allow(key string, cost int64) (RateLimitDecision, error) {
 	if l == nil || l.handle <= 0 {
 		return RateLimitDecision{}, errors.New("rate limiter handle is closed")

@@ -5,7 +5,8 @@ export interface RateLimitDecision {
 }
 
 export class YazaRateLimiter {
-  constructor(capacity?: number, refillPerSec?: number, maxKeys?: number);
+  constructor(capacity?: number, refillPerSec?: number, maxKeys?: number, options?: { sharedName?: string });
+  static unlinkShared(sharedName: string): void;
   allow(key: string, cost?: number): RateLimitDecision;
   close(): void;
 }
@@ -85,7 +86,15 @@ export function createEngine(options?: {
 export function connect(dirPath: string, dbName?: string, cliPath?: string | null): YazaBaseClient;
 
 export const middleware: {
-  rateLimit(options?: { capacity?: number; refillPerSec?: number; maxKeys?: number; cost?: number; keyFn?: (req: any) => string }): any;
+  rateLimit(options?: {
+    capacity?: number;
+    refillPerSec?: number;
+    maxKeys?: number;
+    cost?: number;
+    sharedName?: string;
+    clusterStore?: { allow(key: string, cost: number): Promise<{ allowed: boolean; retryAfterMs?: number }> | { allowed: boolean; retryAfterMs?: number } };
+    keyFn?: (req: any) => string;
+  }): any;
   jwtAuth(options?: {
     alg?: 'HS256' | 'RS256' | 'ES256' | 'EdDSA';
     secret?: string;

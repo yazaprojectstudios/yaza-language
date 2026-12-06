@@ -7,6 +7,8 @@ function createMiddleware({ YazaRateLimiter, YazaSecurity }) {
     const refillPerSec = options.refillPerSec ?? 20;
     const maxKeys = options.maxKeys ?? 65536;
     const cost = options.cost ?? 1;
+    const sharedName = options.sharedName || process.env.YAZA_RL_SHARED_NAME || null;
+    const clusterStore = options.clusterStore || null;
     const keyFn =
       options.keyFn ||
       ((req) => {
@@ -18,27 +20,49 @@ function createMiddleware({ YazaRateLimiter, YazaSecurity }) {
         return `${ip}:${req.path || req.url || '/'}`;
       });
 
-    const limiter = new YazaRateLimiter(capacity, refillPerSec, maxKeys);
+    const limiter = new YazaRateLimiter(
+      capacity,
+      refillPerSec,
+      maxKeys,
+      sharedName ? { sharedName } : {}
+    );
+
+    function send429(res, retryAfterMs) {
+      const retrySec = Math.max(1, Math.ceil(retryAfterMs / 1000));
+      if (typeof res.setHeader === 'function') {
+        res.setHeader('X-RateLimit-Remaining', '0');
+        res.setHeader('Retry-After', String(retrySec));
+      }
+      if (typeof res.status === 'function' && typeof res.json === 'function') {
+        return res.status(429).json({
+          error: 'rate_limited',
+          retryAfterMs,
+        });
+      }
+      res.statusCode = 429;
+      if (typeof res.setHeader === 'function') res.setHeader('Content-Type', 'application/json');
+      return res.end(JSON.stringify({ error: 'rate_limited', retryAfterMs }));
+    }
 
     function expressRateLimit(req, res, next) {
-      const decision = limiter.allow(String(keyFn(req)), cost);
+      const rlKey = String(keyFn(req));
+      const decision = limiter.allow(rlKey, cost);
       if (typeof res.setHeader === 'function') {
         res.setHeader('X-RateLimit-Remaining', String(decision.remaining));
       }
       if (!decision.allowed) {
-        const retrySec = Math.max(1, Math.ceil(decision.retryAfterMs / 1000));
-        if (typeof res.setHeader === 'function') {
-          res.setHeader('Retry-After', String(retrySec));
-        }
-        if (typeof res.status === 'function' && typeof res.json === 'function') {
-          return res.status(429).json({
-            error: 'rate_limited',
-            retryAfterMs: decision.retryAfterMs,
-          });
-        }
-        res.statusCode = 429;
-        if (typeof res.setHeader === 'function') res.setHeader('Content-Type', 'application/json');
-        return res.end(JSON.stringify({ error: 'rate_limited', retryAfterMs: decision.retryAfterMs }));
+        return send429(res, decision.retryAfterMs);
+      }
+      if (clusterStore && typeof clusterStore.allow === 'function') {
+        Promise.resolve(clusterStore.allow(rlKey, cost))
+          .then((cd) => {
+            if (cd && cd.allowed === false) {
+              return send429(res, cd.retryAfterMs ?? 1000);
+            }
+            return next();
+          })
+          .catch(() => next());
+        return;
       }
       return next();
     }

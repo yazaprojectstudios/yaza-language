@@ -22,14 +22,28 @@ final class YazaRateLimiter
         $this->handle = $handle;
     }
 
-    public static function create(int $capacity, int $refillPerSec, int $maxKeys = 65536, ?string $libPath = null): self
-    {
+    public static function create(
+        int $capacity,
+        int $refillPerSec,
+        int $maxKeys = 65536,
+        ?string $libPath = null,
+        ?string $sharedName = null
+    ): self {
         $ffi = YazaCore::ffi($libPath);
-        $handle = (int)$ffi->yaza_core_v1_limiter_create($capacity, $refillPerSec, $maxKeys);
+        if ($sharedName !== null && $sharedName !== '') {
+            $handle = (int)$ffi->yaza_core_v1_limiter_create_shared($sharedName, $capacity, $refillPerSec, $maxKeys);
+        } else {
+            $handle = (int)$ffi->yaza_core_v1_limiter_create($capacity, $refillPerSec, $maxKeys);
+        }
         if ($handle <= 0) {
             throw new InvalidArgumentException('Failed to create YazaRateLimiter with provided parameters.');
         }
         return new self($ffi, $handle);
+    }
+
+    public static function unlinkShared(string $sharedName, ?string $libPath = null): void
+    {
+        YazaCore::ffi($libPath)->yaza_core_v1_limiter_unlink_shared($sharedName);
     }
 
     /**

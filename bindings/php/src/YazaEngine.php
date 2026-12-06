@@ -35,7 +35,8 @@ final class YazaEngine
      *   yazabase_bin?: string|null,
      *   rl_capacity?: int,
      *   rl_refill_per_sec?: int,
-     *   rl_max_keys?: int
+     *   rl_max_keys?: int,
+     *   rl_shared_name?: string|null
      * } $config
      */
     public static function boot(array $config = []): self
@@ -44,10 +45,13 @@ final class YazaEngine
         if ($mode !== 'accelerate' && $mode !== 'full') {
             throw new InvalidArgumentException("Invalid YazaEngine mode: $mode (expected 'accelerate' or 'full')");
         }
+        $shared = $config['rl_shared_name'] ?? (getenv('YAZA_RL_SHARED_NAME') ?: null);
         $limiter = YazaRateLimiter::create(
             (int)($config['rl_capacity'] ?? (getenv('YAZA_RL_CAPACITY') ?: 120)),
             (int)($config['rl_refill_per_sec'] ?? (getenv('YAZA_RL_REFILL_PER_SEC') ?: 20)),
-            (int)($config['rl_max_keys'] ?? (getenv('YAZA_RL_MAX_KEYS') ?: 65536))
+            (int)($config['rl_max_keys'] ?? (getenv('YAZA_RL_MAX_KEYS') ?: 65536)),
+            null,
+            is_string($shared) && $shared !== '' ? $shared : null
         );
         $db = null;
         $pdo = null;
