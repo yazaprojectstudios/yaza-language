@@ -4,6 +4,17 @@ All notable changes to the **YAZA Programming Language**, **YazaBase SQL Engine*
 
 ---
 
+## [v1.4.0] — 2026-12-06
+
+### `direct_per_core` Reactor, Streaming `TextBuffer` / `view`, RFC-0013 Guardrails & Multi-Language `libyaza_core` Engine
+- **Thread-per-Core Direct Reactor & Round-Robin Connection Distribution (`runtime/src/yaza_reactor_v1.inc`, `std/server.yz`):** Added lock-free `direct_per_core` execution (`yaza_reactor_v1_server_set_direct` / `YAZA_REACTOR_DIRECT=1`) where workers drive their own `kqueue`/`epoll` loop with partitioned `direct_free_stack`, inline request buffers, write-first socket replies, and cross-loop `accept_rr` / `accept_q` handoff so XNU/macOS `SO_REUSEPORT` spreads keep-alive sockets evenly across all cores.
+- **Single-Pass C HTTP Parser, SWAR JSON/HTML Escapers & Zero-Join Wire Formatters (`runtime/src/yaza_runtime_v1.c`, `compiler/core_yir.yz`, `compiler/core_llvm.yz`, `std/http.yz`, `std/json.yz`, `std/html.yz`, `std/web/request.yz`, `std/web/response.yz`):** Replaced multi-pass `.yz` character loops with `rt_http_parse_meta`, `rt_http_wants_close`, 8-byte SWAR `rt_json_escape_fast` / `rt_html_escape_fast` / `rt_html_escape_strict`, and single-buffer `rt_http_format_wire` / `rt_web_format_wire` while preserving strict RFC 9112 request-smuggling, header-validation, and UTF-8 invariants.
+- **Arena-Backed Streaming `TextBuffer` & Zero-Concat `view` Lowering (`compiler/core_hir.yz`, `std/text.yz`, `runtime/src/yaza_runtime_v1.c`):** Added `text_buf_new`, `text_buf_push`, `text_buf_push_num`, `text_buf_push_json`, `text_buf_push_html`, and O(1) zero-copy `text_buf_finish`, and rewrote `view` compilation (`core_expand_views` / `core_emit_view_markup_line`) to stream literals and escaped `{{ ... }}` interpolations directly into a pre-sized arena buffer (`163,647 RPS` `/healthz`, `163,052 RPS` 16-item JSON, `151,604 RPS` 16-row SSR HTML at `c=8`, `0` failed over `50,000` requests; `templates/minimal-api`: `166,114` `/healthz` and `179,124 RPS` `/api/v1/items`).
+- **RFC-0013 `execution_mode` & Non-Blocking Guardrails (`std/config/api_config.yz`, `templates/{minimal-api,web}/yaza.toml`, `docs/rfcs/0013-per-endpoint-qos-bulkheads.md`):** Added per-profile `execution_mode` (`"worker_pool"` | `"direct_per_core"`), fail-closed validation rejecting `worker_pool` profiles or blocking SQL/external DBs (`postgresql`, `mysql`, `mssql`, `database.url`) under `event_loop = "direct_per_core"`, kept `async_edge_triggered` default for `--fullstack`/`--microservice`/`--api`, and switched stateless `--minimal-api` and `--web` templates to `direct_per_core`.
+- **YAZA Backend Core Engine (`libyaza_core`) & Polyglot Native Bindings (`bindings/{node,php,python,go}`, `yaza build --shared`, `scripts/validate-backend-core.sh`):** Shipped C ABI `libyaza_core` in dual `accelerate` and `full` modes (Process-Shared SHM LRU Rate Limiter, cluster store hooks, HS256/RS256/ES256/EdDSA JWT, Argon2id, SSRF firewall, XSS escaping, YazaBase embedded SQL + `M|` typed JSON + Postgres/MySQL/SQLite/PDO/DB-API 2.0 adapters), `yaza build --shared` `.yz` compiled native modules, Node.js N-API (`3.39M ops/s` RateLimiter), PHP/Laravel FFI (`4.36M ops/s` RateLimiter + `preload.php`), Python `ctypes`, Go CGO, and Linux Docker ASan/Argon2/SHM CI verification.
+
+---
+
 ## [v1.3.3] — 2026-12-05
 
 ### Native Batch List Literals (`10.65M scopes/s`), Expanded SQLi SAST, Parser Hardening & Live Fullstack DAST

@@ -1,23 +1,23 @@
 # YAZA
 
 [![License](https://img.shields.io/badge/License-Apache%202.0-blue.svg)](LICENSE)
-[![Release](https://img.shields.io/badge/Release-v1.3.3-green.svg)](https://github.com/yazaprojectstudios/yaza-language/releases)
+[![Release](https://img.shields.io/badge/Release-v1.4.0-green.svg)](https://github.com/yazaprojectstudios/yaza-language/releases)
 [![Build Matrix](https://img.shields.io/badge/Platforms-macOS%20%7C%20Linux%20%7C%20Windows%20%7C%20Android%20%26%20iOS%20ARM64-blue.svg)](https://github.com/yazaprojectstudios/yaza-language/actions)
 [![Zero-GC](https://img.shields.io/badge/Memory-Zero--GC%20%28Scoped%20Arenas%29-mint.svg)](#memory-model-arena_scope)
-[![Benchmarks](https://img.shields.io/badge/Loopback%20API-118%2C338%20req%2Fs%20%7C%20240%20%C2%B5s%20p50-yellowgreen.svg)](#benchmarks)
-[![YazaBase](https://img.shields.io/badge/YazaBase%201.3.3-5.12%20%C2%B5s%20PK%20%7C%20SCRAM--SHA--256-teal.svg)](#database-support--binary-format-ybif)
+[![Benchmarks](https://img.shields.io/badge/Direct--Reactor-179%2C124%20req%2Fs%20%7C%2045%20%C2%B5s-yellowgreen.svg)](#benchmarks)
+[![YazaBase](https://img.shields.io/badge/YazaBase%201.4.0-5.12%20%C2%B5s%20PK%20%7C%20SCRAM--SHA--256-teal.svg)](#database-support--binary-format-ybif)
 
-**YAZA** is an **all-in-one self-hosted systems programming language** designed to build your entire stack in one native language: high-concurrency cloud backends, single-binary fullstack web applications, native mobile core engines, statistical/data-science pipelines, and ACID SQL databases. It compiles directly to native machine code via **LLVM** (`-O2`), eliminates garbage collection pauses using deterministic **Scoped Arenas (`arena_scope`)**, and ships with **YazaBase 1.3.3** (a built-in ACID Clustered B+Tree SQL engine — embedded & clustered HA/PostgreSQL-compatible with persistent `session` co-process pooling, RFC 5802 `SCRAM-SHA-256`, AES-256 Page Encryption, Vector Search/HNSW, FTS BM25, PITR/CDC, FNV-1a Sharding, Migrations & JSONB `YJB1`), the **YBIF** binary interchange format, AppSec standard-library protections, and the **Mobile Native Engine (RFC 0010)** for Android and iOS.
+**YAZA** is an **all-in-one self-hosted systems programming language** designed to build your entire stack in one native language: high-concurrency cloud backends, single-binary fullstack web applications, native mobile core engines, statistical/data-science pipelines, and ACID SQL databases. It compiles directly to native machine code via **LLVM** (`-O2`), eliminates garbage collection pauses using deterministic **Scoped Arenas (`arena_scope`)**, and ships with **YazaBase 1.4.0** (a built-in ACID Clustered B+Tree SQL engine — embedded & clustered HA/PostgreSQL-compatible with persistent `session` co-process pooling, RFC 5802 `SCRAM-SHA-256`, AES-256 Page Encryption, Vector Search/HNSW, FTS BM25, PITR/CDC, FNV-1a Sharding, Migrations & JSONB `YJB1`), the **YBIF** binary interchange format, **YAZA Backend Core FFI (`libyaza_core`)**, AppSec standard-library protections, and the **Mobile Native Engine (RFC 0010)** for Android and iOS.
 
 ---
 
-## Key Features & Four Core Technology Pillars (`v1.3.3`)
+## Key Features & Four Core Technology Pillars (`v1.4.0`)
 
-### v1.3.3 Adversarial Security Hardening, Batch List Lowering & Persistent YazaBase Pooling
-- **Adversarial Security, Fuzzing & HTTP Parser Hardening (`std/http.yz`, `compiler/llvm_cli.yz`, `scripts/validate-security-adversarial.sh`):** Rejects all ASCII whitespace inside HTTP header names (`http_is_token_char`) against request smuggling, detects cross-line / multi-line string-concatenated SQLi sinks via `YZA-SEC-004` (`yaza audit --security`), enforces a 1,984-case SQL/PG Wire adversarial fuzzing suite under `--release` and `ASan/UBSan`, and validates live `--fullstack` DAST probes (SQLi login/stored, XSS escaping, CSRF 403, brute-force 429, raw traversal, CL+TE smuggling).
-- **2.2× Faster `list_literal` Batch Lowering & TLS Borrow Caching (`compiler/llvm_*.yz`, `runtime/src/yaza_arena_v1.inc`):** Consolidated variadic `list_literal` elements into a single batched slice push (`2.19×` faster full-YAZA 200k-scope soak: `40.69 ms -> 18.55 ms` at `5.95 MB` RSS) and accelerated C arena scope throughput to **`37.48M ops/s`** (`26.68 ns/scope`).
-- **Persistent YazaBase Session Pool, Ring Cache & Scoped Read (`runtime/src/yaza_yb_session_v1.inc`, `std/db/yazabase.yz`, `templates/fullstack/`):** Shared startup session + 8-slot persistent `yazabase session` pipe pool, 16-slot HMAC/SHA-256 credential ring cache, and zero-growth `arena_scope` SQL read reuse sustaining **`25,190–26,640 req/s`** on `yaza new --fullstack` `GET /` (SSR + live SQL).
-- **Public-Production AppSec & YazaBase 1.3.3 Server Controls:** `CURLOPT_OPENSOCKETFUNCTION` SSRF guard, CIDR `trusted_proxies`, 64-shard LRU Token Bucket rate limiter, safe CORS builder, explicit `jwt_verify_with_alg`, timestamped `"v1:"` HMAC webhook replay protection, Argon2id (`std/crypto/password.yz`), RFC 5802 `SCRAM-SHA-256` (`16.0 (YazaBase 1.3.3)`), fail-closed non-loopback binds, plus Multi-Reactor (`RFC-0012`) & Per-Endpoint QoS Bulkheads (`RFC-0013`). See [CHANGELOG.md](CHANGELOG.md).
+### v1.4.0 Direct-Reactor Engine (`179k RPS`), Streaming `TextBuffer` & Polyglot `libyaza_core` FFI
+- **`direct_per_core` Reactor & Round-Robin Connection Balancing (`runtime/src/yaza_reactor_v1.inc`, `std/server.yz`):** Thread-per-core `kqueue`/`epoll` mode eliminates cross-thread wakeups and mutexes for non-blocking workloads while distributing keep-alive accepts evenly across cores (`accept_rr`), paired with RFC-0013 per-profile `execution_mode` guardrails in `std/config/api_config.yz` (enabled by default on stateless `--minimal-api` and `--web` templates, while `--fullstack`, `--microservice`, and `--api` retain safe `async_edge_triggered` worker pools).
+- **Single-Pass C SWAR HTTP/JSON/HTML Fast-Paths & Streaming `TextBuffer` (`runtime/src/yaza_runtime_v1.c`, `compiler/core_hir.yz`, `std/text.yz`):** Single-pass RFC 9112 header parsing (`rt_http_parse_meta`), zero-join wire formatting (`rt_http_format_wire` / `rt_web_format_wire`), strict SWAR escaping (`rt_json_escape_fast`, `rt_html_escape_strict`), and zero-concat `view` lowering onto `text_buf_*` push **`templates/minimal-api` to `166,114 RPS` (`/healthz`, `0.048 ms`) / `179,124 RPS` (`/api/v1/items`, `0.045 ms`)** and **Direct-Reactor Arena-SSR to `163,647 RPS` (`/healthz`) / `163,052 RPS` (16-item JSON) / `151,604 RPS` (16-row SSR HTML)** on `06 Dec 2026`.
+- **Polyglot `libyaza_core` Engine (`bindings/{node,php,python,go}`, `yaza build --shared`):** Reusable C ABI & native bindings for **Node.js (N-API)** (`3.39M ops/s` RateLimiter, `1.27M ops/s` JWT HS256), **PHP/Laravel (FFI)** (`4.36M ops/s` RateLimiter), **Python/FastAPI (`ctypes`)**, and **Go (CGO)** with dual `accelerate`/`full` modes, Process-Shared SHM rate limiting, RS256/ES256/EdDSA JWT, SSRF/XSS guards, and embedded YazaBase + SQL adapters.
+- **v1.3.3 Foundation Preserved:** Batch `list_literal` lowering (`10.65M scopes/s`), multi-line `YZA-SEC-004` SQLi SAST, 1,984-case adversarial fuzzing & live `--fullstack` DAST (`validate-security-adversarial.sh`), and persistent `yazabase session` pool (`25,190–26,640 req/s` fullstack SSR+SQL). See [CHANGELOG.md](CHANGELOG.md).
 
 1. **Mobile Native Engine (RFC 0010 — Android & iOS ARM64):**
    - **LLVM AOT ARM64 Native Core Engine** (zero JIT, zero Garbage Collector) structured with modular MVI/Outbox `src/` modules (`state/`, `actions/`, `domain/`, `effects/`), `"YBIF"` binary state snapshots, task arenas, and embedded `YazaBase` (`--export-request` via `std/db/yazabase_mobile_kv`), connected to `"Welcome to YAZA Mobile"` 100% native Dumb UI (**Kotlin** on Android, **Swift / SwiftUI** on iOS) through the versioned **Thin C ABI Bridge** (`runtime/mobile/include/yaza_mobile_v1.h`, featuring `YAZA_MOBILE_EVENT_V1_ACTION = 4`, `512 KiB` max input payload, explicit buffer ownership, monotonic refcounted handle registry, `0` memory leaks).
@@ -57,14 +57,14 @@ irm https://yazastudios.id/install.ps1 | iex
 ```
 
 ### Manual Release Archives
-Pre-built archives for the released targets are available on the [Releases](https://github.com/yazaprojectstudios/yaza-language/releases/tag/v1.3.3) page and [yazastudios.id/docs/install](https://yazastudios.id/docs/install/):
-- `yaza-1.3.3-darwin-arm64.tar.gz` & `yaza-1.3.3-macos-arm64.pkg` (Apple Silicon)
-- `yaza-1.3.3-darwin-x64.tar.gz` (macOS Intel)
-- `yaza-1.3.3-linux-x64.tar.gz` (Linux x86-64)
-- `yaza-1.3.3-linux-arm64.tar.gz` (Linux ARM64)
-- `yaza-1.3.3-windows-x64.zip` (Windows x64 cross-build)
-- `yazabase-1.3.3-*.tar.gz` / `.zip` (Standalone YazaBase)
-- `yaza-language-support-1.3.3.vsix` (VS Code Extension)
+Pre-built archives for the released targets are available on the [Releases](https://github.com/yazaprojectstudios/yaza-language/releases/tag/v1.4.0) page and [yazastudios.id/docs/install](https://yazastudios.id/docs/install/):
+- `yaza-1.4.0-darwin-arm64.tar.gz` & `yaza-1.4.0-macos-arm64.pkg` (Apple Silicon)
+- `yaza-1.4.0-darwin-x64.tar.gz` (macOS Intel)
+- `yaza-1.4.0-linux-x64.tar.gz` (Linux x86-64)
+- `yaza-1.4.0-linux-arm64.tar.gz` (Linux ARM64)
+- `yaza-1.4.0-windows-x64.zip` (Windows x64 cross-build)
+- `yazabase-1.4.0-*.tar.gz` / `.zip` (Standalone YazaBase)
+- `yaza-language-support-1.4.0.vsix` (VS Code Extension)
 
 The Mobile Native Engine libraries are available from its separately versioned SDK package; the JDBC driver is currently `yazabase-jdbc-1.1.1.jar`.
 
@@ -321,7 +321,7 @@ See [RFC 0012](docs/rfcs/0012-high-traffic-core-architecture.md) and [RFC 0013](
 
 YAZA provides first-class standard library drivers with wire-protocol implementations plus the **YBIF** binary interchange format:
 
-1. **YazaBase 1.3.3 (`std/db/yazabase` & `std/db/yazabase_embedded`):** Tier 1/2/3 Embedded + Clustered ACID SQL engine with 16 KiB Clustered B+Tree indexing, ARIES write-ahead logging, CLOCK LRU Buffer Pool (`5.120 µs` median warm point SELECT, `page_read = 0`), 64-entry Prepared Plan Cache, 10k-row direct streaming aggregates, Group Commit, explicit MVCC (`BEGIN`/`COMMIT`/`ROLLBACK`/`SAVEPOINT`), Transparent Page Encryption (`YDE1`, AES-256-CTR + HMAC), Vector Search (Flat + HNSW), FTS BM25 (`6.76 µs/query`), PITR & CDC, Horizontal FNV-1a Sharding (`70.4 ns/route`), Online Schema Migrations, Native Binary JSONB (`YJB1`), WAL Streaming Replication, Raft-Lite HA, and fail-closed **`pgwire v3`** (`16.0 (YazaBase 1.3.3)` with RFC 5802 `SCRAM-SHA-256`). The separately versioned JDBC 4.2 driver remains `yazabase-jdbc-1.1.1.jar`; mobile KV persistence is exposed through `std/db/yazabase_mobile_kv`.
+1. **YazaBase 1.4.0 (`std/db/yazabase` & `std/db/yazabase_embedded`):** Tier 1/2/3 Embedded + Clustered ACID SQL engine with 16 KiB Clustered B+Tree indexing, ARIES write-ahead logging, CLOCK LRU Buffer Pool (`5.120 µs` median warm point SELECT, `page_read = 0`), 64-entry Prepared Plan Cache, 10k-row direct streaming aggregates, Group Commit, explicit MVCC (`BEGIN`/`COMMIT`/`ROLLBACK`/`SAVEPOINT`), Transparent Page Encryption (`YDE1`, AES-256-CTR + HMAC), Vector Search (Flat + HNSW), FTS BM25 (`6.76 µs/query`), PITR & CDC, Horizontal FNV-1a Sharding (`70.4 ns/route`), Online Schema Migrations, Native Binary JSONB (`YJB1`), WAL Streaming Replication, Raft-Lite HA, and fail-closed **`pgwire v3`** (`16.0 (YazaBase 1.4.0)` with RFC 5802 `SCRAM-SHA-256`). The separately versioned JDBC 4.2 driver remains `yazabase-jdbc-1.1.1.jar`; mobile KV persistence is exposed through `std/db/yazabase_mobile_kv`.
 2. **YBIF Binary Format (`std/ybif` & `yazabase_result_encode_ybif`):** Deterministic binary wire format with 4-byte magic (`YBIF`), versioned header, and length-prefixed typed cells — direct C encoder runs **1.81× faster** & **24.6% smaller** than JSON across `20,000` × 16-row SQL batches (`8.713 ms`, `896 B` vs `15.813 ms`, `1,188 B`); scalar `std/ybif` runs **2.24× faster** & **31.9% smaller** (`4.451 ms`, `49 B` vs `9.954 ms`, `72 B`).
 3. **PostgreSQL (`std/db/postgres` & `std/pg/transport`):** Pure YAZA client implementing PostgreSQL Wire Protocol v3, SCRAM-SHA-256 authentication with channel-binding support, native socket TLS (`SSLRequest` + `libcurl` TLS upgrade + loopback `getpeername` inspection), native 16-byte `CancelRequest`, and typed `DbValue` mapping.
 4. **MySQL (`std/db/mysql`):** Wire Protocol v10 client with `caching_sha2_password` scramble and command batching.
@@ -346,7 +346,17 @@ yazabase restore ./backups my_db ./data_restored
 
 ## Benchmarks
 
-All historical benchmark baselines have been retired; every table below comes from clean, reproducible runs executed on **05 December 2026** (`darwin arm64`, Apple Silicon, `macOS 26.5`, 10 logical CPUs, **`YAZA LLVM 1.3.3 -O2`** & **`yazabase 1.3.3`**, 0 failed requests — [complete v1.3.3 report](docs/benchmarks/v1.3.3-2026-12-05.md)):
+### `v1.4.0` Direct-Reactor & Streaming `TextBuffer` Parity (**06 December 2026**, `darwin arm64`, `/usr/sbin/ab -n 50000 -c 8 -k`, `0` failed requests — [v1.4.0 report](docs/benchmarks/v1.4.0-2026-12-06.md)):
+
+| Runtime & Worker Configuration | `GET /healthz` (RPS / Mean Lat.) | `GET /api/v1/tasks` 16 JSON (RPS / Mean Lat.) | `GET /` 16-row SSR HTML (RPS / Mean Lat.) | RSS Memory |
+| :--- | :--- | :--- | :--- | :--- |
+| **YAZA `v1.4.0` Direct-Reactor + `TextBuffer`** (`--release`, `8 reactors / 8 workers`, `direct_per_core`) | **`161,098 – 163,647 RPS`** (`0.049 – 0.050 ms`) | **`146,294 – 163,052 RPS`** (`0.049 – 0.055 ms`) | **`118,160 – 151,604 RPS`** (`0.053 – 0.068 ms`) | `15.16 – 15.25 MiB` |
+| **Rust Axum `0.8.9` + Tokio `1.54`** (`--release`, `10-worker Tokio`) | **`169,029 RPS`** (`0.047 ms`) | **`126,399 RPS`** (`0.063 ms`) | **`145,352 RPS`** (`0.055 ms`) | `4.78 MiB` |
+| **YAZA `v1.4.0` `templates/minimal-api`** (`--release`, `5 reactors / 10 workers`, `direct_per_core`) | **`166,114 RPS`** (`0.048 ms`) | **`179,124 RPS`** (`/api/v1/items`, `0.045 ms`) | — | `11.91 MiB` |
+
+*(See [v1.4.0 report](docs/benchmarks/v1.4.0-2026-12-06.md) for Polyglot Backend Core FFI hot-path results: Node.js N-API `3.39M ops/s`, PHP FFI `4.36M ops/s`.)*
+
+### `v1.3.3` Full-Ecosystem Baseline (**05 December 2026**, `darwin arm64`, Apple Silicon, `macOS 26.5`, 10 logical CPUs, **`YAZA LLVM 1.3.3 -O2`** & **`yazabase 1.3.3`**, 0 failed requests — [complete v1.3.3 report](docs/benchmarks/v1.3.3-2026-12-05.md)):
 
 ### Cloud-Native Microservice Comparison (6 Runtimes, Persistent DB + HMAC-SHA256)
 

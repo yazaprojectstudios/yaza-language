@@ -21,7 +21,7 @@ extern "C" {
 #endif
 
 #define YAZA_CORE_V1_ABI_VERSION 1U
-#define YAZA_CORE_V1_VERSION "1.3.3-backend-core"
+#define YAZA_CORE_V1_VERSION "1.4.0-backend-core"
 
 enum {
     YAZA_CORE_OK = 0,
