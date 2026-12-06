@@ -1403,6 +1403,7 @@ static void yaza_reactor_reset_conn_for_keepalive(YazaReactorLoop *loop, int32_t
     }
 }
 
+#if defined(YAZA_REACTOR_USE_KQUEUE) || defined(YAZA_REACTOR_USE_EPOLL)
 static void yaza_reactor_handle_writable(YazaReactorLoop *loop, int32_t conn_idx) {
     YazaReactorConn *c = &loop->conns[conn_idx];
     if (!c->in_use || c->state != YAZA_RCONN_WRITING) return;
@@ -1429,6 +1430,7 @@ static void yaza_reactor_handle_writable(YazaReactorLoop *loop, int32_t conn_idx
     }
     yaza_reactor_reset_conn_for_keepalive(loop, conn_idx);
 }
+#endif
 
 static void yaza_reactor_attach_accepted(YazaReactorLoop *loop, yaza_net_sock_t cfd, const struct sockaddr_storage *opt_ss) {
     YazaReactorServerV1 *srv = loop->srv;
@@ -1522,6 +1524,7 @@ static void yaza_reactor_drain_accepted(YazaReactorLoop *loop) {
     if (batch != local_stack) free(batch);
 }
 
+#if defined(YAZA_REACTOR_USE_KQUEUE) || defined(YAZA_REACTOR_USE_EPOLL)
 static void yaza_reactor_accept_pending(YazaReactorLoop *loop) {
     YazaReactorServerV1 *srv = loop->srv;
     if (atomic_load_explicit(&srv->stopping, memory_order_relaxed) != 0) return;
@@ -1565,6 +1568,7 @@ static void yaza_reactor_accept_pending(YazaReactorLoop *loop) {
         yaza_reactor_attach_accepted(loop, cfd, &ss);
     }
 }
+#endif
 
 static void yaza_reactor_write_direct_to_conn(YazaReactorLoop *loop, int32_t conn_idx, uint64_t conn_gen,
                                               const unsigned char *data, size_t len, int is_heap_owner, int close_after) {
