@@ -42,6 +42,10 @@ func HasArgon2() bool {
 	return C.yaza_core_v1_has_argon2() == 1
 }
 
+func HasAsymmetricJwt() bool {
+	return C.yaza_core_v1_has_asymmetric_jwt() == 1
+}
+
 func ConstantTimeEquals(a, b string) bool {
 	var ap, bp *C.uint8_t
 	if len(a) > 0 {
@@ -156,6 +160,33 @@ func JwtVerifyHS256(token, secret string, nowSec, clockSkewSec int64) (map[strin
 	if rc != C.YAZA_CORE_OK || outClaims == nil {
 		C.yaza_core_v1_free(unsafe.Pointer(outClaims))
 		return nil, errors.New("invalid, tampered, or expired JWT")
+	}
+	defer C.yaza_core_v1_free(unsafe.Pointer(outClaims))
+	var claims map[string]any
+	if err := json.Unmarshal([]byte(C.GoStringN(outClaims, C.int(outLen))), &claims); err != nil {
+		return nil, err
+	}
+	return claims, nil
+}
+
+// JwtVerifyAsymmetric verifies RS256, ES256, or EdDSA JWTs against a PEM public key or JWK JSON string.
+func JwtVerifyAsymmetric(token, publicKeyOrJwk, expectedAlg string, nowSec, clockSkewSec int64) (map[string]any, error) {
+	if len(token) == 0 || len(publicKeyOrJwk) == 0 || len(expectedAlg) == 0 {
+		return nil, errors.New("token, public key/JWK, and expectedAlg must not be empty")
+	}
+	cAlg := C.CString(expectedAlg)
+	defer C.free(unsafe.Pointer(cAlg))
+	var outClaims *C.char
+	var outLen C.size_t
+	rc := C.yaza_core_v1_jwt_verify_asymmetric(
+		(*C.char)(unsafe.Pointer(unsafe.StringData(token))), C.size_t(len(token)),
+		(*C.char)(unsafe.Pointer(unsafe.StringData(publicKeyOrJwk))), C.size_t(len(publicKeyOrJwk)),
+		cAlg, C.int64_t(nowSec), C.int64_t(clockSkewSec),
+		&outClaims, &outLen,
+	)
+	if rc != C.YAZA_CORE_OK || outClaims == nil {
+		C.yaza_core_v1_free(unsafe.Pointer(outClaims))
+		return nil, errors.New("invalid, tampered, or expired asymmetric JWT")
 	}
 	defer C.yaza_core_v1_free(unsafe.Pointer(outClaims))
 	var claims map[string]any
@@ -390,13 +421,25 @@ func ClaimsFromContext(ctx context.Context) (map[string]any, bool) {
 // HTTPMiddlewareJWT enforces pinned HS256 JWT Bearer verification via YAZA C core
 // and attaches parsed claims to the request context.
 func HTTPMiddlewareJWT(secret string, skewSec int64, next http.Handler) http.Handler {
+	return HTTPMiddlewareJWTWithAlg("HS256", secret, skewSec, next)
+}
+
+// HTTPMiddlewareJWTWithAlg enforces HS256, RS256, ES256, or EdDSA JWT verification.
+func HTTPMiddlewareJWTWithAlg(alg, secretOrPublicKey string, skewSec int64, next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		auth := r.Header.Get("Authorization")
 		if !strings.HasPrefix(auth, "Bearer ") {
 			http.Error(w, `{"error":"unauthorized"}`, http.StatusUnauthorized)
 			return
 		}
-		claims, err := JwtVerifyHS256(strings.TrimPrefix(auth, "Bearer "), secret, 0, skewSec)
+		tok := strings.TrimPrefix(auth, "Bearer ")
+		var claims map[string]any
+		var err error
+		if alg == "" || alg == "HS256" {
+			claims, err = JwtVerifyHS256(tok, secretOrPublicKey, 0, skewSec)
+		} else {
+			claims, err = JwtVerifyAsymmetric(tok, secretOrPublicKey, alg, 0, skewSec)
+		}
 		if err != nil {
 			http.Error(w, `{"error":"unauthorized"}`, http.StatusUnauthorized)
 			return

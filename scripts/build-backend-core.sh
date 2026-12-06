@@ -53,6 +53,27 @@ if [ -n "$ARGON2_ROOT" ] && [ -f "$ARGON2_ROOT/include/argon2.h" ]; then
   fi
 fi
 
+OPENSSL_ROOT=${YAZA_OPENSSL_ROOT:-}
+if [ -z "$OPENSSL_ROOT" ]; then
+  if [ "$HOST_OS" = Darwin ] && command -v brew >/dev/null 2>&1; then
+    OPENSSL_ROOT=$(brew --prefix openssl@3 2>/dev/null || brew --prefix openssl 2>/dev/null || true)
+  elif [ "$HOST_OS" = Linux ]; then
+    OPENSSL_ROOT=/usr
+  fi
+fi
+
+OPENSSL_CFLAGS=""
+OPENSSL_LDFLAGS=""
+if [ -n "$OPENSSL_ROOT" ] && [ -f "$OPENSSL_ROOT/include/openssl/evp.h" ]; then
+  if [ -f "$OPENSSL_ROOT/lib/libcrypto.a" ]; then
+    OPENSSL_CFLAGS="-DYAZA_CORE_WITH_OPENSSL=1 -I$OPENSSL_ROOT/include"
+    OPENSSL_LDFLAGS="$OPENSSL_ROOT/lib/libcrypto.a"
+  elif [ -f "$OPENSSL_ROOT/lib/x86_64-linux-gnu/libcrypto.so" ] || [ -f "$OPENSSL_ROOT/lib/aarch64-linux-gnu/libcrypto.so" ] || [ -f "$OPENSSL_ROOT/lib/libcrypto.so" ]; then
+    OPENSSL_CFLAGS="-DYAZA_CORE_WITH_OPENSSL=1 -I$OPENSSL_ROOT/include"
+    OPENSSL_LDFLAGS="-lcrypto"
+  fi
+fi
+
 mkdir -p "$BUILD_DIR"
 
 SAN_FLAGS=""
@@ -73,9 +94,11 @@ clang -std=c11 -fPIC -shared $OPT $SAN_FLAGS \
   -Wall -Wextra -Werror \
   -I"$PROJECT_DIR/runtime/include" \
   $ARGON2_CFLAGS \
+  $OPENSSL_CFLAGS \
   "$PROJECT_DIR/runtime/src/yaza_core_v1.c" \
   "$PROJECT_DIR/runtime/src/yaza_runtime_v1.c" \
   $ARGON2_LDFLAGS \
+  $OPENSSL_LDFLAGS \
   $RPATH_FLAG \
   -pthread -lm \
   -o "$OUT_LIB"

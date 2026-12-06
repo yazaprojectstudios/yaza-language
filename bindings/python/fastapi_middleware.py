@@ -53,11 +53,20 @@ class YazaRateLimitMiddleware:
 
 
 class YazaJwtAuthMiddleware:
-    """ASGI HTTP middleware enforcing pinned HS256 JWT authentication via YAZA C core."""
+    """ASGI HTTP middleware enforcing pinned HS256 or RS256/ES256/EdDSA JWT authentication."""
 
-    def __init__(self, app: Callable, secret: str | None = None, clock_skew_sec: int = 5):
+    def __init__(
+        self,
+        app: Callable,
+        secret: str | None = None,
+        public_key: str | dict | None = None,
+        alg: str = "HS256",
+        clock_skew_sec: int = 5,
+    ):
         self.app = app
+        self.alg = alg
         self.secret = secret or os.environ.get("YAZA_JWT_SECRET", "")
+        self.public_key = public_key or os.environ.get("YAZA_JWT_PUBLIC_KEY", "")
         self.clock_skew_sec = clock_skew_sec
 
     async def __call__(self, scope: dict, receive: Callable, send: Callable) -> None:
@@ -67,13 +76,19 @@ class YazaJwtAuthMiddleware:
 
         headers = dict(scope.get("headers") or [])
         auth = headers.get(b"authorization", b"").decode("latin-1")
-        if not self.secret or not auth.startswith("Bearer "):
+        key_val = self.secret if self.alg == "HS256" else self.public_key
+        if not key_val or not auth.startswith("Bearer "):
             await self._deny(send, "Missing Bearer token")
             return
 
         token = auth[7:]
         try:
-            claims = YazaSecurity.jwt_verify_hs256(token, self.secret, clock_skew_sec=self.clock_skew_sec)
+            if self.alg == "HS256":
+                claims = YazaSecurity.jwt_verify_hs256(token, self.secret, clock_skew_sec=self.clock_skew_sec)
+            else:
+                claims = YazaSecurity.jwt_verify_asymmetric(
+                    token, self.public_key, expected_alg=self.alg, clock_skew_sec=self.clock_skew_sec
+                )
         except YazaCoreError:
             await self._deny(send, "Invalid or expired JWT token")
             return

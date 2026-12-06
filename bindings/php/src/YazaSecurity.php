@@ -112,6 +112,53 @@ final class YazaSecurity
         return $decoded;
     }
 
+    public static function hasAsymmetricJwt(?string $libPath = null): bool
+    {
+        return YazaCore::hasAsymmetricJwt($libPath);
+    }
+
+    /**
+     * Verify asymmetric JWT (RS256, ES256, EdDSA) using PEM public key or JWK object/JSON.
+     *
+     * @param string|array<string, mixed> $publicKeyOrJwk
+     * @return array<string, mixed>
+     */
+    public static function jwtVerifyAsymmetric(
+        string $token,
+        string|array $publicKeyOrJwk,
+        string $expectedAlg = 'RS256',
+        int $clockSkewSec = 0,
+        ?int $nowEpochSec = null,
+        ?string $libPath = null
+    ): array {
+        $keyStr = is_array($publicKeyOrJwk)
+            ? json_encode($publicKeyOrJwk, JSON_THROW_ON_ERROR | JSON_UNESCAPED_SLASHES)
+            : $publicKeyOrJwk;
+        $ffi = YazaCore::ffi($libPath);
+        $outClaims = $ffi->new('char *');
+        $outLen = $ffi->new('size_t');
+        $rc = (int)$ffi->yaza_core_v1_jwt_verify_asymmetric(
+            $token,
+            strlen($token),
+            $keyStr,
+            strlen($keyStr),
+            $expectedAlg,
+            $nowEpochSec ?? time(),
+            $clockSkewSec,
+            FFI::addr($outClaims),
+            FFI::addr($outLen)
+        );
+        if ($rc !== 0) {
+            throw new RuntimeException('Invalid, tampered, or expired asymmetric JWT token.');
+        }
+        $json = YazaCore::consumeOwnedString($ffi, FFI::addr($outClaims), FFI::addr($outLen));
+        $decoded = json_decode($json, true, 64, JSON_THROW_ON_ERROR);
+        if (!is_array($decoded)) {
+            throw new RuntimeException('Decoded JWT claims must be a JSON object.');
+        }
+        return $decoded;
+    }
+
     public static function webhookSignV1(
         string $payload,
         string $secret,

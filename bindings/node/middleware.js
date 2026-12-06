@@ -48,14 +48,37 @@ function createMiddleware({ YazaRateLimiter, YazaSecurity }) {
   }
 
   /**
-   * Express / Connect pinned HS256 JWT Bearer auth middleware (`alg=none` rejected).
+   * Express / Connect pinned JWT Bearer auth middleware supporting HS256 and RS256/ES256/EdDSA
+   * (with PEM, single JWK, or JWKS key matching by `kid`).
    */
   function jwtAuth(options = {}) {
+    const alg = options.alg || 'HS256';
     const secret = options.secret || process.env.YAZA_JWT_SECRET;
-    if (!secret) {
-      throw new Error('Yaza middleware.jwtAuth requires a non-empty `secret`.');
+    const publicKey = options.publicKey || options.jwk || process.env.YAZA_JWT_PUBLIC_KEY;
+    const jwks = options.jwks || null;
+    if (alg === 'HS256' && !secret) {
+      throw new Error('Yaza middleware.jwtAuth (HS256) requires a non-empty `secret`.');
+    }
+    if (alg !== 'HS256' && !publicKey && !jwks) {
+      throw new Error(`Yaza middleware.jwtAuth (${alg}) requires \`publicKey\`, \`jwk\`, or \`jwks\`.`);
     }
     const clockSkewSec = options.clockSkewSec ?? 5;
+
+    function resolveKeyForToken(token) {
+      if (!jwks || !Array.isArray(jwks.keys)) return publicKey;
+      const dot = token.indexOf('.');
+      if (dot <= 0) return null;
+      try {
+        const hdr = JSON.parse(Buffer.from(token.slice(0, dot), 'base64url').toString('utf8'));
+        if (hdr.kid) {
+          const found = jwks.keys.find((k) => k.kid === hdr.kid);
+          if (found) return found;
+        }
+        return jwks.keys[0] || null;
+      } catch (_) {
+        return null;
+      }
+    }
 
     return function expressJwtAuth(req, res, next) {
       const hdr = (req.headers && (req.headers.authorization || req.headers.Authorization)) || '';
@@ -67,8 +90,15 @@ function createMiddleware({ YazaRateLimiter, YazaSecurity }) {
         if (typeof res.setHeader === 'function') res.setHeader('Content-Type', 'application/json');
         return res.end(JSON.stringify({ error: 'unauthorized', message: 'Missing Bearer token' }));
       }
+      const token = hdr.slice(7);
       try {
-        req.yazaClaims = YazaSecurity.jwtVerifyHs256(hdr.slice(7), secret, clockSkewSec);
+        if (alg === 'HS256') {
+          req.yazaClaims = YazaSecurity.jwtVerifyHs256(token, secret, clockSkewSec);
+        } else {
+          const k = resolveKeyForToken(token);
+          if (!k) throw new Error('No matching JWK found');
+          req.yazaClaims = YazaSecurity.jwtVerifyAsymmetric(token, k, alg, clockSkewSec);
+        }
         return next();
       } catch (_) {
         if (typeof res.status === 'function' && typeof res.json === 'function') {

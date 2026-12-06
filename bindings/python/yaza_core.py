@@ -77,6 +77,8 @@ def get_core_lib(lib_path: Optional[str] = None) -> ctypes.CDLL:
     lib.yaza_core_v1_version.restype = ctypes.c_char_p
     lib.yaza_core_v1_has_argon2.argtypes = []
     lib.yaza_core_v1_has_argon2.restype = ctypes.c_int32
+    lib.yaza_core_v1_has_asymmetric_jwt.argtypes = []
+    lib.yaza_core_v1_has_asymmetric_jwt.restype = ctypes.c_int32
     lib.yaza_core_v1_free.argtypes = [ctypes.c_void_p]
     lib.yaza_core_v1_free.restype = None
 
@@ -110,6 +112,11 @@ def get_core_lib(lib_path: Optional[str] = None) -> ctypes.CDLL:
         ctypes.c_int64, ctypes.c_int64, c_char_pp, c_size_p
     ]
     lib.yaza_core_v1_jwt_verify_hs256.restype = ctypes.c_int32
+    lib.yaza_core_v1_jwt_verify_asymmetric.argtypes = [
+        ctypes.c_char_p, ctypes.c_size_t, ctypes.c_char_p, ctypes.c_size_t,
+        ctypes.c_char_p, ctypes.c_int64, ctypes.c_int64, c_char_pp, c_size_p
+    ]
+    lib.yaza_core_v1_jwt_verify_asymmetric.restype = ctypes.c_int32
 
     lib.yaza_core_v1_webhook_sign_v1.argtypes = [
         ctypes.c_int64, c_uint8_p, ctypes.c_size_t, c_uint8_p, ctypes.c_size_t, c_char_pp, c_size_p
@@ -222,6 +229,10 @@ class YazaSecurity:
         return get_core_lib().yaza_core_v1_has_argon2() == 1
 
     @staticmethod
+    def has_asymmetric_jwt() -> bool:
+        return get_core_lib().yaza_core_v1_has_asymmetric_jwt() == 1
+
+    @staticmethod
     def sha256_hex(data: str | bytes) -> str:
         b = data.encode("utf-8") if isinstance(data, str) else data
         lib = get_core_lib()
@@ -268,6 +279,31 @@ class YazaSecurity:
             if out_p.value:
                 lib.yaza_core_v1_free(out_p.value)
             raise YazaCoreError("Invalid, tampered, or expired JWT token")
+        return json.loads(_consume_owned_str(lib, out_p, out_l))
+
+    @staticmethod
+    def jwt_verify_asymmetric(
+        token: str,
+        public_key_or_jwk: str | Dict[str, Any],
+        expected_alg: str = "RS256",
+        clock_skew_sec: int = 0,
+        now_sec: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        lib = get_core_lib()
+        tb = token.encode("utf-8")
+        key_str = json.dumps(public_key_or_jwk) if isinstance(public_key_or_jwk, dict) else str(public_key_or_jwk)
+        kb = key_str.encode("utf-8")
+        ab = expected_alg.encode("utf-8")
+        out_p = ctypes.c_void_p()
+        out_l = ctypes.c_size_t()
+        rc = lib.yaza_core_v1_jwt_verify_asymmetric(
+            tb, len(tb), kb, len(kb), ab, int(now_sec or time.time()), clock_skew_sec,
+            ctypes.byref(out_p), ctypes.byref(out_l)
+        )
+        if rc != 0:
+            if out_p.value:
+                lib.yaza_core_v1_free(out_p.value)
+            raise YazaCoreError("Invalid, tampered, or expired asymmetric JWT token")
         return json.loads(_consume_owned_str(lib, out_p, out_l))
 
     @staticmethod

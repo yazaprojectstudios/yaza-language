@@ -91,6 +91,13 @@ static napi_value fn_has_argon2(napi_env env, napi_callback_info info) {
     return out;
 }
 
+static napi_value fn_has_asymmetric_jwt(napi_env env, napi_callback_info info) {
+    (void)info;
+    napi_value out;
+    napi_get_boolean(env, yaza_core_v1_has_asymmetric_jwt() == 1, &out);
+    return out;
+}
+
 static napi_value fn_constant_time_eq(napi_env env, napi_callback_info info) {
     size_t argc = 2;
     napi_value args[2];
@@ -300,6 +307,43 @@ static napi_value fn_jwt_verify_hs256(napi_env env, napi_callback_info info) {
     if (rc != YAZA_CORE_OK || !claims) {
         yaza_core_v1_free(claims);
         return throw_err(env, "EYAZASEC", "Invalid, tampered, or expired JWT token");
+    }
+    napi_value out;
+    napi_create_string_utf8(env, claims, clen, &out);
+    yaza_core_v1_free(claims);
+    return out;
+}
+
+static napi_value fn_jwt_verify_asymmetric(napi_env env, napi_callback_info info) {
+    size_t argc = 5;
+    napi_value args[5];
+    if (napi_get_cb_info(env, info, &argc, args, NULL, NULL) != napi_ok || argc < 3) {
+        return throw_err(env, "EINVAL", "jwtVerifyAsymmetric expects (token, pemOrJwk, expectedAlg, [clockSkewSec], [nowSec])");
+    }
+    char *tok = NULL, *key = NULL, *alg = NULL;
+    size_t tlen = 0, klen = 0, alen = 0;
+    if (!get_utf8_alloc(env, args[0], &tok, &tlen) ||
+        !get_utf8_alloc(env, args[1], &key, &klen) ||
+        !get_utf8_alloc(env, args[2], &alg, &alen)) {
+        free(tok); free(key); free(alg);
+        return throw_err(env, "EINVAL", "token, key, and expectedAlg must be strings");
+    }
+    int64_t skew = 0, now_sec = 0;
+    if (argc >= 4) {
+        napi_valuetype vt;
+        if (napi_typeof(env, args[3], &vt) == napi_ok && vt == napi_number) napi_get_value_int64(env, args[3], &skew);
+    }
+    if (argc >= 5) {
+        napi_valuetype vt;
+        if (napi_typeof(env, args[4], &vt) == napi_ok && vt == napi_number) napi_get_value_int64(env, args[4], &now_sec);
+    }
+    char *claims = NULL;
+    size_t clen = 0;
+    int32_t rc = yaza_core_v1_jwt_verify_asymmetric(tok, tlen, key, klen, alg, now_sec, skew, &claims, &clen);
+    free(tok); free(key); free(alg);
+    if (rc != YAZA_CORE_OK || !claims) {
+        yaza_core_v1_free(claims);
+        return throw_err(env, "EYAZASEC", "Invalid, tampered, or expired asymmetric JWT token");
     }
     napi_value out;
     napi_create_string_utf8(env, claims, clen, &out);
@@ -724,6 +768,7 @@ static napi_value init_module(napi_env env, napi_value exports) {
     napi_property_descriptor props[] = {
         {"version", NULL, fn_version, NULL, NULL, NULL, napi_default, NULL},
         {"hasArgon2", NULL, fn_has_argon2, NULL, NULL, NULL, napi_default, NULL},
+        {"hasAsymmetricJwt", NULL, fn_has_asymmetric_jwt, NULL, NULL, NULL, napi_default, NULL},
         {"constantTimeEquals", NULL, fn_constant_time_eq, NULL, NULL, NULL, napi_default, NULL},
         {"limiterCreate", NULL, fn_limiter_create, NULL, NULL, NULL, napi_default, NULL},
         {"limiterAllow", NULL, fn_limiter_allow, NULL, NULL, NULL, napi_default, NULL},
@@ -732,6 +777,7 @@ static napi_value init_module(napi_env env, napi_value exports) {
         {"hmacSha256Hex", NULL, fn_hmac_sha256_hex, NULL, NULL, NULL, napi_default, NULL},
         {"jwtSignHs256", NULL, fn_jwt_sign_hs256, NULL, NULL, NULL, napi_default, NULL},
         {"jwtVerifyHs256", NULL, fn_jwt_verify_hs256, NULL, NULL, NULL, napi_default, NULL},
+        {"jwtVerifyAsymmetric", NULL, fn_jwt_verify_asymmetric, NULL, NULL, NULL, napi_default, NULL},
         {"webhookSignV1", NULL, fn_webhook_sign_v1, NULL, NULL, NULL, napi_default, NULL},
         {"webhookVerifyV1", NULL, fn_webhook_verify_v1, NULL, NULL, NULL, napi_default, NULL},
         {"passwordHash", NULL, fn_password_hash, NULL, NULL, NULL, napi_default, NULL},

@@ -1,6 +1,17 @@
 package yazabase
 
 import (
+	"crypto/ecdsa"
+	"crypto/ed25519"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/rsa"
+	"crypto/sha256"
+	"crypto/x509"
+	"database/sql"
+	"encoding/base64"
+	"encoding/json"
+	"encoding/pem"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -116,4 +127,113 @@ func TestYazaCoreAndYazaBase(t *testing.T) {
 	if err != nil || len(mRows) != 1 || mRows[0]["active"] != true || mRows[0]["ratio"] != 4.5 || mRows[0]["note"] != nil {
 		t.Fatalf("unexpected typed metric rows: %+v err=%v", mRows, err)
 	}
+
+	// Mode 2 Full Engine: database/sql driver + RS256 / ES256 / EdDSA asymmetric JWTs
+	sqlDir := filepath.Join(os.TempDir(), "yazabase_go_sql_test")
+	_ = os.RemoveAll(sqlDir)
+	eng, err := SetupEngine(EngineConfig{
+		Mode:    ModeFull,
+		DbDir:   sqlDir,
+		DbName:  "app",
+		CliPath: binPath,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer eng.Close()
+
+	if _, err := eng.SQLDB.Exec("CREATE TABLE invoices (id integer primary key, title text, amount double, paid boolean);"); err != nil {
+		t.Fatal(err)
+	}
+	tx, err := eng.SQLDB.Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tx.Exec("INSERT INTO invoices VALUES (?, ?, ?, ?);", 50, "Go SQL Driver", 19.25, true); err != nil {
+		t.Fatal(err)
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	var invID int64
+	var invTitle string
+	var invAmt float64
+	var invPaid bool
+	if err := eng.SQLDB.QueryRow("SELECT id, title, amount, paid FROM invoices WHERE id = ?;", 50).Scan(&invID, &invTitle, &invAmt, &invPaid); err != nil {
+		t.Fatal(err)
+	}
+	if invID != 50 || invTitle != "Go SQL Driver" || invAmt != 19.25 || !invPaid {
+		t.Fatalf("unexpected database/sql scan values: %d %q %f %v", invID, invTitle, invAmt, invPaid)
+	}
+
+	if HasAsymmetricJwt() {
+		testAsymmetricJWTs(t, now)
+	}
+}
+
+func makeSignedJWT(header any, claims any, sign func([]byte) ([]byte, error)) string {
+	hb, _ := json.Marshal(header)
+	pb, _ := json.Marshal(claims)
+	input := base64.RawURLEncoding.EncodeToString(hb) + "." + base64.RawURLEncoding.EncodeToString(pb)
+	sig, err := sign([]byte(input))
+	if err != nil {
+		panic(err)
+	}
+	return input + "." + base64.RawURLEncoding.EncodeToString(sig)
+}
+
+func testAsymmetricJWTs(t *testing.T, now int64) {
+	t.Helper()
+	claims := map[string]any{"sub": "asym-user", "iat": float64(now) - 1.5, "exp": float64(now) + 60.5}
+
+	// RS256
+	rsaPriv, _ := rsa.GenerateKey(rand.Reader, 2048)
+	rsaPubDer, _ := x509.MarshalPKIXPublicKey(&rsaPriv.PublicKey)
+	rsaPem := string(pem.EncodeToMemory(&pem.Block{Type: "PUBLIC KEY", Bytes: rsaPubDer}))
+	rsTok := makeSignedJWT(map[string]string{"alg": "RS256", "typ": "JWT"}, claims, func(msg []byte) ([]byte, error) {
+		h := sha256.Sum256(msg)
+		return rsa.SignPKCS1v15(rand.Reader, rsaPriv, 5 /* crypto.SHA256 */, h[:])
+	})
+	c1, err := JwtVerifyAsymmetric(rsTok, rsaPem, "RS256", now, 5)
+	if err != nil || c1["sub"] != "asym-user" {
+		t.Fatalf("RS256 verify failed: %+v err=%v", c1, err)
+	}
+	if _, err := JwtVerifyAsymmetric(rsTok, rsaPem, "ES256", now, 5); err == nil {
+		t.Fatal("expected ES256 alg pinning failure against RS256 token")
+	}
+
+	// ES256 (P-256 IEEE P1363 64-byte signature)
+	ecPriv, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	ecPubDer, _ := x509.MarshalPKIXPublicKey(&ecPriv.PublicKey)
+	ecPem := string(pem.EncodeToMemory(&pem.Block{Type: "PUBLIC KEY", Bytes: ecPubDer}))
+	esTok := makeSignedJWT(map[string]string{"alg": "ES256", "typ": "JWT"}, claims, func(msg []byte) ([]byte, error) {
+		h := sha256.Sum256(msg)
+		r, s, err := ecdsa.Sign(rand.Reader, ecPriv, h[:])
+		if err != nil {
+			return nil, err
+		}
+		sig := make([]byte, 64)
+		r.FillBytes(sig[:32])
+		s.FillBytes(sig[32:])
+		return sig, nil
+	})
+	c2, err := JwtVerifyAsymmetric(esTok, ecPem, "ES256", now, 5)
+	if err != nil || c2["sub"] != "asym-user" {
+		t.Fatalf("ES256 verify failed: %+v err=%v", c2, err)
+	}
+
+	// EdDSA (Ed25519)
+	edPub, edPriv, _ := ed25519.GenerateKey(rand.Reader)
+	edPubDer, _ := x509.MarshalPKIXPublicKey(edPub)
+	edPem := string(pem.EncodeToMemory(&pem.Block{Type: "PUBLIC KEY", Bytes: edPubDer}))
+	edTok := makeSignedJWT(map[string]string{"alg": "EdDSA", "typ": "JWT"}, claims, func(msg []byte) ([]byte, error) {
+		return ed25519.Sign(edPriv, msg), nil
+	})
+	c3, err := JwtVerifyAsymmetric(edTok, edPem, "EdDSA", now, 5)
+	if err != nil || c3["sub"] != "asym-user" {
+		t.Fatalf("EdDSA verify failed: %+v err=%v", c3, err)
+	}
+
+	// Unused sql import check cleanly
+	_ = sql.ErrNoRows
 }

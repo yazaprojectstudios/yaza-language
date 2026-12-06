@@ -5,6 +5,7 @@ import time
 
 from yaza_core import YazaRateLimiter, YazaSecurity
 from yazabase import connect
+from engine import create_engine
 from fastapi_middleware import YazaJwtAuthMiddleware, YazaRateLimitMiddleware
 
 
@@ -72,7 +73,25 @@ def test_core_primitives():
         m = db.execute("SELECT * FROM metrics WHERE id = ?;", [5])
         assert m[0]["id"] == 5 and type(m[0]["ratio"]) is float and m[0]["active"] is True and m[0]["note"] is None
 
-    print(f"Python yaza_core tests passed! (core={YazaSecurity.version()}, argon2={YazaSecurity.has_argon2()})")
+    dbapi_dir = "/tmp/yazabase_py_dbapi_test"
+    if os.path.exists(dbapi_dir):
+        shutil.rmtree(dbapi_dir)
+    eng = create_engine(mode="full", db_dir=dbapi_dir, db_name="app")
+    try:
+        cur = eng.db.cursor()
+        cur.execute("CREATE TABLE products (id integer primary key, name text, price double, live boolean);")
+        cur.execute("INSERT INTO products VALUES (%s, %s, %s, %s);", (22, "DB-API 2.0", 49.5, True))
+        cur.execute("SELECT * FROM products WHERE id = %s;", (22,))
+        rec = cur.fetchone()
+        assert rec == (22, "DB-API 2.0", 49.5, True)
+        assert [d[0] for d in cur.description] == ["id", "name", "price", "live"]
+    finally:
+        eng.close()
+
+    print(
+        f"Python yaza_core tests passed! (core={YazaSecurity.version()}, "
+        f"argon2={YazaSecurity.has_argon2()}, asym_jwt={YazaSecurity.has_asymmetric_jwt()})"
+    )
 
 
 if __name__ == "__main__":

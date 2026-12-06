@@ -47,6 +47,7 @@ typedef struct YazaCoreModuleV1 YazaCoreModuleV1;
 YAZA_CORE_API uint32_t yaza_core_v1_abi_version(void);
 YAZA_CORE_API const char *yaza_core_v1_version(void);
 YAZA_CORE_API int32_t yaza_core_v1_has_argon2(void);
+YAZA_CORE_API int32_t yaza_core_v1_has_asymmetric_jwt(void);
 YAZA_CORE_API void yaza_core_v1_free(void *ptr);
 
 /* Constant-time byte slice comparison (returns 1 if equal, 0 otherwise) */
@@ -89,6 +90,16 @@ YAZA_CORE_API int32_t yaza_core_v1_jwt_verify_hs256(const char *token,
                                                     int64_t clock_skew_sec,
                                                     char **out_claims_json,
                                                     size_t *out_claims_len);
+/* Asymmetric JWT verification (expected_alg: "RS256", "ES256", "EdDSA"; key: PEM SPKI or JWK JSON) */
+YAZA_CORE_API int32_t yaza_core_v1_jwt_verify_asymmetric(const char *token,
+                                                         size_t token_len,
+                                                         const char *key_pem_or_jwk,
+                                                         size_t key_len,
+                                                         const char *expected_alg,
+                                                         int64_t now_epoch_sec,
+                                                         int64_t clock_skew_sec,
+                                                         char **out_claims_json,
+                                                         size_t *out_claims_len);
 
 /* Anti-replay signed webhooks (Stripe-style t=<ts>,v1=<hex>) */
 YAZA_CORE_API int32_t yaza_core_v1_webhook_sign_v1(int64_t timestamp_sec,

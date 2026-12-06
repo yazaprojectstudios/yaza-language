@@ -8,9 +8,11 @@ package yazabase
 import "C"
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -104,11 +106,20 @@ func Open(dirPath, dbName string, optionalCliBin ...string) (*DB, error) {
 // Native Go parameters (int, int64, float64, bool, nil, string) are auto-boxed cleanly,
 // while explicit typed strings ("bigint:42", "text:foo") are preserved verbatim.
 func (db *DB) Query(sql string, params ...any) ([]map[string]interface{}, error) {
+	_, rows, err := db.queryOrderedDecoded(sql, false, params...)
+	return rows, err
+}
+
+func (db *DB) queryOrderedUseNumber(sql string, params ...any) ([]string, []map[string]interface{}, error) {
+	return db.queryOrderedDecoded(sql, true, params...)
+}
+
+func (db *DB) queryOrderedDecoded(sql string, useNumber bool, params ...any) ([]string, []map[string]interface{}, error) {
 	if db == nil || db.handle == nil {
-		return nil, errors.New("database handle is closed")
+		return nil, nil, errors.New("database handle is closed")
 	}
 	if len(sql) == 0 {
-		return nil, errors.New("sql query must not be empty")
+		return nil, nil, errors.New("sql query must not be empty")
 	}
 	var ptrs **C.char
 	var cParams []*C.char
@@ -135,17 +146,84 @@ func (db *DB) Query(sql string, params ...any) ([]map[string]interface{}, error)
 	)
 	if rc != C.YAZA_CORE_OK || outJSON == nil {
 		C.yaza_core_v1_free(unsafe.Pointer(outJSON))
-		return nil, fmt.Errorf("yazabase query error: %s", C.GoString(C.yaza_core_v1_db_last_error(db.handle)))
+		return nil, nil, fmt.Errorf("yazabase query error: %s", C.GoString(C.yaza_core_v1_db_last_error(db.handle)))
 	}
 	defer C.yaza_core_v1_free(unsafe.Pointer(outJSON))
 
-	var payload struct {
-		Rows []map[string]interface{} `json:"rows"`
+	raw := C.GoBytes(unsafe.Pointer(outJSON), C.int(outLen))
+	return parseOrderedRowsJSON(raw, useNumber)
+}
+
+func parseOrderedRowsJSON(raw []byte, useNumber bool) ([]string, []map[string]interface{}, error) {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	if useNumber {
+		dec.UseNumber()
 	}
-	if err := json.Unmarshal([]byte(C.GoStringN(outJSON, C.int(outLen))), &payload); err != nil {
-		return nil, err
+	// Expect outer object {"ok":true,"rows":[...]}
+	tok, err := dec.Token()
+	if err != nil {
+		return nil, nil, err
 	}
-	return payload.Rows, nil
+	if delim, ok := tok.(json.Delim); !ok || delim != '{' {
+		return nil, nil, errors.New("unexpected JSON response root")
+	}
+	var cols []string
+	var rows []map[string]interface{}
+	for dec.More() {
+		kTok, err := dec.Token()
+		if err != nil {
+			return nil, nil, err
+		}
+		key, _ := kTok.(string)
+		if key != "rows" {
+			var skip any
+			if err := dec.Decode(&skip); err != nil {
+				return nil, nil, err
+			}
+			continue
+		}
+		arrTok, err := dec.Token()
+		if err != nil {
+			return nil, nil, err
+		}
+		if delim, ok := arrTok.(json.Delim); !ok || delim != '[' {
+			return nil, nil, errors.New("unexpected rows JSON field")
+		}
+		for dec.More() {
+			rowTok, err := dec.Token()
+			if err != nil {
+				return nil, nil, err
+			}
+			if delim, ok := rowTok.(json.Delim); !ok || delim != '{' {
+				return nil, nil, errors.New("unexpected row object")
+			}
+			rowMap := make(map[string]interface{})
+			captureCols := (len(rows) == 0)
+			for dec.More() {
+				ckTok, err := dec.Token()
+				if err != nil {
+					return nil, nil, err
+				}
+				ck, _ := ckTok.(string)
+				if captureCols {
+					cols = append(cols, ck)
+				}
+				var val any
+				if err := dec.Decode(&val); err != nil {
+					return nil, nil, err
+				}
+				rowMap[ck] = val
+			}
+			if _, err := dec.Token(); err != nil && err != io.EOF {
+				return nil, nil, err
+			}
+			rows = append(rows, rowMap)
+		}
+		if _, err := dec.Token(); err != nil && err != io.EOF {
+			return nil, nil, err
+		}
+	}
+	return cols, rows, nil
 }
 
 // Close terminates the persistent session for this database handle.

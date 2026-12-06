@@ -42,6 +42,7 @@ class YazaRateLimiter {
 const YazaSecurity = {
   version: () => native.version(),
   hasArgon2: () => native.hasArgon2(),
+  hasAsymmetricJwt: () => native.hasAsymmetricJwt(),
   constantTimeEquals: (a, b) => native.constantTimeEquals(String(a), String(b)),
   sha256Hex: (data) => native.sha256Hex(String(data)),
   hmacSha256Hex: (key, msg) => native.hmacSha256Hex(String(key), String(msg)),
@@ -49,6 +50,12 @@ const YazaSecurity = {
     native.jwtSignHs256(typeof claims === 'string' ? claims : JSON.stringify(claims), String(secret)),
   jwtVerifyHs256: (token, secret, clockSkewSec = 0, nowSec = 0) =>
     JSON.parse(native.jwtVerifyHs256(String(token), String(secret), clockSkewSec, nowSec)),
+  jwtVerifyAsymmetric: (token, publicKeyOrJwk, expectedAlg = 'RS256', clockSkewSec = 0, nowSec = 0) => {
+    const keyStr = typeof publicKeyOrJwk === 'string' ? publicKeyOrJwk : JSON.stringify(publicKeyOrJwk);
+    return JSON.parse(
+      native.jwtVerifyAsymmetric(String(token), keyStr, String(expectedAlg), clockSkewSec, nowSec)
+    );
+  },
   webhookSignV1: (payload, secret, timestampSec = 0) =>
     native.webhookSignV1(
       typeof payload === 'string' ? payload : JSON.stringify(payload),
@@ -160,7 +167,42 @@ function connect(dirPath, dbName = 'main', cliPath = null) {
 }
 
 const { createMiddleware } = require('./middleware');
+const { PgCompatPool, SqliteCompatDatabase } = require('./sql_adapter');
 const middleware = createMiddleware({ YazaRateLimiter, YazaSecurity });
+
+/**
+ * Dual-mode engine factory:
+ *  - mode="accelerate": Native RateLimiter + Security + YazaBaseClient + YazaModule
+ *  - mode="full":       Adds pg.Pool (`pg`) & better-sqlite3 (`sqlite`) drop-in adapters
+ */
+function createEngine(options = {}) {
+  const mode = options.mode || process.env.YAZA_MODE || 'accelerate';
+  if (mode !== 'accelerate' && mode !== 'full') {
+    throw new Error(`Invalid YAZA engine mode: ${mode} (expected 'accelerate' or 'full')`);
+  }
+  const limiter = new YazaRateLimiter(
+    options.rateLimitCapacity ?? 120,
+    options.rateLimitRefillPerSec ?? 20,
+    options.rateLimitMaxKeys ?? 65536
+  );
+  const dbDir = options.dbDir || process.env.YAZABASE_DIR || null;
+  const dbName = options.dbName || process.env.YAZABASE_NAME || 'main';
+  const db = dbDir ? new YazaBaseClient(dbDir, dbName, options.cliPath || null) : null;
+  const engine = {
+    mode,
+    limiter,
+    security: YazaSecurity,
+    db,
+    middleware,
+    pg: mode === 'full' && db ? new PgCompatPool(db) : null,
+    sqlite: mode === 'full' && db ? new SqliteCompatDatabase(db) : null,
+    close() {
+      if (db) db.close();
+      limiter.close();
+    },
+  };
+  return engine;
+}
 
 module.exports = {
   native,
@@ -168,6 +210,9 @@ module.exports = {
   YazaRateLimiter,
   YazaSecurity,
   YazaModule,
+  PgCompatPool,
+  SqliteCompatDatabase,
+  createEngine,
   connect,
   middleware,
 };

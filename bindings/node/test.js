@@ -1,5 +1,6 @@
-const { YazaBaseClient, YazaRateLimiter, YazaSecurity, connect } = require('./index');
+const { YazaBaseClient, YazaRateLimiter, YazaSecurity, createEngine, connect, middleware } = require('./index');
 const assert = require('assert');
+const crypto = require('crypto');
 const fs = require('fs');
 const path = require('path');
 
@@ -74,8 +75,58 @@ try {
   assert.ok(Math.abs(mRows[0].ratio - 3.25) < 1e-9);
   assert.strictEqual(mRows[0].active, true);
   assert.strictEqual(mRows[0].note, null);
-} finally {
+
+  // 4. Full-Mode Engine (PgCompatPool $1/$2 + SqliteCompatDatabase + RS256/ES256/EdDSA JWK)
+  const fullDir = '/tmp/yazabase_node_full';
+  if (fs.existsSync(fullDir)) fs.rmSync(fullDir, { recursive: true, force: true });
+  const eng = createEngine({
+    mode: 'full',
+    dbDir: fullDir,
+    dbName: 'app',
+    cliPath: path.resolve(__dirname, '../../build/yazabase-cli'),
+  });
+  (async () => {
+    try {
+      assert.strictEqual(eng.mode, 'full');
+      eng.sqlite.exec('CREATE TABLE orders (id integer primary key, sku text, total double, paid boolean);');
+      eng.sqlite.prepare('INSERT INTO orders VALUES (?, ?, ?, ?);').run(10, 'SKU-YAZA', 99.5, true);
+      const one = eng.sqlite.prepare('SELECT * FROM orders WHERE id = ?;').get(10);
+      assert.strictEqual(one.sku, 'SKU-YAZA');
+      assert.strictEqual(one.paid, true);
+
+      const res = await eng.pg.query('SELECT * FROM orders WHERE id = $1 AND paid = $2;', [10, true]);
+      assert.strictEqual(res.rowCount, 1);
+      assert.strictEqual(res.rows[0].total, 99.5);
+
+      if (YazaSecurity.hasAsymmetricJwt()) {
+        const { privateKey, publicKey } = crypto.generateKeyPairSync('rsa', { modulusLength: 2048 });
+        const pubJwk = publicKey.export({ format: 'jwk' });
+        pubJwk.kid = 'k1';
+        const hdr = Buffer.from(JSON.stringify({ alg: 'RS256', typ: 'JWT', kid: 'k1' })).toString('base64url');
+        const pay = Buffer.from(JSON.stringify({ sub: 'rs-node', iat: now, exp: now + 60 })).toString('base64url');
+        const sig = crypto.sign('sha256', Buffer.from(`${hdr}.${pay}`), privateKey).toString('base64url');
+        const rsTok = `${hdr}.${pay}.${sig}`;
+
+        const verified = YazaSecurity.jwtVerifyAsymmetric(rsTok, pubJwk, 'RS256', 5, now);
+        assert.strictEqual(verified.sub, 'rs-node');
+
+        const jwMw = middleware.jwtAuth({ alg: 'RS256', jwks: { keys: [pubJwk] } });
+        const req = { headers: { authorization: `Bearer ${rsTok}` } };
+        jwMw(req, { statusCode: 200, setHeader() {}, end() {} }, () => {});
+        assert.strictEqual(req.yazaClaims.sub, 'rs-node');
+      }
+      console.log('Node.js N-API + Full Mode (Pg/Sqlite/RS256 JWK) tests passed!');
+    } finally {
+      eng.close();
+      client.close();
+    }
+  })().catch((err) => {
+    console.error(err);
+    process.exit(1);
+  });
+} catch (err) {
   client.close();
+  throw err;
 }
 
 console.log('Node.js N-API backend core tests passed successfully!');

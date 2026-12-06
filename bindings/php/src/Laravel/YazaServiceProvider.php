@@ -4,11 +4,14 @@ declare(strict_types=1);
 
 namespace Yaza\Core\Laravel;
 
+use Yaza\Core\PDO\YazaPDO;
 use Yaza\Core\YazaBase;
 use Yaza\Core\YazaRateLimiter;
 
 /**
- * Laravel Service Provider wiring YazaRateLimiter & YazaBase singletons into the container.
+ * Laravel Service Provider wiring YAZA in either:
+ *  - YAZA_MODE=accelerate (RateLimiter + Security + YazaBase client)
+ *  - YAZA_MODE=full       (+ YazaPDO & Laravel 'yazabase' DB extension)
  */
 class YazaServiceProvider
 {
@@ -38,10 +41,29 @@ class YazaServiceProvider
             $name = getenv('YAZABASE_NAME') ?: 'app';
             return YazaBase::open($dir, $name);
         });
+
+        $mode = getenv('YAZA_MODE') ?: 'accelerate';
+        if ($mode === 'full') {
+            $this->app->singleton(YazaPDO::class, function () {
+                $dir = getenv('YAZABASE_DIR') ?: './storage/yazabase';
+                $name = getenv('YAZABASE_NAME') ?: 'app';
+                return new YazaPDO("yaza:dir=$dir;dbname=$name");
+            });
+        }
     }
 
     public function boot(): void
     {
-        // Native FFI library is lazily initialized on first YazaCore call.
+        $mode = getenv('YAZA_MODE') ?: 'accelerate';
+        if ($mode === 'full' && is_object($this->app) && method_exists($this->app, 'resolved') && $this->app->resolved('db')) {
+            $dbManager = $this->app->make('db');
+            if (is_object($dbManager) && method_exists($dbManager, 'extend')) {
+                $dbManager->extend('yazabase', function (array $config, string $name) {
+                    $dir = (string)($config['dir'] ?? './storage/yazabase');
+                    $dbName = (string)($config['database'] ?? $name);
+                    return new YazaPDO("yaza:dir=$dir;dbname=$dbName");
+                });
+            }
+        }
     }
 }

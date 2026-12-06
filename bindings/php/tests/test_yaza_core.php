@@ -7,14 +7,19 @@ require_once __DIR__ . '/../src/YazaRateLimiter.php';
 require_once __DIR__ . '/../src/YazaSecurity.php';
 require_once __DIR__ . '/../src/YazaBase.php';
 require_once __DIR__ . '/../src/YazaModule.php';
+require_once __DIR__ . '/../src/PDO/YazaPDO.php';
+require_once __DIR__ . '/../src/PDO/YazaPDOStatement.php';
+require_once __DIR__ . '/../src/YazaEngine.php';
 require_once __DIR__ . '/../src/Laravel/YazaServiceProvider.php';
 require_once __DIR__ . '/../src/Laravel/Middleware/YazaRateLimit.php';
 require_once __DIR__ . '/../src/Laravel/Middleware/YazaJwtAuth.php';
 
 use Yaza\Core\Laravel\Middleware\YazaJwtAuth;
 use Yaza\Core\Laravel\Middleware\YazaRateLimit;
+use Yaza\Core\PDO\YazaPDO;
 use Yaza\Core\YazaBase;
 use Yaza\Core\YazaCore;
+use Yaza\Core\YazaEngine;
 use Yaza\Core\YazaRateLimiter;
 use Yaza\Core\YazaSecurity;
 
@@ -107,5 +112,27 @@ $db->query('INSERT INTO metrics VALUES (?, ?, ?, ?);', [9, 2.5, true, null]);
 $mRows = $db->query('SELECT * FROM metrics WHERE id = ?;', [9]);
 assertTrue($mRows[0]['id'] === 9 && abs($mRows[0]['ratio'] - 2.5) < 1e-9 && $mRows[0]['active'] === true && $mRows[0]['note'] === null, 'Typed double/bool/null decoded cleanly in PHP');
 $db->close();
+
+// 5. Mode 2 Full Engine Replacement: YazaPDO + named :params + transactions
+$pdoDir = '/tmp/yazabase_php_pdo_test';
+if (is_dir($pdoDir)) {
+    array_map('unlink', glob("$pdoDir/*") ?: []);
+    @rmdir($pdoDir);
+}
+$engine = YazaEngine::boot([
+    'mode' => 'full',
+    'db_dir' => $pdoDir,
+    'db_name' => 'app',
+    'yazabase_bin' => dirname(__DIR__, 3) . '/build/yazabase-cli',
+]);
+assertTrue($engine->mode === 'full' && $engine->pdo instanceof YazaPDO, 'YazaEngine::boot full mode provides YazaPDO');
+$engine->pdo->exec('CREATE TABLE accounts (id integer primary key, name text, balance double, active boolean);');
+$stmt = $engine->pdo->prepare('INSERT INTO accounts VALUES (:id, :name, :bal, :active);');
+$stmt->execute([':id' => 11, ':name' => 'Laravel PDO', ':bal' => 125.75, ':active' => true]);
+$sel = $engine->pdo->prepare('SELECT * FROM accounts WHERE id = :id;');
+$sel->execute([':id' => 11]);
+$rowObj = $sel->fetch(YazaPDO::FETCH_OBJ);
+assertTrue($rowObj->id === 11 && $rowObj->name === 'Laravel PDO' && abs($rowObj->balance - 125.75) < 1e-9 && $rowObj->active === true, 'YazaPDO FETCH_OBJ & named params work');
+$engine->close();
 
 echo "PHP/Laravel FFI backend core tests passed successfully!\n";

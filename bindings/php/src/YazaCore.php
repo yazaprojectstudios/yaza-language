@@ -30,6 +30,7 @@ typedef struct YazaCoreModuleV1 YazaCoreModuleV1;
 uint32_t yaza_core_v1_abi_version(void);
 const char *yaza_core_v1_version(void);
 int32_t yaza_core_v1_has_argon2(void);
+int32_t yaza_core_v1_has_asymmetric_jwt(void);
 void yaza_core_v1_free(void *ptr);
 
 int32_t yaza_core_v1_constant_time_eq(const uint8_t *a, size_t a_len, const uint8_t *b, size_t b_len);
@@ -43,6 +44,7 @@ int32_t yaza_core_v1_hmac_sha256_hex(const uint8_t *key, size_t key_len, const u
 
 int32_t yaza_core_v1_jwt_sign_hs256(const char *claims_json, size_t claims_len, const uint8_t *secret, size_t secret_len, char **out_token, size_t *out_token_len);
 int32_t yaza_core_v1_jwt_verify_hs256(const char *token, size_t token_len, const uint8_t *secret, size_t secret_len, int64_t now_epoch_sec, int64_t clock_skew_sec, char **out_claims_json, size_t *out_claims_len);
+int32_t yaza_core_v1_jwt_verify_asymmetric(const char *token, size_t token_len, const char *key_pem_or_jwk, size_t key_len, const char *expected_alg, int64_t now_epoch_sec, int64_t clock_skew_sec, char **out_claims_json, size_t *out_claims_len);
 
 int32_t yaza_core_v1_webhook_sign_v1(int64_t timestamp_sec, const uint8_t *payload, size_t payload_len, const uint8_t *secret, size_t secret_len, char **out_header, size_t *out_header_len);
 int32_t yaza_core_v1_webhook_verify_v1(const char *header, size_t header_len, const uint8_t *payload, size_t payload_len, const uint8_t *secret, size_t secret_len, int64_t now_epoch_sec, int64_t tolerance_sec);
@@ -99,6 +101,11 @@ CDEF;
     public static function hasArgon2(?string $libraryPath = null): bool
     {
         return self::ffi($libraryPath)->yaza_core_v1_has_argon2() === 1;
+    }
+
+    public static function hasAsymmetricJwt(?string $libraryPath = null): bool
+    {
+        return self::ffi($libraryPath)->yaza_core_v1_has_asymmetric_jwt() === 1;
     }
 
     public static function uint8Buffer(string $bytes, ?FFI $ffi = null): CData
