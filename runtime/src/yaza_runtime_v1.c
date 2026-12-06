@@ -10222,6 +10222,794 @@ static void yaza_rt_v1_cleanup_async_resources(void) {
     yaza_rt_v1_yb_sessions_shutdown();
 }
 
+static size_t yaza_rt_v1_u64_to_ascii(uint64_t val, char *out) {
+    char rev[32];
+    size_t n = 0;
+    do {
+        rev[n++] = (char)('0' + (val % 10ULL));
+        val /= 10ULL;
+    } while (val > 0ULL);
+    for (size_t i = 0; i < n; ++i) {
+        out[i] = rev[n - 1U - i];
+    }
+    return n;
+}
+
+static int yaza_rt_v1_swar_has_json_special(uint64_t w) {
+    uint64_t has_ctrl = (w - 0x2020202020202020ULL) & ~w & 0x8080808080808080ULL;
+    uint64_t q = w ^ 0x2222222222222222ULL;
+    uint64_t b = w ^ 0x5C5C5C5C5C5C5C5CULL;
+    uint64_t has_q = (q - 0x0101010101010101ULL) & ~q & 0x8080808080808080ULL;
+    uint64_t has_b = (b - 0x0101010101010101ULL) & ~b & 0x8080808080808080ULL;
+    return (has_ctrl | has_q | has_b) != 0ULL;
+}
+
+static int yaza_rt_v1_swar_has_html_special(uint64_t w) {
+    uint64_t a = w ^ 0x2626262626262626ULL;
+    uint64_t l = w ^ 0x3C3C3C3C3C3C3C3CULL;
+    uint64_t g = w ^ 0x3E3E3E3E3E3E3E3EULL;
+    uint64_t q = w ^ 0x2222222222222222ULL;
+    uint64_t s = w ^ 0x2727272727272727ULL;
+    uint64_t m =
+        ((a - 0x0101010101010101ULL) & ~a) |
+        ((l - 0x0101010101010101ULL) & ~l) |
+        ((g - 0x0101010101010101ULL) & ~g) |
+        ((q - 0x0101010101010101ULL) & ~q) |
+        ((s - 0x0101010101010101ULL) & ~s);
+    return (m & 0x8080808080808080ULL) != 0ULL;
+}
+
+YazaTextV1 *yaza_rt_v1_json_escape_fast(const YazaTextV1 *raw) {
+    yaza_text_v1_require(raw, "rt_json_escape_fast");
+    const unsigned char *data = raw->data;
+    const size_t len = (size_t)raw->length;
+    size_t i = 0;
+    while (i + 8U <= len) {
+        uint64_t w = 0;
+        memcpy(&w, data + i, 8U);
+        if (yaza_rt_v1_swar_has_json_special(w)) break;
+        i += 8U;
+    }
+    while (i < len) {
+        unsigned char c = data[i];
+        if (c < 32U || c == '"' || c == '\\') break;
+        i++;
+    }
+    if (i == len) {
+        return (YazaTextV1 *)raw;
+    }
+
+    size_t out_len = i;
+    for (size_t k = i; k < len; k++) {
+        unsigned char c = data[k];
+        if (c == '"' || c == '\\' || c == '\n' || c == '\r' || c == '\t') out_len += 2U;
+        else if (c < 32U) out_len += 6U;
+        else out_len += 1U;
+    }
+    YazaTextV1 *out = (YazaTextV1 *)yaza_rt_v1_alloc((uint64_t)sizeof(YazaTextV1) + (uint64_t)out_len + 1ULL);
+    unsigned char *dst = (unsigned char *)(out + 1);
+    if (i > 0) memcpy(dst, data, i);
+    size_t pos = i;
+    size_t seg = i;
+    static const char hex[] = "0123456789abcdef";
+    for (size_t k = i; k < len; k++) {
+        unsigned char c = data[k];
+        const char *rep = NULL;
+        size_t rlen = 2U;
+        char ubuf[7];
+        if (c == '"') rep = "\\\"";
+        else if (c == '\\') rep = "\\\\";
+        else if (c == '\n') rep = "\\n";
+        else if (c == '\r') rep = "\\r";
+        else if (c == '\t') rep = "\\t";
+        else if (c < 32U) {
+            ubuf[0] = '\\'; ubuf[1] = 'u'; ubuf[2] = '0'; ubuf[3] = '0';
+            ubuf[4] = hex[(c >> 4) & 0x0F];
+            ubuf[5] = hex[c & 0x0F];
+            rep = ubuf;
+            rlen = 6U;
+        }
+        if (rep != NULL) {
+            if (k > seg) {
+                memcpy(dst + pos, data + seg, k - seg);
+                pos += (k - seg);
+            }
+            memcpy(dst + pos, rep, rlen);
+            pos += rlen;
+            seg = k + 1U;
+        }
+    }
+    if (len > seg) {
+        memcpy(dst + pos, data + seg, len - seg);
+        pos += (len - seg);
+    }
+    dst[pos] = '\0';
+    out->data = dst;
+    out->length = (uint64_t)pos;
+    return out;
+}
+
+YazaTextV1 *yaza_rt_v1_html_escape_fast(const YazaTextV1 *raw) {
+    yaza_text_v1_require(raw, "rt_html_escape_fast");
+    const unsigned char *data = raw->data;
+    const size_t len = (size_t)raw->length;
+    size_t i = 0;
+    while (i + 8U <= len) {
+        uint64_t w = 0;
+        memcpy(&w, data + i, 8U);
+        if (yaza_rt_v1_swar_has_html_special(w)) break;
+        i += 8U;
+    }
+    while (i < len) {
+        unsigned char c = data[i];
+        if (c == '&' || c == '<' || c == '>' || c == '"' || c == '\'') break;
+        i++;
+    }
+    if (i == len) {
+        return (YazaTextV1 *)raw;
+    }
+
+    size_t out_len = i;
+    for (size_t k = i; k < len; k++) {
+        unsigned char c = data[k];
+        if (c == '&') out_len += 5U;
+        else if (c == '<' || c == '>') out_len += 4U;
+        else if (c == '"') out_len += 6U;
+        else if (c == '\'') out_len += 5U;
+        else out_len += 1U;
+    }
+    YazaTextV1 *out = (YazaTextV1 *)yaza_rt_v1_alloc((uint64_t)sizeof(YazaTextV1) + (uint64_t)out_len + 1ULL);
+    unsigned char *dst = (unsigned char *)(out + 1);
+    if (i > 0) memcpy(dst, data, i);
+    size_t pos = i;
+    size_t seg = i;
+    for (size_t k = i; k < len; k++) {
+        unsigned char c = data[k];
+        const char *rep = NULL;
+        size_t rlen = 0U;
+        if (c == '&') { rep = "&amp;"; rlen = 5U; }
+        else if (c == '<') { rep = "&lt;"; rlen = 4U; }
+        else if (c == '>') { rep = "&gt;"; rlen = 4U; }
+        else if (c == '"') { rep = "&quot;"; rlen = 6U; }
+        else if (c == '\'') { rep = "&#39;"; rlen = 5U; }
+        if (rep != NULL) {
+            if (k > seg) {
+                memcpy(dst + pos, data + seg, k - seg);
+                pos += (k - seg);
+            }
+            memcpy(dst + pos, rep, rlen);
+            pos += rlen;
+            seg = k + 1U;
+        }
+    }
+    if (len > seg) {
+        memcpy(dst + pos, data + seg, len - seg);
+        pos += (len - seg);
+    }
+    dst[pos] = '\0';
+    out->data = dst;
+    out->length = (uint64_t)pos;
+    return out;
+}
+
+static int yaza_rt_v1_ascii_ci_eq(const unsigned char *a, size_t alen, const char *b, size_t blen) {
+    if (alen != blen) return 0;
+    for (size_t i = 0; i < blen; i++) {
+        unsigned char ca = a[i];
+        unsigned char cb = (unsigned char)b[i];
+        if (ca >= 'A' && ca <= 'Z') ca = (unsigned char)(ca + 32U);
+        if (ca != cb) return 0;
+    }
+    return 1;
+}
+
+static size_t yaza_rt_v1_trim_bounds(const unsigned char *s, size_t len, size_t *out_start) {
+    size_t a = 0;
+    while (a < len && (s[a] == ' ' || s[a] == '\t' || s[a] == '\r' || s[a] == '\n')) a++;
+    size_t b = len;
+    while (b > a && (s[b - 1U] == ' ' || s[b - 1U] == '\t' || s[b - 1U] == '\r' || s[b - 1U] == '\n')) b--;
+    *out_start = a;
+    return b - a;
+}
+
+int32_t yaza_rt_v1_http_wants_close(const unsigned char *data, uint64_t length) {
+    if (data == NULL || length == 0ULL) return 0;
+    const size_t len = (size_t)length;
+    size_t hend = len;
+    for (size_t i = 0; i + 3U < len; i++) {
+        if (data[i] == '\r' && data[i + 1U] == '\n' && data[i + 2U] == '\r' && data[i + 3U] == '\n') {
+            hend = i;
+            break;
+        }
+    }
+    const unsigned char *crlf = (const unsigned char *)memchr(data, '\n', hend);
+    size_t first_len = crlf ? (size_t)(crlf - data) : hend;
+    if (first_len > 0 && data[first_len - 1U] == '\r') first_len--;
+    int is_http_10 = (first_len >= 8U && memcmp(data + first_len - 8U, "HTTP/1.0", 8U) == 0);
+
+    size_t pos = crlf ? (size_t)(crlf - data) + 1U : hend;
+    while (pos < hend) {
+        const unsigned char *nl = (const unsigned char *)memchr(data + pos, '\n', hend - pos);
+        size_t eol = nl ? (size_t)(nl - data) : hend;
+        size_t llen = eol - pos;
+        if (llen > 0 && data[pos + llen - 1U] == '\r') llen--;
+        const unsigned char *colon = (const unsigned char *)memchr(data + pos, ':', llen);
+        if (colon != NULL) {
+            size_t kstart = 0;
+            size_t klen = yaza_rt_v1_trim_bounds(data + pos, (size_t)(colon - (data + pos)), &kstart);
+            if (klen == 10U && yaza_rt_v1_ascii_ci_eq(data + pos + kstart, 10U, "connection", 10U)) {
+                size_t vstart = 0;
+                size_t vlen = yaza_rt_v1_trim_bounds(colon + 1, llen - (size_t)(colon - (data + pos)) - 1U, &vstart);
+                const unsigned char *vp = colon + 1 + vstart;
+                if (yaza_rt_v1_ascii_ci_eq(vp, vlen, "close", 5U)) return 1;
+                if (yaza_rt_v1_ascii_ci_eq(vp, vlen, "keep-alive", 10U)) return 0;
+            }
+        }
+        pos = nl ? (size_t)(nl - data) + 1U : hend;
+    }
+    return is_http_10 ? 1 : 0;
+}
+
+int32_t yaza_rt_v1_http_parse_meta(const YazaBytesV1 *raw, int64_t require_complete, void **out_list, char **out_error) {
+    if (out_error == NULL || out_list == NULL) return 0;
+    *out_error = NULL;
+    *out_list = NULL;
+    if (raw == NULL || raw->length == 0ULL || raw->data == NULL) {
+        *out_error = (char *)"empty HTTP request";
+        return 0;
+    }
+    const unsigned char *data = raw->data;
+    const size_t total = (size_t)raw->length;
+    size_t hend = SIZE_MAX;
+    for (size_t i = 0; i + 3U < total; i++) {
+        if (data[i] == '\r' && data[i + 1U] == '\n' && data[i + 2U] == '\r' && data[i + 3U] == '\n') {
+            hend = i;
+            break;
+        }
+    }
+    if (hend == SIZE_MAX) {
+        *out_error = (char *)"incomplete HTTP headers";
+        return 0;
+    }
+    if (!yaza_bytes_v1_is_valid_text(data, (uint64_t)hend)) {
+        *out_error = (char *)"HTTP headers must be valid non-NUL ASCII/UTF-8";
+        return 0;
+    }
+
+    size_t line_end = hend;
+    for (size_t i = 0; i + 1U < hend; i++) {
+        if (data[i] == '\r' && data[i + 1U] == '\n') {
+            line_end = i;
+            break;
+        }
+    }
+    for (size_t i = 0; i < line_end; i++) {
+        if (data[i] == '\r' || data[i] == '\n') {
+            *out_error = (char *)"bare CR or LF is not allowed in HTTP request line";
+            return 0;
+        }
+    }
+    const unsigned char *sp1 = (const unsigned char *)memchr(data, ' ', line_end);
+    if (sp1 == NULL || sp1 == data) {
+        *out_error = (char *)"invalid HTTP request line format";
+        return 0;
+    }
+    const size_t after_m = (size_t)(sp1 - data) + 1U;
+    const unsigned char *sp2 = (const unsigned char *)memchr(data + after_m, ' ', line_end - after_m);
+    if (sp2 == NULL || sp2 == data + after_m) {
+        *out_error = (char *)"invalid HTTP request line format";
+        return 0;
+    }
+    const size_t ver_off = (size_t)(sp2 - data) + 1U;
+    const size_t ver_len = line_end - ver_off;
+    if (memchr(data + ver_off, ' ', ver_len) != NULL) {
+        *out_error = (char *)"invalid HTTP request line format";
+        return 0;
+    }
+    if (ver_len != 8U || memcmp(data + ver_off, "HTTP/1.", 7U) != 0 ||
+        (data[ver_off + 7U] != '0' && data[ver_off + 7U] != '1')) {
+        *out_error = (char *)"unsupported HTTP version";
+        return 0;
+    }
+    int is_http_11 = (data[ver_off + 7U] == '1');
+
+    const unsigned char *method_p = data;
+    const size_t method_len = (size_t)(sp1 - data);
+    const unsigned char *target_p = data + after_m;
+    const size_t target_len = (size_t)(sp2 - target_p);
+    if (target_len == 0U || (target_p[0] != '/' && !(target_len == 1U && target_p[0] == '*'))) {
+        *out_error = (char *)"request target must use origin form";
+        return 0;
+    }
+    const unsigned char *qmark = (const unsigned char *)memchr(target_p, '?', target_len);
+    const size_t path_len = qmark ? (size_t)(qmark - target_p) : target_len;
+    const unsigned char *query_p = qmark ? (qmark + 1) : (const unsigned char *)"";
+    const size_t query_len = qmark ? (target_len - path_len - 1U) : 0U;
+
+    const unsigned char *accept_p = (const unsigned char *)"";
+    size_t accept_len = 0U;
+    char *accept_alloc = NULL;
+    const unsigned char *ct_p = (const unsigned char *)"";
+    size_t ct_len = 0U;
+    const unsigned char *auth_p = (const unsigned char *)"";
+    size_t auth_len = 0U;
+    const unsigned char *xrid_p = (const unsigned char *)"";
+    size_t xrid_len = 0U;
+    const unsigned char *cookie_p = (const unsigned char *)"";
+    size_t cookie_len = 0U;
+    char *cookie_alloc = NULL;
+    const unsigned char *frag_p = (const unsigned char *)"";
+    size_t frag_len = 0U;
+    const unsigned char *csrf_p = (const unsigned char *)"";
+    size_t csrf_len = 0U;
+    const unsigned char *inm_p = (const unsigned char *)"";
+    size_t inm_len = 0U;
+    const unsigned char *rng_p = (const unsigned char *)"";
+    size_t rng_len = 0U;
+
+    int saw_host = 0, saw_ct = 0, saw_auth = 0, saw_xrid = 0, saw_cl = 0;
+    int64_t content_length = 0;
+
+    size_t pos = (line_end < hend) ? (line_end + 2U) : hend;
+    while (pos < hend) {
+        size_t eol = pos;
+        while (eol < hend) {
+            if (data[eol] == '\r') {
+                if (eol + 1U >= hend || data[eol + 1U] != '\n') {
+                    free(accept_alloc); free(cookie_alloc);
+                    *out_error = (char *)"bare CR is not allowed in HTTP headers";
+                    return 0;
+                }
+                break;
+            }
+            if (data[eol] == '\n') {
+                free(accept_alloc); free(cookie_alloc);
+                *out_error = (char *)"bare LF is not allowed in HTTP headers";
+                return 0;
+            }
+            eol++;
+        }
+        const unsigned char *line = data + pos;
+        const size_t llen = eol - pos;
+        pos = (eol < hend) ? (eol + 2U) : hend;
+        if (llen == 0U) continue;
+        if (line[0] == ' ' || line[0] == '\t') {
+            free(accept_alloc); free(cookie_alloc);
+            *out_error = (char *)"obsolete folded HTTP headers are not supported";
+            return 0;
+        }
+        const unsigned char *colon = (const unsigned char *)memchr(line, ':', llen);
+        if (colon == NULL || colon == line) {
+            free(accept_alloc); free(cookie_alloc);
+            *out_error = (char *)"malformed HTTP header line";
+            return 0;
+        }
+        const size_t klen = (size_t)(colon - line);
+        for (size_t ki = 0; ki < klen; ki++) {
+            if (line[ki] == ' ' || line[ki] == '\t' || line[ki] == '\r' || line[ki] == '\n') {
+                free(accept_alloc); free(cookie_alloc);
+                *out_error = (char *)"whitespace is not allowed in HTTP header names";
+                return 0;
+            }
+        }
+        size_t vstart = 0;
+        size_t vlen = yaza_rt_v1_trim_bounds(colon + 1, llen - klen - 1U, &vstart);
+        const unsigned char *vp = colon + 1 + vstart;
+        for (size_t vi = 0; vi < vlen; vi++) {
+            unsigned char vb = vp[vi];
+            if ((vb < 32U && vb != 9U) || vb == 127U) {
+                free(accept_alloc); free(cookie_alloc);
+                *out_error = (char *)"control byte in HTTP header value";
+                return 0;
+            }
+        }
+        if (klen == 4U && yaza_rt_v1_ascii_ci_eq(line, 4U, "host", 4U)) {
+            if (saw_host) { free(accept_alloc); free(cookie_alloc); *out_error = (char *)"duplicate Host header"; return 0; }
+            saw_host = 1;
+        } else if (klen == 6U && yaza_rt_v1_ascii_ci_eq(line, 6U, "accept", 6U)) {
+            if (accept_len == 0U && accept_alloc == NULL) {
+                accept_p = vp; accept_len = vlen;
+            } else {
+                size_t nl = accept_len + 1U + vlen;
+                char *nb = (char *)malloc(nl);
+                if (nb == NULL) { free(accept_alloc); free(cookie_alloc); *out_error = (char *)"out of memory parsing Accept"; return 0; }
+                memcpy(nb, accept_p, accept_len);
+                nb[accept_len] = ',';
+                if (vlen > 0) memcpy(nb + accept_len + 1U, vp, vlen);
+                free(accept_alloc);
+                accept_alloc = nb;
+                accept_p = (const unsigned char *)nb;
+                accept_len = nl;
+            }
+        } else if (klen == 12U && yaza_rt_v1_ascii_ci_eq(line, 12U, "content-type", 12U)) {
+            if (saw_ct) { free(accept_alloc); free(cookie_alloc); *out_error = (char *)"duplicate Content-Type header"; return 0; }
+            saw_ct = 1; ct_p = vp; ct_len = vlen;
+        } else if (klen == 13U && yaza_rt_v1_ascii_ci_eq(line, 13U, "authorization", 13U)) {
+            if (saw_auth) { free(accept_alloc); free(cookie_alloc); *out_error = (char *)"duplicate Authorization header"; return 0; }
+            saw_auth = 1; auth_p = vp; auth_len = vlen;
+        } else if (klen == 12U && yaza_rt_v1_ascii_ci_eq(line, 12U, "x-request-id", 12U)) {
+            if (saw_xrid) { free(accept_alloc); free(cookie_alloc); *out_error = (char *)"duplicate X-Request-Id header"; return 0; }
+            saw_xrid = 1; xrid_p = vp; xrid_len = vlen;
+        } else if (klen == 14U && yaza_rt_v1_ascii_ci_eq(line, 14U, "content-length", 14U)) {
+            if (saw_cl) { free(accept_alloc); free(cookie_alloc); *out_error = (char *)"duplicate Content-Length header"; return 0; }
+            saw_cl = 1;
+            if (vlen == 0U || vlen > 15U) { free(accept_alloc); free(cookie_alloc); *out_error = (char *)"invalid Content-Length"; return 0; }
+            int64_t val = 0;
+            for (size_t di = 0; di < vlen; di++) {
+                if (vp[di] < '0' || vp[di] > '9') { free(accept_alloc); free(cookie_alloc); *out_error = (char *)"invalid Content-Length"; return 0; }
+                val = val * 10LL + (int64_t)(vp[di] - '0');
+            }
+            content_length = val;
+        } else if (klen == 6U && yaza_rt_v1_ascii_ci_eq(line, 6U, "cookie", 6U)) {
+            if (vlen > 0U) {
+                if (cookie_len == 0U && cookie_alloc == NULL) {
+                    cookie_p = vp; cookie_len = vlen;
+                } else {
+                    size_t nl = cookie_len + 2U + vlen;
+                    char *nb = (char *)malloc(nl);
+                    if (nb == NULL) { free(accept_alloc); free(cookie_alloc); *out_error = (char *)"out of memory parsing Cookie"; return 0; }
+                    memcpy(nb, cookie_p, cookie_len);
+                    nb[cookie_len] = ';'; nb[cookie_len + 1U] = ' ';
+                    memcpy(nb + cookie_len + 2U, vp, vlen);
+                    free(cookie_alloc);
+                    cookie_alloc = nb;
+                    cookie_p = (const unsigned char *)nb;
+                    cookie_len = nl;
+                }
+            }
+        } else if (klen == 15U && yaza_rt_v1_ascii_ci_eq(line, 15U, "x-yaza-fragment", 15U)) {
+            if (frag_len == 0U) { frag_p = vp; frag_len = vlen; }
+        } else if (klen == 12U && yaza_rt_v1_ascii_ci_eq(line, 12U, "x-csrf-token", 12U)) {
+            if (csrf_len == 0U) { csrf_p = vp; csrf_len = vlen; }
+        } else if (klen == 13U && yaza_rt_v1_ascii_ci_eq(line, 13U, "if-none-match", 13U)) {
+            if (inm_len == 0U) { inm_p = vp; inm_len = vlen; }
+        } else if (klen == 5U && yaza_rt_v1_ascii_ci_eq(line, 5U, "range", 5U)) {
+            if (rng_len == 0U) { rng_p = vp; rng_len = vlen; }
+        } else if (klen == 17U && yaza_rt_v1_ascii_ci_eq(line, 17U, "transfer-encoding", 17U)) {
+            free(accept_alloc); free(cookie_alloc);
+            *out_error = (char *)"Transfer-Encoding is not supported; use Content-Length";
+            return 0;
+        } else if (klen == 6U && yaza_rt_v1_ascii_ci_eq(line, 6U, "expect", 6U)) {
+            free(accept_alloc); free(cookie_alloc);
+            *out_error = (char *)"Expect request headers are not supported";
+            return 0;
+        }
+    }
+    if (is_http_11 && !saw_host) {
+        free(accept_alloc); free(cookie_alloc);
+        *out_error = (char *)"HTTP/1.1 request requires Host";
+        return 0;
+    }
+
+    const size_t body_start = hend + 4U;
+    const int64_t recv_body = (int64_t)(total - body_start);
+    if (recv_body > content_length) {
+        free(accept_alloc); free(cookie_alloc);
+        *out_error = (char *)"request contains bytes beyond the declared Content-Length";
+        return 0;
+    }
+    if (require_complete != 0 && recv_body < content_length) {
+        free(accept_alloc); free(cookie_alloc);
+        *out_error = (char *)"incomplete HTTP request body: received fewer bytes than declared Content-Length";
+        return 0;
+    }
+
+    void *list = yaza_list_v1_try_create_typed("TextList", sizeof(char *));
+    if (list == NULL) {
+        free(accept_alloc); free(cookie_alloc);
+        *out_error = (char *)"out of memory creating parsed request list";
+        return 0;
+    }
+    char cl_buf[32];
+    size_t cl_slen = yaza_rt_v1_u64_to_ascii((uint64_t)content_length, cl_buf);
+    char bs_buf[32];
+    size_t bs_slen = yaza_rt_v1_u64_to_ascii((uint64_t)body_start, bs_buf);
+    char rb_buf[32];
+    size_t rb_slen = yaza_rt_v1_u64_to_ascii((uint64_t)(recv_body > 0 ? recv_body : 0), rb_buf);
+
+    int push_ok =
+        yaza_list_v1_try_push_text_slice(list, method_p, (uint64_t)method_len) &&
+        yaza_list_v1_try_push_text_slice(list, target_p, (uint64_t)path_len) &&
+        yaza_list_v1_try_push_text_slice(list, query_p, (uint64_t)query_len) &&
+        yaza_list_v1_try_push_text_slice(list, accept_p, (uint64_t)accept_len) &&
+        yaza_list_v1_try_push_text_slice(list, ct_p, (uint64_t)ct_len) &&
+        yaza_list_v1_try_push_text_slice(list, auth_p, (uint64_t)auth_len) &&
+        yaza_list_v1_try_push_text_slice(list, xrid_p, (uint64_t)xrid_len) &&
+        yaza_list_v1_try_push_text_slice(list, (const unsigned char *)cl_buf, (uint64_t)cl_slen) &&
+        yaza_list_v1_try_push_text_slice(list, (const unsigned char *)bs_buf, (uint64_t)bs_slen) &&
+        yaza_list_v1_try_push_text_slice(list, (const unsigned char *)rb_buf, (uint64_t)rb_slen) &&
+        yaza_list_v1_try_push_text_slice(list, cookie_p, (uint64_t)cookie_len) &&
+        yaza_list_v1_try_push_text_slice(list, frag_p, (uint64_t)frag_len) &&
+        yaza_list_v1_try_push_text_slice(list, csrf_p, (uint64_t)csrf_len) &&
+        yaza_list_v1_try_push_text_slice(list, inm_p, (uint64_t)inm_len) &&
+        yaza_list_v1_try_push_text_slice(list, rng_p, (uint64_t)rng_len);
+    free(accept_alloc);
+    free(cookie_alloc);
+    if (!push_ok) {
+        *out_error = (char *)"parsed request exceeded arena quota";
+        return 0;
+    }
+    *out_list = list;
+    return 1;
+}
+
+static int yaza_rt_v1_header_is_clean(const unsigned char *s, size_t len) {
+    for (size_t i = 0; i < len; i++) {
+        if (s[i] < 32U || s[i] == 127U) return 0;
+    }
+    return 1;
+}
+
+static int yaza_rt_v1_mem_has_sub(const unsigned char *hay, size_t hlen, const char *needle, size_t nlen) {
+    if (hlen < nlen) return 0;
+    for (size_t i = 0; i + nlen <= hlen; i++) {
+        if (memcmp(hay + i, needle, nlen) == 0) return 1;
+    }
+    return 0;
+}
+
+static const char *yaza_rt_v1_status_fallback(int64_t code) {
+    switch (code) {
+        case 200: return "OK";
+        case 201: return "Created";
+        case 204: return "No Content";
+        case 206: return "Partial Content";
+        case 301: return "Moved Permanently";
+        case 302: return "Found";
+        case 303: return "See Other";
+        case 304: return "Not Modified";
+        case 307: return "Temporary Redirect";
+        case 308: return "Permanent Redirect";
+        case 400: return "Bad Request";
+        case 401: return "Unauthorized";
+        case 403: return "Forbidden";
+        case 404: return "Not Found";
+        case 405: return "Method Not Allowed";
+        case 406: return "Not Acceptable";
+        case 408: return "Request Timeout";
+        case 409: return "Conflict";
+        case 413: return "Payload Too Large";
+        case 415: return "Unsupported Media Type";
+        case 416: return "Range Not Satisfiable";
+        case 422: return "Unprocessable Entity";
+        case 429: return "Too Many Requests";
+        case 431: return "Request Header Fields Too Large";
+        case 502: return "Bad Gateway";
+        case 503: return "Service Unavailable";
+        case 504: return "Gateway Timeout";
+        default: return (code >= 500) ? "Internal Server Error" : "OK";
+    }
+}
+
+void yaza_rt_v1_http_format_wire(
+    int64_t status_code,
+    const YazaTextV1 *status_text,
+    const YazaTextV1 *content_type,
+    const unsigned char *body_data,
+    uint64_t body_len,
+    const YazaTextV1 *request_id,
+    int64_t keep_alive,
+    const YazaTextV1 *allow_origin,
+    const YazaTextV1 *extra_headers,
+    YazaBytesV1 *out_bytes
+) {
+    if (out_bytes == NULL) return;
+    const unsigned char *st_p = (status_text && status_text->length > 0 && yaza_rt_v1_header_is_clean(status_text->data, (size_t)status_text->length))
+        ? status_text->data : NULL;
+    size_t st_l = st_p ? (size_t)status_text->length : 0U;
+    if (st_p == NULL) {
+        const char *fb = yaza_rt_v1_status_fallback(status_code);
+        st_p = (const unsigned char *)fb;
+        st_l = strlen(fb);
+    }
+
+    int has_no_body = ((status_code >= 100 && status_code < 200) || status_code == 204 || status_code == 304);
+    const unsigned char *ct_p = NULL;
+    size_t ct_l = 0U;
+    if (!has_no_body) {
+        if (content_type && content_type->length > 0 && yaza_rt_v1_header_is_clean(content_type->data, (size_t)content_type->length)) {
+            ct_p = content_type->data; ct_l = (size_t)content_type->length;
+        } else {
+            ct_p = (const unsigned char *)"application/octet-stream";
+            ct_l = 24U;
+        }
+    }
+    const unsigned char *orig_p = (allow_origin && allow_origin->length > 0 && yaza_rt_v1_header_is_clean(allow_origin->data, (size_t)allow_origin->length))
+        ? allow_origin->data : NULL;
+    size_t orig_l = orig_p ? (size_t)allow_origin->length : 0U;
+    const unsigned char *xrid_p = (request_id && request_id->length > 0 && yaza_rt_v1_header_is_clean(request_id->data, (size_t)request_id->length))
+        ? request_id->data : NULL;
+    size_t xrid_l = xrid_p ? (size_t)request_id->length : 0U;
+    const unsigned char *ex_p = (extra_headers && extra_headers->length > 0) ? extra_headers->data : NULL;
+    size_t ex_l = ex_p ? (size_t)extra_headers->length : 0U;
+
+    char code_buf[32];
+    size_t code_l = yaza_rt_v1_u64_to_ascii((uint64_t)(status_code >= 0 ? status_code : 500), code_buf);
+    char cl_buf[32];
+    size_t cl_l = has_no_body ? 0U : yaza_rt_v1_u64_to_ascii(body_len, cl_buf);
+
+    static const char sec_hdrs[] =
+        "X-Content-Type-Options: nosniff\r\n"
+        "X-Frame-Options: DENY\r\n"
+        "Content-Security-Policy: default-src 'none'; frame-ancestors 'none'\r\n"
+        "Cache-Control: no-store\r\n";
+    static const char ka_hdrs[] = "Connection: keep-alive\r\nKeep-Alive: timeout=30, max=1000\r\n\r\n";
+    static const char cl_hdrs[] = "Connection: close\r\n\r\n";
+    static const char cors_fixed[] =
+        "Access-Control-Allow-Methods: GET, POST, PUT, DELETE, PATCH, OPTIONS, HEAD\r\n"
+        "Access-Control-Allow-Headers: Content-Type, Authorization, Accept, X-Request-Id, Idempotency-Key\r\n";
+
+    size_t est = 32U + code_l + st_l + (has_no_body ? 0U : (40U + ct_l + cl_l + (size_t)body_len))
+        + (orig_l ? (40U + orig_l + sizeof(cors_fixed)) : 0U)
+        + sizeof(sec_hdrs) + 32U + ex_l + (xrid_l ? (18U + xrid_l) : 0U) + 96U;
+    unsigned char *out = (unsigned char *)yaza_rt_v1_alloc((uint64_t)est);
+    size_t pos = 0;
+
+    memcpy(out + pos, "HTTP/1.1 ", 9U); pos += 9U;
+    memcpy(out + pos, code_buf, code_l); pos += code_l;
+    out[pos++] = ' ';
+    memcpy(out + pos, st_p, st_l); pos += st_l;
+    out[pos++] = '\r'; out[pos++] = '\n';
+
+    if (!has_no_body) {
+        memcpy(out + pos, "Content-Type: ", 14U); pos += 14U;
+        memcpy(out + pos, ct_p, ct_l); pos += ct_l;
+        out[pos++] = '\r'; out[pos++] = '\n';
+        memcpy(out + pos, "Content-Length: ", 16U); pos += 16U;
+        memcpy(out + pos, cl_buf, cl_l); pos += cl_l;
+        out[pos++] = '\r'; out[pos++] = '\n';
+    }
+    if (orig_l > 0U) {
+        memcpy(out + pos, "Access-Control-Allow-Origin: ", 29U); pos += 29U;
+        memcpy(out + pos, orig_p, orig_l); pos += orig_l;
+        out[pos++] = '\r'; out[pos++] = '\n';
+        memcpy(out + pos, cors_fixed, sizeof(cors_fixed) - 1U); pos += sizeof(cors_fixed) - 1U;
+    }
+    memcpy(out + pos, sec_hdrs, sizeof(sec_hdrs) - 1U); pos += sizeof(sec_hdrs) - 1U;
+    if ((status_code == 429 || status_code == 503) &&
+        (ex_l == 0U || !yaza_rt_v1_mem_has_sub(ex_p, ex_l, "Retry-After:", 12U))) {
+        memcpy(out + pos, "Retry-After: 1\r\n", 16U); pos += 16U;
+    }
+    if (ex_l > 0U) {
+        size_t ep = 0;
+        while (ep < ex_l) {
+            const unsigned char *nl = (const unsigned char *)memchr(ex_p + ep, '\n', ex_l - ep);
+            size_t eol = nl ? (size_t)(nl - ex_p) : ex_l;
+            size_t rl = eol - ep;
+            if (rl > 0U && ex_p[ep + rl - 1U] == '\r') rl--;
+            if (rl > 0U && yaza_rt_v1_header_is_clean(ex_p + ep, rl)) {
+                const unsigned char *col = (const unsigned char *)memchr(ex_p + ep, ':', rl);
+                if (col != NULL && col > ex_p + ep) {
+                    memcpy(out + pos, ex_p + ep, rl); pos += rl;
+                    out[pos++] = '\r'; out[pos++] = '\n';
+                }
+            }
+            ep = nl ? (eol + 1U) : ex_l;
+        }
+    }
+    if (xrid_l > 0U) {
+        memcpy(out + pos, "X-Request-Id: ", 14U); pos += 14U;
+        memcpy(out + pos, xrid_p, xrid_l); pos += xrid_l;
+        out[pos++] = '\r'; out[pos++] = '\n';
+    }
+    if (orig_l > 0U && !(orig_l == 1U && orig_p[0] == '*')) {
+        memcpy(out + pos, "Vary: Origin, Accept\r\n", 22U); pos += 22U;
+    } else {
+        memcpy(out + pos, "Vary: Accept\r\n", 14U); pos += 14U;
+    }
+    if (keep_alive) {
+        memcpy(out + pos, ka_hdrs, sizeof(ka_hdrs) - 1U); pos += sizeof(ka_hdrs) - 1U;
+    } else {
+        memcpy(out + pos, cl_hdrs, sizeof(cl_hdrs) - 1U); pos += sizeof(cl_hdrs) - 1U;
+    }
+    if (!has_no_body && body_len > 0ULL && body_data != NULL) {
+        memcpy(out + pos, body_data, (size_t)body_len);
+        pos += (size_t)body_len;
+    }
+    out_bytes->data = out;
+    out_bytes->length = (uint64_t)pos;
+}
+
+void yaza_rt_v1_web_format_wire(
+    int64_t status_code,
+    const YazaTextV1 *status_text,
+    const YazaTextV1 *content_type,
+    const unsigned char *body_data,
+    uint64_t body_len,
+    const YazaTextV1 *csp_policy,
+    const YazaTextV1 *cache_control,
+    const YazaTextV1 *vary_header,
+    const YazaTextV1 *request_id,
+    int64_t keep_alive,
+    YazaBytesV1 *out_bytes
+) {
+    if (out_bytes == NULL) return;
+    const unsigned char *st_p = (status_text && status_text->length > 0 && yaza_rt_v1_header_is_clean(status_text->data, (size_t)status_text->length))
+        ? status_text->data : (const unsigned char *)"OK";
+    size_t st_l = (status_text && status_text->length > 0 && yaza_rt_v1_header_is_clean(status_text->data, (size_t)status_text->length))
+        ? (size_t)status_text->length : 2U;
+    const unsigned char *ct_p = (content_type && content_type->length > 0 && yaza_rt_v1_header_is_clean(content_type->data, (size_t)content_type->length))
+        ? content_type->data : NULL;
+    size_t ct_l = ct_p ? (size_t)content_type->length : 0U;
+    int has_body_allowed = (status_code != 204 && status_code != 304);
+    const unsigned char *csp_p = (csp_policy && csp_policy->length > 0 && yaza_rt_v1_header_is_clean(csp_policy->data, (size_t)csp_policy->length))
+        ? csp_policy->data : NULL;
+    size_t csp_l = csp_p ? (size_t)csp_policy->length : 0U;
+    const unsigned char *cc_p = (cache_control && cache_control->length > 0 && yaza_rt_v1_header_is_clean(cache_control->data, (size_t)cache_control->length))
+        ? cache_control->data : NULL;
+    size_t cc_l = cc_p ? (size_t)cache_control->length : 0U;
+    const unsigned char *v_p = (vary_header && vary_header->length > 0 && yaza_rt_v1_header_is_clean(vary_header->data, (size_t)vary_header->length))
+        ? vary_header->data : NULL;
+    size_t v_l = v_p ? (size_t)vary_header->length : 0U;
+    const unsigned char *xrid_p = (request_id && request_id->length > 0 && yaza_rt_v1_header_is_clean(request_id->data, (size_t)request_id->length))
+        ? request_id->data : NULL;
+    size_t xrid_l = xrid_p ? (size_t)request_id->length : 0U;
+
+    char code_buf[32];
+    size_t code_l = yaza_rt_v1_u64_to_ascii((uint64_t)(status_code >= 0 ? status_code : 500), code_buf);
+    char cl_buf[32];
+    size_t cl_l = has_body_allowed ? yaza_rt_v1_u64_to_ascii(body_len, cl_buf) : 0U;
+
+    static const char sec_hdrs[] = "X-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nReferrer-Policy: no-referrer\r\n";
+    static const char ka_hdrs[] = "Connection: keep-alive\r\nKeep-Alive: timeout=5, max=64\r\n\r\n";
+    static const char cl_hdrs[] = "Connection: close\r\n\r\n";
+
+    size_t est = 24U + code_l + st_l + (ct_l ? 20U + ct_l : 0U) + (has_body_allowed ? 22U + cl_l + (size_t)body_len : 0U)
+        + sizeof(sec_hdrs) + (csp_l ? 30U + csp_l : 0U) + (cc_l ? 20U + cc_l : 0U)
+        + (v_l ? 12U + v_l : 0U) + (xrid_l ? 18U + xrid_l : 0U) + 80U;
+    unsigned char *out = (unsigned char *)yaza_rt_v1_alloc((uint64_t)est);
+    size_t pos = 0;
+
+    memcpy(out + pos, "HTTP/1.1 ", 9U); pos += 9U;
+    memcpy(out + pos, code_buf, code_l); pos += code_l;
+    out[pos++] = ' ';
+    memcpy(out + pos, st_p, st_l); pos += st_l;
+    out[pos++] = '\r'; out[pos++] = '\n';
+
+    if (ct_l > 0U) {
+        memcpy(out + pos, "Content-Type: ", 14U); pos += 14U;
+        memcpy(out + pos, ct_p, ct_l); pos += ct_l;
+        out[pos++] = '\r'; out[pos++] = '\n';
+    }
+    if (has_body_allowed) {
+        memcpy(out + pos, "Content-Length: ", 16U); pos += 16U;
+        memcpy(out + pos, cl_buf, cl_l); pos += cl_l;
+        out[pos++] = '\r'; out[pos++] = '\n';
+    }
+    memcpy(out + pos, sec_hdrs, sizeof(sec_hdrs) - 1U); pos += sizeof(sec_hdrs) - 1U;
+    if (csp_l > 0U) {
+        memcpy(out + pos, "Content-Security-Policy: ", 25U); pos += 25U;
+        memcpy(out + pos, csp_p, csp_l); pos += csp_l;
+        out[pos++] = '\r'; out[pos++] = '\n';
+    }
+    if (cc_l > 0U) {
+        memcpy(out + pos, "Cache-Control: ", 15U); pos += 15U;
+        memcpy(out + pos, cc_p, cc_l); pos += cc_l;
+        out[pos++] = '\r'; out[pos++] = '\n';
+    }
+    if (xrid_l > 0U) {
+        memcpy(out + pos, "X-Request-Id: ", 14U); pos += 14U;
+        memcpy(out + pos, xrid_p, xrid_l); pos += xrid_l;
+        out[pos++] = '\r'; out[pos++] = '\n';
+    }
+    if (v_l > 0U) {
+        memcpy(out + pos, "Vary: ", 6U); pos += 6U;
+        memcpy(out + pos, v_p, v_l); pos += v_l;
+        out[pos++] = '\r'; out[pos++] = '\n';
+    }
+    if (keep_alive) {
+        memcpy(out + pos, ka_hdrs, sizeof(ka_hdrs) - 1U); pos += sizeof(ka_hdrs) - 1U;
+    } else {
+        memcpy(out + pos, cl_hdrs, sizeof(cl_hdrs) - 1U); pos += sizeof(cl_hdrs) - 1U;
+    }
+    if (has_body_allowed && body_len > 0ULL && body_data != NULL) {
+        memcpy(out + pos, body_data, (size_t)body_len);
+        pos += (size_t)body_len;
+    }
+    out_bytes->data = out;
+    out_bytes->length = (uint64_t)pos;
+}
+
 #include "yaza_reactor_v1.inc"
 #include "yaza_transport_curl_v1.inc"
 #include "yaza_security_login_v1.inc"

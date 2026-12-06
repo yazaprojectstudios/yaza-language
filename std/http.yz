@@ -138,62 +138,10 @@ fn http_sanitize_header_value(value: Text) -> Text:
     return value
 
 fn http_format_response_custom(response: HttpResponse, request_id: Text, keep_alive: Boolean, allow_origin: Text, extra_headers: Text) -> Bytes:
-    let p: TextList = text_list()
-    var safe_status: Text = http_sanitize_header_value(response.status_text)
-    if safe_status == "":
-        set safe_status = http_status_text(response.status_code)
-    list_push(p, "HTTP/1.1 " + number_text(response.status_code) + " " + safe_status + "\r\n")
-    let has_no_body: Boolean = (response.status_code >= 100 and response.status_code < 200) or response.status_code == 204 or response.status_code == 304
-    if not has_no_body:
-        var safe_ct: Text = http_sanitize_header_value(response.content_type)
-        if safe_ct == "":
-            set safe_ct = "application/octet-stream"
-        list_push(p, "Content-Type: " + safe_ct + "\r\n")
-        list_push(p, "Content-Length: " + number_text(bytes_length(response.body)) + "\r\n")
-    let safe_origin: Text = http_sanitize_header_value(allow_origin)
-    if text_length(safe_origin) > 0:
-        list_push(p, "Access-Control-Allow-Origin: " + safe_origin + "\r\n")
-        list_push(p, "Access-Control-Allow-Methods: GET, POST, PUT, DELETE, PATCH, OPTIONS, HEAD\r\n")
-        list_push(p, "Access-Control-Allow-Headers: Content-Type, Authorization, Accept, X-Request-Id, Idempotency-Key\r\n")
-    list_push(p, "X-Content-Type-Options: nosniff\r\n")
-    list_push(p, "X-Frame-Options: DENY\r\n")
-    list_push(p, "Content-Security-Policy: default-src 'none'; frame-ancestors 'none'\r\n")
-    list_push(p, "Cache-Control: no-store\r\n")
-    if (response.status_code == 429 or response.status_code == 503) and text_find(extra_headers, "Retry-After:") < 0:
-        list_push(p, "Retry-After: 1\r\n")
-    if text_length(extra_headers) > 0:
-        var epos: Number = 0
-        let elen: Number = text_length(extra_headers)
-        var estart: Number = 0
-        while epos <= elen:
-            var at_end: Boolean = epos == elen
-            if not at_end and text_byte(extra_headers, epos) == 10:
-                set at_end = true
-            if at_end:
-                var raw_line: Text = text_slice(extra_headers, estart, epos - estart)
-                let rlen: Number = text_length(raw_line)
-                if rlen > 0 and text_byte(raw_line, rlen - 1) == 13:
-                    set raw_line = text_slice(raw_line, 0, rlen - 1)
-                let safe_line: Text = http_sanitize_header_value(raw_line)
-                if text_length(safe_line) > 0 and text_find(safe_line, ":") > 0:
-                    list_push(p, safe_line + "\r\n")
-                set estart = epos + 1
-            set epos = epos + 1
-    let safe_req_id: Text = http_sanitize_header_value(request_id)
-    if text_length(safe_req_id) > 0:
-        list_push(p, "X-Request-Id: " + safe_req_id + "\r\n")
-    if text_length(safe_origin) > 0 and safe_origin != "*":
-        list_push(p, "Vary: Origin, Accept\r\n")
-    else:
-        list_push(p, "Vary: Accept\r\n")
+    var ka_flag: Number = 0
     if keep_alive:
-        list_push(p, "Connection: keep-alive\r\nKeep-Alive: timeout=30, max=1000\r\n\r\n")
-    else:
-        list_push(p, "Connection: close\r\n\r\n")
-    let header_bytes: Bytes = bytes_from_text(text_join(p, ""))
-    if has_no_body:
-        return header_bytes
-    return bytes_concat(header_bytes, response.body)
+        set ka_flag = 1
+    return rt_http_format_wire(response.status_code, response.status_text, response.content_type, response.body, request_id, ka_flag, allow_origin, extra_headers)
 
 fn http_format_response_with_cors(response: HttpResponse, request_id: Text, keep_alive: Boolean, allow_origin: Text) -> Bytes:
     return http_format_response_custom(response, request_id, keep_alive, allow_origin, "")
@@ -273,141 +221,30 @@ fn http_find_header_end_bytes(raw_bytes: Bytes) -> Number:
     return -1
 
 fn http_parse_request_internal(raw_bytes: Bytes, require_complete_body: Boolean) -> Result[HttpRequest, Text]:
-    let total_bytes: Number = bytes_length(raw_bytes)
-    if total_bytes == 0:
-        return err("empty HTTP request")
-    let header_end: Number = http_find_header_end_bytes(raw_bytes)
-    if header_end < 0: return err("incomplete HTTP headers")
-    let header_slice: Bytes = bytes_slice(raw_bytes, 0, header_end)
-    let header_text_res: Result[Text, Text] = bytes_try_to_text(header_slice)
-    if not result_is_ok(header_text_res):
-        return err("HTTP headers must be valid non-NUL ASCII/UTF-8")
-    let raw_text: Text = result_unwrap(header_text_res)
-
-    # Require strict CRLF framing and exactly three request-line fields.
-    var line_end: Number = text_find(raw_text, "\r\n")
-    if line_end < 0:
-        set line_end = text_length(raw_text)
-    let request_line: Text = text_slice(raw_text, 0, line_end)
-    if text_find(request_line, "\r") >= 0 or text_find(request_line, "\n") >= 0:
-        return err("bare CR or LF is not allowed in HTTP request line")
-    let first_space: Number = text_find(request_line, " ")
-    if first_space <= 0: return err("invalid HTTP request line format")
-    let after_method: Text = text_slice(request_line, first_space + 1, text_length(request_line) - first_space - 1)
-    let second_space: Number = text_find(after_method, " ")
-    if second_space <= 0 or text_find(text_slice(after_method, second_space + 1, text_length(after_method) - second_space - 1), " ") >= 0:
-        return err("invalid HTTP request line format")
-    let method: Text = text_slice(request_line, 0, first_space)
-    let full_target: Text = text_slice(after_method, 0, second_space)
-    let version: Text = text_slice(after_method, second_space + 1, text_length(after_method) - second_space - 1)
-    if version != "HTTP/1.0" and version != "HTTP/1.1": return err("unsupported HTTP version")
-    if full_target == "" or (not text_starts_with(full_target, "/") and full_target != "*"):
-        return err("request target must use origin form")
-
-    var path: Text = full_target
-    var query: Text = ""
-    let qpos: Number = text_find(full_target, "?")
-    if qpos >= 0:
-        set path = text_slice(full_target, 0, qpos)
-        set query = text_slice(full_target, qpos + 1, text_length(full_target) - qpos - 1)
-
-    let body_start: Number = header_end + 4
-    var headers_part: Text = ""
-    if header_end > line_end + 2:
-        set headers_part = text_slice(raw_text, line_end + 2, header_end - (line_end + 2))
-    var accept: Text = ""
-    var content_type: Text = ""
-    var authorization: Text = ""
-    var x_request_id: Text = ""
-    var content_length: Number = 0
-    var saw_content_length: Boolean = false
-    var saw_transfer_encoding: Boolean = false
-    var saw_host: Boolean = false
-    var saw_authorization: Boolean = false
-    var saw_content_type: Boolean = false
-    var saw_request_id: Boolean = false
-
-    let header_lines: TextList = text_list()
-    let hpart_len: Number = text_length(headers_part)
-    var hpos: Number = 0
-    var hline_start: Number = 0
-    while hpos < hpart_len:
-        let hb: Number = text_byte(headers_part, hpos)
-        if hb == 13:
-            if hpos + 1 >= hpart_len or text_byte(headers_part, hpos + 1) != 10:
-                return err("bare CR is not allowed in HTTP headers")
-            list_push(header_lines, text_slice(headers_part, hline_start, hpos - hline_start))
-            set hpos = hpos + 2
-            set hline_start = hpos
-        else:
-            if hb == 10:
-                return err("bare LF is not allowed in HTTP headers")
-            set hpos = hpos + 1
-    if hline_start < hpart_len:
-        list_push(header_lines, text_slice(headers_part, hline_start, hpart_len - hline_start))
-    var h: Number = 0
-    let hcount: Number = list_count(header_lines)
-    while h < hcount:
-        let hline: Text = list_get(header_lines, h)
-        if hline != "" and (text_byte(hline, 0) == 32 or text_byte(hline, 0) == 9):
-            return err("obsolete folded HTTP headers are not supported")
-        let colon: Number = text_find(hline, ":")
-        if colon <= 0: return err("malformed HTTP header line")
-        let raw_name: Text = text_slice(hline, 0, colon)
-        if text_trim(raw_name) != raw_name or text_find(raw_name, " ") >= 0 or text_find(raw_name, "\t") >= 0: return err("whitespace is not allowed in HTTP header names")
-        let hname: Text = http_ascii_lower_header_name(raw_name)
-        let hval: Text = text_trim(text_slice(hline, colon + 1, text_length(hline) - colon - 1))
-        var vi: Number = 0
-        while vi < text_length(hval):
-            let vb: Number = text_byte(hval, vi)
-            if (vb < 32 and vb != 9) or vb == 127: return err("control byte in HTTP header value")
-            set vi = vi + 1
-        if hname == "host":
-            if saw_host: return err("duplicate Host header")
-            set saw_host = true
-        elif hname == "accept":
-            if accept != "": set accept = accept + ","
-            set accept = accept + hval
-        elif hname == "content-type":
-            if saw_content_type: return err("duplicate Content-Type header")
-            set saw_content_type = true
-            set content_type = hval
-        elif hname == "authorization":
-            if saw_authorization: return err("duplicate Authorization header")
-            set saw_authorization = true
-            set authorization = hval
-        elif hname == "x-request-id":
-            if saw_request_id: return err("duplicate X-Request-Id header")
-            set saw_request_id = true
-            set x_request_id = hval
-        elif hname == "content-length":
-            if saw_content_length: return err("duplicate Content-Length header")
-            set saw_content_length = true
-            let parsed_len: Result[Number, Text] = http_parse_content_length(hval)
-            if not result_is_ok(parsed_len): return err(result_unwrap_error(parsed_len))
-            set content_length = result_unwrap(parsed_len)
-        elif hname == "transfer-encoding":
-            set saw_transfer_encoding = true
-        elif hname == "expect":
-            return err("Expect request headers are not supported")
-        set h = h + 1
-    if saw_transfer_encoding: return err("Transfer-Encoding is not supported; use Content-Length")
-    if version == "HTTP/1.1" and not saw_host: return err("HTTP/1.1 request requires Host")
-
-    var body_bytes: Bytes = bytes_empty()
+    var req_flag: Number = 0
+    if require_complete_body:
+        set req_flag = 1
+    let meta: TextList = rt_http_parse_meta(raw_bytes, req_flag)?
+    let method: Text = list_get(meta, 0)
+    let path: Text = list_get(meta, 1)
+    let query: Text = list_get(meta, 2)
+    let accept: Text = list_get(meta, 3)
+    let content_type: Text = list_get(meta, 4)
+    let authorization: Text = list_get(meta, 5)
+    let x_request_id: Text = list_get(meta, 6)
+    let cl: Number = number_parse(list_get(meta, 7))
+    let recv_str: Text = list_get(meta, 9)
+    if recv_str == "0":
+        return ok(HttpRequest(method, path, query, accept, content_type, authorization, x_request_id, cl, bytes_empty(), ""))
+    let body_start: Number = number_parse(list_get(meta, 8))
+    let received_body_length: Number = number_parse(recv_str)
+    let body_bytes: Bytes = bytes_slice(raw_bytes, body_start, received_body_length)
     var body_text: Text = ""
-    let received_body_length: Number = total_bytes - body_start
-    if received_body_length > content_length: return err("request contains bytes beyond the declared Content-Length")
-    if require_complete_body and received_body_length < content_length:
-        return err("incomplete HTTP request body: received fewer bytes than declared Content-Length")
-    if received_body_length > 0:
-        set body_bytes = bytes_slice(raw_bytes, body_start, received_body_length)
-        if text_find(content_type, "multipart/form-data") < 0 and received_body_length <= 4194304:
-            let body_text_res: Result[Text, Text] = bytes_try_to_text(body_bytes)
-            if result_is_ok(body_text_res):
-                set body_text = result_unwrap(body_text_res)
-
-    return ok(HttpRequest(method, path, query, accept, content_type, authorization, x_request_id, content_length, body_bytes, body_text))
+    if text_find(content_type, "multipart/form-data") < 0 and received_body_length <= 4194304:
+        let body_text_res: Result[Text, Text] = bytes_try_to_text(body_bytes)
+        if result_is_ok(body_text_res):
+            set body_text = result_unwrap(body_text_res)
+    return ok(HttpRequest(method, path, query, accept, content_type, authorization, x_request_id, cl, body_bytes, body_text))
 
 fn http_parse_request(raw_bytes: Bytes) -> Result[HttpRequest, Text]:
     return http_parse_request_internal(raw_bytes, true)
@@ -518,20 +355,4 @@ fn http_header_get(raw_bytes: Bytes, header_name: Text) -> Text:
     return ""
 
 fn http_request_wants_close(raw_bytes: Bytes) -> Boolean:
-    let conn: Text = http_ascii_lower_header_name(http_header_get(raw_bytes, "Connection"))
-    if conn == "close":
-        return true
-    if conn == "keep-alive":
-        return false
-    let header_end: Number = http_find_header_end_bytes(raw_bytes)
-    if header_end > 0:
-        let first_res: Result[Text, Text] = bytes_try_to_text(bytes_slice(raw_bytes, 0, header_end))
-        if result_is_ok(first_res):
-            let raw_t: Text = result_unwrap(first_res)
-            let crlf: Number = text_find(raw_t, "\r\n")
-            var req_line: Text = raw_t
-            if crlf >= 0:
-                set req_line = text_slice(raw_t, 0, crlf)
-            if text_ends_with(req_line, "HTTP/1.0"):
-                return true
-    return false
+    return rt_http_wants_close(raw_bytes)
