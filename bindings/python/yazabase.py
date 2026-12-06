@@ -1,68 +1,97 @@
 """
-YazaBase Python Driver — Embedded Database Engine
+YazaBase Python Driver — Native Embedded Database Engine (via libyaza_core persistent session pool).
 Usable from FastAPI, Flask, Django, Data Science, and standard Python scripts.
 """
 
-import subprocess
-import csv
-import io
+from __future__ import annotations
+
+import ctypes
+import json
 import os
 import shutil
-from typing import List, Dict, Any, Optional
+from typing import Any, Dict, List, Optional
 
-class YazaBaseError(Exception):
+from yaza_core import YazaCoreError, _consume_owned_str, get_core_lib
+
+
+class YazaBaseError(YazaCoreError):
     pass
 
+
 class YazaBaseConnection:
-    def __init__(self, dir_path: str, db_name: str, cli_path: Optional[str] = None):
+    def __init__(self, dir_path: str, db_name: str = "main", cli_path: Optional[str] = None):
         self.dir_path = os.path.abspath(dir_path)
         self.db_name = db_name
         self.cli_path = cli_path or self._find_cli()
-
-        # Ensure directory exists and initialize DB if needed
+        self._lib = get_core_lib()
         os.makedirs(self.dir_path, exist_ok=True)
-        db_file = os.path.join(self.dir_path, f"{db_name}.ydb")
-        if not os.path.exists(db_file):
-            self._init_db()
+        self._handle = self._lib.yaza_core_v1_db_open(
+            self.cli_path.encode("utf-8"),
+            self.dir_path.encode("utf-8"),
+            self.db_name.encode("utf-8"),
+        )
+        if not self._handle:
+            raise YazaBaseError("Failed to open native YazaBase handle")
 
     def _find_cli(self) -> str:
         candidates = [
-            "yazabase",
+            os.environ.get("YAZA_YAZABASE_BIN"),
+            os.path.abspath(os.path.join(os.path.dirname(__file__), "../../build/yazabase-cli")),
+            os.path.abspath(os.path.join(os.path.dirname(__file__), "../../build/yazabase")),
             "yazabase-cli",
+            "yazabase",
             os.path.expanduser("~/.yaza/bin/yazabase"),
-            os.path.expanduser("~/.yazabase/bin/yazabase"),
             "/usr/local/bin/yazabase",
-            os.path.join(os.path.dirname(__file__), "../../build/yazabase-cli"),
         ]
         for c in candidates:
+            if not c:
+                continue
             resolved = shutil.which(c) or (os.path.isfile(c) and os.access(c, os.X_OK) and c)
             if resolved:
                 return resolved
-        return "yazabase"
+        return "yazabase-cli"
 
-    def _init_db(self):
-        cmd = [self.cli_path, "init", self.dir_path, self.db_name]
-        res = subprocess.run(cmd, capture_output=True, text=True)
-        if res.returncode != 0:
-            raise YazaBaseError(f"Failed to initialize database: {res.stderr or res.stdout}")
+    def execute(self, sql: str, typed_params: Optional[List[str]] = None) -> List[Dict[str, Any]]:
+        if not self._handle:
+            raise YazaBaseError("Database connection is closed")
+        sql_bytes = sql.encode("utf-8")
+        params_list = typed_params or []
+        count = len(params_list)
+        param_arr = (ctypes.c_char_p * count)(*(p.encode("utf-8") for p in params_list)) if count > 0 else None
+        out_p = ctypes.c_void_p()
+        out_l = ctypes.c_size_t()
+        rc = self._lib.yaza_core_v1_db_query_json(
+            self._handle,
+            sql_bytes,
+            len(sql_bytes),
+            param_arr,
+            count,
+            ctypes.byref(out_p),
+            ctypes.byref(out_l),
+        )
+        if rc != 0:
+            if out_p.value:
+                self._lib.yaza_core_v1_free(out_p.value)
+            err = self._lib.yaza_core_v1_db_last_error(self._handle)
+            msg = err.decode("utf-8") if err else "unknown error"
+            raise YazaBaseError(f"SQL execution failed: {msg}")
+        payload = json.loads(_consume_owned_str(self._lib, out_p, out_l))
+        return payload.get("rows", [])
 
-    def execute(self, sql: str) -> List[Dict[str, Any]]:
-        cmd = [self.cli_path, "sql", "--csv", self.dir_path, self.db_name, sql]
-        res = subprocess.run(cmd, capture_output=True, text=True)
-        if res.returncode != 0:
-            raise YazaBaseError(f"SQL execution failed: {res.stderr or res.stdout}")
+    def close(self) -> None:
+        if getattr(self, "_handle", None):
+            self._lib.yaza_core_v1_db_close(self._handle)
+            self._handle = None
 
-        output = res.stdout.strip()
-        if not output:
-            return []
+    def __enter__(self) -> "YazaBaseConnection":
+        return self
 
-        reader = csv.DictReader(io.StringIO(output))
-        rows = []
-        for r in reader:
-            # Clean up null markers
-            cleaned = {k: (None if v == "\\N" else v) for k, v in r.items()}
-            rows.append(cleaned)
-        return rows
+    def __exit__(self, exc_type, exc, tb) -> None:
+        self.close()
+
+    def __del__(self) -> None:
+        self.close()
+
 
 def connect(dir_path: str, db_name: str = "main", cli_path: Optional[str] = None) -> YazaBaseConnection:
     return YazaBaseConnection(dir_path, db_name, cli_path)

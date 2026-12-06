@@ -1,0 +1,1454 @@
+#define _POSIX_C_SOURCE 200809L
+#define YAZA_CORE_BUILD 1
+
+#include "yaza_core_v1.h"
+#include "yaza_runtime_v1.h"
+
+#include <arpa/inet.h>
+#include <ctype.h>
+#include <dlfcn.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <netinet/in.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <time.h>
+#include <unistd.h>
+
+typedef struct YazaCoreBuf {
+    char *data;
+    size_t len;
+    size_t cap;
+} YazaCoreBuf;
+
+struct YazaCoreDbV1 {
+    char *bin_path;
+    char *db_dir;
+    char *db_name;
+    char last_error[1024];
+};
+
+typedef YazaArenaScopeV1 *(*yaza_scope_enter_fn)(uint64_t);
+typedef int32_t (*yaza_scope_leave_fn)(YazaArenaScopeV1 *);
+typedef int32_t (*yaza_request_export_fn)(const YazaModuleInputV1 *, int64_t, YazaModuleResultV1 *);
+typedef int64_t (*yaza_number_export_0)(void);
+typedef int64_t (*yaza_number_export_1)(int64_t);
+typedef int64_t (*yaza_number_export_2)(int64_t, int64_t);
+typedef int64_t (*yaza_number_export_3)(int64_t, int64_t, int64_t);
+typedef int64_t (*yaza_number_export_4)(int64_t, int64_t, int64_t, int64_t);
+typedef int64_t (*yaza_number_export_5)(int64_t, int64_t, int64_t, int64_t, int64_t);
+typedef int64_t (*yaza_number_export_6)(int64_t, int64_t, int64_t, int64_t, int64_t, int64_t);
+
+struct YazaCoreModuleV1 {
+    void *dl;
+    yaza_scope_enter_fn scope_enter;
+    yaza_scope_leave_fn scope_leave;
+    char last_error[1024];
+};
+
+static void yaza_core_zeroize(void *ptr, size_t len) {
+    if (!ptr || len == 0) return;
+    volatile uint8_t *p = (volatile uint8_t *)ptr;
+    for (size_t i = 0; i < len; i++) p[i] = 0;
+}
+
+static int yaza_core_buf_reserve(YazaCoreBuf *b, size_t extra) {
+    if (!b) return 0;
+    if (extra > SIZE_MAX - b->len - 1U) return 0;
+    size_t needed = b->len + extra + 1U;
+    if (needed <= b->cap) return 1;
+    size_t next_cap = b->cap ? b->cap : 128U;
+    while (next_cap < needed) {
+        if (next_cap > SIZE_MAX / 2U) {
+            next_cap = needed;
+            break;
+        }
+        next_cap *= 2U;
+    }
+    char *grown = (char *)realloc(b->data, next_cap);
+    if (!grown) return 0;
+    b->data = grown;
+    b->cap = next_cap;
+    return 1;
+}
+
+static int yaza_core_buf_append(YazaCoreBuf *b, const void *src, size_t n) {
+    if (!yaza_core_buf_reserve(b, n)) return 0;
+    if (n > 0 && src) memcpy(b->data + b->len, src, n);
+    b->len += n;
+    b->data[b->len] = '\0';
+    return 1;
+}
+
+static int yaza_core_buf_append_ch(YazaCoreBuf *b, char c) {
+    return yaza_core_buf_append(b, &c, 1U);
+}
+
+static void yaza_core_hex_encode(const uint8_t *in, size_t len, char *out) {
+    static const char hex[] = "0123456789abcdef";
+    for (size_t i = 0; i < len; i++) {
+        out[i * 2U] = hex[(in[i] >> 4) & 0x0FU];
+        out[i * 2U + 1U] = hex[in[i] & 0x0FU];
+    }
+    out[len * 2U] = '\0';
+}
+
+static int yaza_core_hex_nibble(char c) {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return -1;
+}
+
+static int yaza_core_csprng(uint8_t *out, size_t len) {
+    int fd = open("/dev/urandom", O_RDONLY);
+    if (fd < 0) return 0;
+    size_t got = 0;
+    while (got < len) {
+        ssize_t r = read(fd, out + got, len - got);
+        if (r <= 0) {
+            if (r < 0 && errno == EINTR) continue;
+            close(fd);
+            return 0;
+        }
+        got += (size_t)r;
+    }
+    close(fd);
+    return 1;
+}
+
+/* Base64 & Base64url helpers */
+static const char B64_STD[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+static const char B64_URL[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+
+static int yaza_core_b64_encode(const uint8_t *src, size_t len, int url_safe, int pad, YazaCoreBuf *out) {
+    const char *tab = url_safe ? B64_URL : B64_STD;
+    size_t est = ((len + 2U) / 3U) * 4U;
+    if (!yaza_core_buf_reserve(out, est)) return 0;
+    for (size_t i = 0; i < len; i += 3U) {
+        uint32_t b0 = src[i];
+        uint32_t b1 = (i + 1U < len) ? src[i + 1U] : 0U;
+        uint32_t b2 = (i + 2U < len) ? src[i + 2U] : 0U;
+        uint32_t trip = (b0 << 16) | (b1 << 8) | b2;
+        if (!yaza_core_buf_append_ch(out, tab[(trip >> 18) & 0x3FU])) return 0;
+        if (!yaza_core_buf_append_ch(out, tab[(trip >> 12) & 0x3FU])) return 0;
+        if (i + 1U < len) {
+            if (!yaza_core_buf_append_ch(out, tab[(trip >> 6) & 0x3FU])) return 0;
+        } else if (pad) {
+            if (!yaza_core_buf_append_ch(out, '=')) return 0;
+        }
+        if (i + 2U < len) {
+            if (!yaza_core_buf_append_ch(out, tab[trip & 0x3FU])) return 0;
+        } else if (pad) {
+            if (!yaza_core_buf_append_ch(out, '=')) return 0;
+        }
+    }
+    return 1;
+}
+
+static int yaza_core_b64_val(unsigned char c, int url_safe) {
+    if (c >= 'A' && c <= 'Z') return c - 'A';
+    if (c >= 'a' && c <= 'z') return (c - 'a') + 26;
+    if (c >= '0' && c <= '9') return (c - '0') + 52;
+    if (url_safe) {
+        if (c == '-') return 62;
+        if (c == '_') return 63;
+    } else {
+        if (c == '+') return 62;
+        if (c == '/') return 63;
+    }
+    return -1;
+}
+
+static int yaza_core_b64_decode(const char *src, size_t len, int url_safe, YazaCoreBuf *out) {
+    if (!src && len > 0) return 0;
+    if (url_safe) {
+        if (len % 4U == 1U) return 0;
+        for (size_t i = 0; i < len; i++) {
+            if (src[i] == '=' || yaza_core_b64_val((unsigned char)src[i], 1) < 0) return 0;
+        }
+    } else {
+        if (len % 4U != 0U) return 0;
+    }
+    size_t max_out = (len / 4U) * 3U + 3U;
+    if (!yaza_core_buf_reserve(out, max_out)) return 0;
+    size_t i = 0;
+    while (i < len) {
+        size_t rem = len - i;
+        if (!url_safe) {
+            int pad2 = (src[i + 2U] == '=');
+            int pad3 = (src[i + 3U] == '=');
+            int v0 = yaza_core_b64_val((unsigned char)src[i], 0);
+            int v1 = yaza_core_b64_val((unsigned char)src[i + 1U], 0);
+            int v2 = pad2 ? 0 : yaza_core_b64_val((unsigned char)src[i + 2U], 0);
+            int v3 = pad3 ? 0 : yaza_core_b64_val((unsigned char)src[i + 3U], 0);
+            if (v0 < 0 || v1 < 0 || v2 < 0 || v3 < 0) return 0;
+            if (pad2 && !pad3) return 0;
+            uint32_t t = ((uint32_t)v0 << 18) | ((uint32_t)v1 << 12) | ((uint32_t)v2 << 6) | (uint32_t)v3;
+            yaza_core_buf_append_ch(out, (char)((t >> 16) & 0xFFU));
+            if (!pad2) yaza_core_buf_append_ch(out, (char)((t >> 8) & 0xFFU));
+            if (!pad3) yaza_core_buf_append_ch(out, (char)(t & 0xFFU));
+            i += 4U;
+        } else {
+            size_t chunk = rem >= 4U ? 4U : rem;
+            int v0 = yaza_core_b64_val((unsigned char)src[i], 1);
+            int v1 = yaza_core_b64_val((unsigned char)src[i + 1U], 1);
+            int v2 = (chunk >= 3U) ? yaza_core_b64_val((unsigned char)src[i + 2U], 1) : 0;
+            int v3 = (chunk == 4U) ? yaza_core_b64_val((unsigned char)src[i + 3U], 1) : 0;
+            if (v0 < 0 || v1 < 0 || v2 < 0 || v3 < 0) return 0;
+            uint32_t t = ((uint32_t)v0 << 18) | ((uint32_t)v1 << 12) | ((uint32_t)v2 << 6) | (uint32_t)v3;
+            yaza_core_buf_append_ch(out, (char)((t >> 16) & 0xFFU));
+            if (chunk >= 3U) yaza_core_buf_append_ch(out, (char)((t >> 8) & 0xFFU));
+            if (chunk == 4U) yaza_core_buf_append_ch(out, (char)(t & 0xFFU));
+            i += chunk;
+        }
+    }
+    return 1;
+}
+
+uint32_t yaza_core_v1_abi_version(void) {
+    return YAZA_CORE_V1_ABI_VERSION;
+}
+
+const char *yaza_core_v1_version(void) {
+    return YAZA_CORE_V1_VERSION;
+}
+
+int32_t yaza_core_v1_has_argon2(void) {
+#if defined(YAZA_RT_V1_WITH_ARGON2)
+    return 1;
+#else
+    return 0;
+#endif
+}
+
+void yaza_core_v1_free(void *ptr) {
+    free(ptr);
+}
+
+int32_t yaza_core_v1_constant_time_eq(const uint8_t *a, size_t a_len,
+                                      const uint8_t *b, size_t b_len) {
+    if ((a_len > 0 && !a) || (b_len > 0 && !b)) return 0;
+    size_t max_len = a_len > b_len ? a_len : b_len;
+    volatile uint8_t diff = (uint8_t)(a_len != b_len);
+    for (size_t i = 0; i < max_len; i++) {
+        uint8_t av = (i < a_len) ? a[i] : 0U;
+        uint8_t bv = (i < b_len) ? b[i] : 0U;
+        diff |= (uint8_t)(av ^ bv);
+    }
+    return diff == 0U ? 1 : 0;
+}
+
+int64_t yaza_core_v1_limiter_create(int64_t capacity, int64_t refill_per_sec, int64_t max_keys) {
+    return yaza_rt_v1_rate_limit_create(capacity, refill_per_sec, max_keys);
+}
+
+int32_t yaza_core_v1_limiter_allow(int64_t handle, const char *key, size_t key_len,
+                                    int64_t cost, YazaCoreRateLimitDecisionV1 *out_decision) {
+    if (!out_decision) return YAZA_CORE_ERR_INVALID_ARG;
+    out_decision->allowed = 0;
+    out_decision->status = YAZA_CORE_ERR_INVALID_ARG;
+    out_decision->remaining = 0;
+    out_decision->retry_after_ms = 0;
+    if (handle <= 0 || !key || key_len == 0 || cost < 1) {
+        return YAZA_CORE_ERR_INVALID_ARG;
+    }
+    YazaTextV1 t = {(const unsigned char *)key, (uint64_t)key_len};
+    int64_t raw = yaza_rt_v1_rate_limit_allow(handle, &t, cost);
+    if (raw >= 0) {
+        out_decision->allowed = 1;
+        out_decision->status = YAZA_CORE_OK;
+        out_decision->remaining = raw;
+        out_decision->retry_after_ms = 0;
+        return YAZA_CORE_OK;
+    }
+    if (raw == -1) {
+        return YAZA_CORE_ERR_INVALID_ARG;
+    }
+    out_decision->allowed = 0;
+    out_decision->status = YAZA_CORE_ERR_RATE_LIMITED;
+    out_decision->remaining = 0;
+    out_decision->retry_after_ms = -raw;
+    return YAZA_CORE_ERR_RATE_LIMITED;
+}
+
+int32_t yaza_core_v1_limiter_destroy(int64_t handle) {
+    return yaza_rt_v1_rate_limit_destroy(handle) ? YAZA_CORE_OK : YAZA_CORE_ERR_INVALID_ARG;
+}
+
+int32_t yaza_core_v1_sha256_hex(const uint8_t *data, size_t len, char out_hex[65]) {
+    if (!out_hex || (len > 0 && !data)) return YAZA_CORE_ERR_INVALID_ARG;
+    uint8_t digest[32];
+    yaza_crypto_v1_sha256_raw(data, (uint64_t)len, digest);
+    yaza_core_hex_encode(digest, 32U, out_hex);
+    yaza_core_zeroize(digest, sizeof(digest));
+    return YAZA_CORE_OK;
+}
+
+int32_t yaza_core_v1_hmac_sha256_hex(const uint8_t *key, size_t key_len,
+                                     const uint8_t *msg, size_t msg_len, char out_hex[65]) {
+    if (!out_hex || (key_len > 0 && !key) || (msg_len > 0 && !msg)) return YAZA_CORE_ERR_INVALID_ARG;
+    uint8_t digest[32];
+    yaza_crypto_v1_hmac_sha256_raw(key, (uint64_t)key_len, msg, (uint64_t)msg_len, digest);
+    yaza_core_hex_encode(digest, 32U, out_hex);
+    yaza_core_zeroize(digest, sizeof(digest));
+    return YAZA_CORE_OK;
+}
+
+/* Lightweight flat-object JSON parser for JWT header ("alg", "crit") and claims ("exp", "nbf") */
+static const char *yaza_core_json_skip_ws(const char *p, const char *end) {
+    while (p < end && (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n')) p++;
+    return p;
+}
+
+static const char *yaza_core_json_scan_string(const char *p, const char *end) {
+    if (p >= end || *p != '"') return NULL;
+    p++;
+    while (p < end) {
+        if (*p == '\\') {
+            p += 2;
+            if (p > end) return NULL;
+            continue;
+        }
+        if (*p == '"') return p + 1;
+        if ((unsigned char)*p < 0x20U) return NULL;
+        p++;
+    }
+    return NULL;
+}
+
+static const char *yaza_core_json_skip_value(const char *p, const char *end, int depth) {
+    if (depth > 32) return NULL;
+    p = yaza_core_json_skip_ws(p, end);
+    if (p >= end) return NULL;
+    if (*p == '"') return yaza_core_json_scan_string(p, end);
+    if (*p == '{' || *p == '[') {
+        char open_ch = *p;
+        char close_ch = (open_ch == '{') ? '}' : ']';
+        p++;
+        p = yaza_core_json_skip_ws(p, end);
+        if (p < end && *p == close_ch) return p + 1;
+        while (p < end) {
+            if (open_ch == '{') {
+                p = yaza_core_json_skip_ws(p, end);
+                p = yaza_core_json_scan_string(p, end);
+                if (!p) return NULL;
+                p = yaza_core_json_skip_ws(p, end);
+                if (p >= end || *p != ':') return NULL;
+                p++;
+            }
+            p = yaza_core_json_skip_value(p, end, depth + 1);
+            if (!p) return NULL;
+            p = yaza_core_json_skip_ws(p, end);
+            if (p >= end) return NULL;
+            if (*p == ',') {
+                p++;
+                continue;
+            }
+            if (*p == close_ch) return p + 1;
+            return NULL;
+        }
+        return NULL;
+    }
+    if (end - p >= 4 && memcmp(p, "true", 4) == 0) return p + 4;
+    if (end - p >= 5 && memcmp(p, "false", 5) == 0) return p + 5;
+    if (end - p >= 4 && memcmp(p, "null", 4) == 0) return p + 4;
+    if (*p == '-' || (*p >= '0' && *p <= '9')) {
+        if (*p == '-') p++;
+        if (p >= end || !isdigit((unsigned char)*p)) return NULL;
+        while (p < end && isdigit((unsigned char)*p)) p++;
+        if (p < end && *p == '.') {
+            p++;
+            if (p >= end || !isdigit((unsigned char)*p)) return NULL;
+            while (p < end && isdigit((unsigned char)*p)) p++;
+        }
+        if (p < end && (*p == 'e' || *p == 'E')) {
+            p++;
+            if (p < end && (*p == '+' || *p == '-')) p++;
+            if (p >= end || !isdigit((unsigned char)*p)) return NULL;
+            while (p < end && isdigit((unsigned char)*p)) p++;
+        }
+        return p;
+    }
+    return NULL;
+}
+
+typedef struct YazaCoreJwtInspection {
+    int valid_object;
+    int alg_is_hs256;
+    int has_crit;
+    int has_exp;
+    int64_t exp_val;
+    int has_nbf;
+    int64_t nbf_val;
+    int invalid_time_type;
+} YazaCoreJwtInspection;
+
+static void yaza_core_inspect_json_object(const char *json, size_t len, YazaCoreJwtInspection *out) {
+    memset(out, 0, sizeof(*out));
+    const char *p = json;
+    const char *end = json + len;
+    p = yaza_core_json_skip_ws(p, end);
+    if (p >= end || *p != '{') return;
+    p++;
+    p = yaza_core_json_skip_ws(p, end);
+    if (p < end && *p == '}') {
+        p = yaza_core_json_skip_ws(p + 1, end);
+        if (p == end) out->valid_object = 1;
+        return;
+    }
+    while (p < end) {
+        p = yaza_core_json_skip_ws(p, end);
+        const char *k_start = p;
+        const char *k_end = yaza_core_json_scan_string(p, end);
+        if (!k_end) return;
+        size_t klen = (size_t)(k_end - k_start - 2);
+        const char *kdata = k_start + 1;
+        p = yaza_core_json_skip_ws(k_end, end);
+        if (p >= end || *p != ':') return;
+        p = yaza_core_json_skip_ws(p + 1, end);
+        const char *v_start = p;
+        const char *v_end = yaza_core_json_skip_value(p, end, 1);
+        if (!v_end) return;
+        size_t vlen = (size_t)(v_end - v_start);
+
+        if (klen == 3 && memcmp(kdata, "alg", 3) == 0) {
+            out->alg_is_hs256 = (vlen == 7 && memcmp(v_start, "\"HS256\"", 7) == 0);
+        } else if (klen == 4 && memcmp(kdata, "crit", 4) == 0) {
+            out->has_crit = 1;
+        } else if ((klen == 3 && memcmp(kdata, "exp", 3) == 0) ||
+                   (klen == 3 && memcmp(kdata, "nbf", 3) == 0)) {
+            if (vlen == 0 || vlen > 20) {
+                out->invalid_time_type = 1;
+                return;
+            }
+            char num_buf[24];
+            memcpy(num_buf, v_start, vlen);
+            num_buf[vlen] = '\0';
+            char *parse_end = NULL;
+            errno = 0;
+            long long val = strtoll(num_buf, &parse_end, 10);
+            if (errno != 0 || parse_end != num_buf + vlen) {
+                out->invalid_time_type = 1;
+                return;
+            }
+            if (memcmp(kdata, "exp", 3) == 0) {
+                out->has_exp = 1;
+                out->exp_val = (int64_t)val;
+            } else {
+                out->has_nbf = 1;
+                out->nbf_val = (int64_t)val;
+            }
+        }
+        p = yaza_core_json_skip_ws(v_end, end);
+        if (p >= end) return;
+        if (*p == ',') {
+            p++;
+            continue;
+        }
+        if (*p == '}') {
+            p = yaza_core_json_skip_ws(p + 1, end);
+            if (p == end) out->valid_object = 1;
+            return;
+        }
+        return;
+    }
+}
+
+int32_t yaza_core_v1_jwt_sign_hs256(const char *claims_json, size_t claims_len,
+                                    const uint8_t *secret, size_t secret_len,
+                                    char **out_token, size_t *out_token_len) {
+    if (!claims_json || claims_len == 0 || !secret || secret_len == 0 || !out_token || !out_token_len) {
+        return YAZA_CORE_ERR_INVALID_ARG;
+    }
+    *out_token = NULL;
+    *out_token_len = 0;
+    YazaCoreJwtInspection chk;
+    yaza_core_inspect_json_object(claims_json, claims_len, &chk);
+    if (!chk.valid_object || chk.invalid_time_type) return YAZA_CORE_ERR_INVALID_ARG;
+
+    static const char hdr[] = "{\"alg\":\"HS256\",\"typ\":\"JWT\"}";
+    YazaCoreBuf tok = {0};
+    if (!yaza_core_b64_encode((const uint8_t *)hdr, sizeof(hdr) - 1U, 1, 0, &tok) ||
+        !yaza_core_buf_append_ch(&tok, '.') ||
+        !yaza_core_b64_encode((const uint8_t *)claims_json, claims_len, 1, 0, &tok)) {
+        free(tok.data);
+        return YAZA_CORE_ERR_OOM;
+    }
+
+    uint8_t sig[32];
+    yaza_crypto_v1_hmac_sha256_raw(secret, (uint64_t)secret_len,
+                                   (const uint8_t *)tok.data, (uint64_t)tok.len, sig);
+    if (!yaza_core_buf_append_ch(&tok, '.') ||
+        !yaza_core_b64_encode(sig, 32U, 1, 0, &tok)) {
+        yaza_core_zeroize(sig, sizeof(sig));
+        free(tok.data);
+        return YAZA_CORE_ERR_OOM;
+    }
+    yaza_core_zeroize(sig, sizeof(sig));
+    *out_token = tok.data;
+    *out_token_len = tok.len;
+    return YAZA_CORE_OK;
+}
+
+int32_t yaza_core_v1_jwt_verify_hs256(const char *token, size_t token_len,
+                                      const uint8_t *secret, size_t secret_len,
+                                      int64_t now_epoch_sec, int64_t clock_skew_sec,
+                                      char **out_claims_json, size_t *out_claims_len) {
+    if (!token || token_len == 0 || !secret || secret_len == 0 || !out_claims_json || !out_claims_len) {
+        return YAZA_CORE_ERR_INVALID_ARG;
+    }
+    *out_claims_json = NULL;
+    *out_claims_len = 0;
+    if (clock_skew_sec < 0) clock_skew_sec = 0;
+    if (now_epoch_sec <= 0) now_epoch_sec = (int64_t)time(NULL);
+
+    const char *dot1 = (const char *)memchr(token, '.', token_len);
+    if (!dot1) return YAZA_CORE_ERR_SECURITY;
+    size_t hdr_len = (size_t)(dot1 - token);
+    const char *rest = dot1 + 1;
+    size_t rest_len = token_len - hdr_len - 1U;
+    const char *dot2 = (const char *)memchr(rest, '.', rest_len);
+    if (!dot2) return YAZA_CORE_ERR_SECURITY;
+    size_t pay_len = (size_t)(dot2 - rest);
+    const char *sig_b64 = dot2 + 1;
+    size_t sig_b64_len = rest_len - pay_len - 1U;
+    if (hdr_len == 0 || pay_len == 0 || sig_b64_len == 0 ||
+        memchr(sig_b64, '.', sig_b64_len) != NULL) {
+        return YAZA_CORE_ERR_SECURITY;
+    }
+
+    YazaCoreBuf hdr_dec = {0};
+    YazaCoreBuf sig_dec = {0};
+    YazaCoreBuf pay_dec = {0};
+    if (!yaza_core_b64_decode(token, hdr_len, 1, &hdr_dec) ||
+        !yaza_core_b64_decode(sig_b64, sig_b64_len, 1, &sig_dec) ||
+        sig_dec.len != 32U) {
+        free(hdr_dec.data); free(sig_dec.data);
+        return YAZA_CORE_ERR_SECURITY;
+    }
+
+    YazaCoreJwtInspection hdr_info;
+    yaza_core_inspect_json_object(hdr_dec.data, hdr_dec.len, &hdr_info);
+    free(hdr_dec.data);
+    if (!hdr_info.valid_object || !hdr_info.alg_is_hs256 || hdr_info.has_crit) {
+        free(sig_dec.data);
+        return YAZA_CORE_ERR_SECURITY;
+    }
+
+    size_t signing_input_len = (size_t)(dot2 - token);
+    uint8_t expected[32];
+    yaza_crypto_v1_hmac_sha256_raw(secret, (uint64_t)secret_len,
+                                   (const uint8_t *)token, (uint64_t)signing_input_len, expected);
+    int sig_ok = yaza_core_v1_constant_time_eq((const uint8_t *)sig_dec.data, sig_dec.len, expected, 32U);
+    yaza_core_zeroize(expected, sizeof(expected));
+    free(sig_dec.data);
+    if (!sig_ok) return YAZA_CORE_ERR_SECURITY;
+
+    if (!yaza_core_b64_decode(rest, pay_len, 1, &pay_dec)) {
+        free(pay_dec.data);
+        return YAZA_CORE_ERR_SECURITY;
+    }
+
+    YazaCoreJwtInspection pay_info;
+    yaza_core_inspect_json_object(pay_dec.data, pay_dec.len, &pay_info);
+    if (!pay_info.valid_object || pay_info.invalid_time_type) {
+        free(pay_dec.data);
+        return YAZA_CORE_ERR_SECURITY;
+    }
+    if (pay_info.has_exp && now_epoch_sec > pay_info.exp_val + clock_skew_sec) {
+        free(pay_dec.data);
+        return YAZA_CORE_ERR_SECURITY;
+    }
+    if (pay_info.has_nbf && now_epoch_sec + clock_skew_sec < pay_info.nbf_val) {
+        free(pay_dec.data);
+        return YAZA_CORE_ERR_SECURITY;
+    }
+    *out_claims_json = pay_dec.data;
+    *out_claims_len = pay_dec.len;
+    return YAZA_CORE_OK;
+}
+
+int32_t yaza_core_v1_webhook_sign_v1(int64_t timestamp_sec, const uint8_t *payload,
+                                     size_t payload_len, const uint8_t *secret,
+                                     size_t secret_len, char **out_header,
+                                     size_t *out_header_len) {
+    if (!secret || secret_len == 0 || !out_header || !out_header_len || (payload_len > 0 && !payload)) {
+        return YAZA_CORE_ERR_INVALID_ARG;
+    }
+    *out_header = NULL;
+    *out_header_len = 0;
+    if (timestamp_sec <= 0) timestamp_sec = (int64_t)time(NULL);
+
+    char ts_buf[32];
+    int ts_len = snprintf(ts_buf, sizeof(ts_buf), "%lld.", (long long)timestamp_sec);
+    if (ts_len <= 0) return YAZA_CORE_ERR_INVALID_ARG;
+
+    YazaCoreBuf signed_msg = {0};
+    if (!yaza_core_buf_append(&signed_msg, ts_buf, (size_t)ts_len) ||
+        !yaza_core_buf_append(&signed_msg, payload, payload_len)) {
+        free(signed_msg.data);
+        return YAZA_CORE_ERR_OOM;
+    }
+
+    uint8_t digest[32];
+    char hex[65];
+    yaza_crypto_v1_hmac_sha256_raw(secret, (uint64_t)secret_len,
+                                   (const uint8_t *)signed_msg.data, (uint64_t)signed_msg.len, digest);
+    yaza_core_zeroize(signed_msg.data, signed_msg.len);
+    free(signed_msg.data);
+    yaza_core_hex_encode(digest, 32U, hex);
+    yaza_core_zeroize(digest, sizeof(digest));
+
+    char *hdr = (char *)malloc(128U);
+    if (!hdr) return YAZA_CORE_ERR_OOM;
+    int n = snprintf(hdr, 128U, "t=%lld,v1=%s", (long long)timestamp_sec, hex);
+    if (n <= 0 || n >= 128) {
+        free(hdr);
+        return YAZA_CORE_ERR_OOM;
+    }
+    *out_header = hdr;
+    *out_header_len = (size_t)n;
+    return YAZA_CORE_OK;
+}
+
+int32_t yaza_core_v1_webhook_verify_v1(const char *header, size_t header_len,
+                                       const uint8_t *payload, size_t payload_len,
+                                       const uint8_t *secret, size_t secret_len,
+                                       int64_t now_epoch_sec, int64_t tolerance_sec) {
+    if (!header || header_len == 0 || !secret || secret_len == 0 || (payload_len > 0 && !payload)) {
+        return YAZA_CORE_ERR_INVALID_ARG;
+    }
+    if (now_epoch_sec <= 0) now_epoch_sec = (int64_t)time(NULL);
+    if (tolerance_sec < 0) tolerance_sec = 0;
+
+    int have_ts = 0;
+    int64_t ts_val = 0;
+    const char *v1_list[8];
+    int v1_count = 0;
+
+    size_t pos = 0;
+    while (pos < header_len) {
+        while (pos < header_len && (header[pos] == ' ' || header[pos] == ',')) pos++;
+        if (pos >= header_len) break;
+        const char *comma = (const char *)memchr(header + pos, ',', header_len - pos);
+        size_t part_len = comma ? (size_t)(comma - (header + pos)) : (header_len - pos);
+        const char *part = header + pos;
+        pos += part_len + (comma ? 1U : 0U);
+        while (part_len > 0 && part[part_len - 1U] == ' ') part_len--;
+
+        if (part_len > 2U && memcmp(part, "t=", 2) == 0) {
+            char tmp[32];
+            if (part_len - 2U >= sizeof(tmp)) return YAZA_CORE_ERR_SECURITY;
+            memcpy(tmp, part + 2U, part_len - 2U);
+            tmp[part_len - 2U] = '\0';
+            char *ep = NULL;
+            errno = 0;
+            long long tv = strtoll(tmp, &ep, 10);
+            if (errno != 0 || ep != tmp + (part_len - 2U) || tv <= 0) return YAZA_CORE_ERR_SECURITY;
+            have_ts = 1;
+            ts_val = (int64_t)tv;
+        } else if (part_len == 67U && memcmp(part, "v1=", 3) == 0) {
+            if (v1_count < 8) v1_list[v1_count++] = part + 3U;
+        }
+    }
+
+    if (!have_ts || v1_count == 0) return YAZA_CORE_ERR_SECURITY;
+    int64_t diff = now_epoch_sec >= ts_val ? (now_epoch_sec - ts_val) : (ts_val - now_epoch_sec);
+    if (diff > tolerance_sec) return YAZA_CORE_ERR_SECURITY;
+
+    char ts_buf[32];
+    int ts_len = snprintf(ts_buf, sizeof(ts_buf), "%lld.", (long long)ts_val);
+    if (ts_len <= 0) return YAZA_CORE_ERR_SECURITY;
+
+    YazaCoreBuf signed_msg = {0};
+    if (!yaza_core_buf_append(&signed_msg, ts_buf, (size_t)ts_len) ||
+        !yaza_core_buf_append(&signed_msg, payload, payload_len)) {
+        free(signed_msg.data);
+        return YAZA_CORE_ERR_OOM;
+    }
+
+    uint8_t digest[32];
+    char expected_hex[65];
+    yaza_crypto_v1_hmac_sha256_raw(secret, (uint64_t)secret_len,
+                                   (const uint8_t *)signed_msg.data, (uint64_t)signed_msg.len, digest);
+    yaza_core_zeroize(signed_msg.data, signed_msg.len);
+    free(signed_msg.data);
+    yaza_core_hex_encode(digest, 32U, expected_hex);
+    yaza_core_zeroize(digest, sizeof(digest));
+
+    int matched = 0;
+    for (int i = 0; i < v1_count; i++) {
+        char norm[64];
+        for (size_t k = 0; k < 64U; k++) norm[k] = (char)tolower((unsigned char)v1_list[i][k]);
+        if (yaza_core_v1_constant_time_eq((const uint8_t *)norm, 64U,
+                                          (const uint8_t *)expected_hex, 64U)) {
+            matched = 1;
+        }
+    }
+    yaza_core_zeroize(expected_hex, sizeof(expected_hex));
+    return matched ? YAZA_CORE_OK : YAZA_CORE_ERR_SECURITY;
+}
+
+int32_t yaza_core_v1_password_hash(const char *password, size_t password_len,
+                                   char **out_encoded, size_t *out_encoded_len) {
+    if (!out_encoded || !out_encoded_len || (password_len > 0 && !password) || password_len > 1024U) {
+        return YAZA_CORE_ERR_INVALID_ARG;
+    }
+    *out_encoded = NULL;
+    *out_encoded_len = 0;
+    uint8_t salt[16];
+    if (!yaza_core_csprng(salt, sizeof(salt))) return YAZA_CORE_ERR_SECURITY;
+
+#if defined(YAZA_RT_V1_WITH_ARGON2)
+    YazaArenaScopeV1 *scope = yaza_rt_v1_scope_enter(1048576ULL);
+    if (scope != NULL) {
+        YazaTextV1 *encoded_txt = NULL;
+        char *err_msg = NULL;
+        int ok = yaza_crypto_v1_argon2id_hash((const unsigned char *)password, (uint64_t)password_len,
+                                              salt, sizeof(salt), &encoded_txt, &err_msg);
+        yaza_core_zeroize(salt, sizeof(salt));
+        if (ok && encoded_txt && encoded_txt->data && encoded_txt->length > 0) {
+            size_t len = (size_t)encoded_txt->length;
+            char *copy = (char *)malloc(len + 1U);
+            if (copy) {
+                memcpy(copy, encoded_txt->data, len);
+                copy[len] = '\0';
+                *out_encoded = copy;
+                *out_encoded_len = len;
+                (void)yaza_rt_v1_scope_leave(scope);
+                return YAZA_CORE_OK;
+            }
+            (void)yaza_rt_v1_scope_leave(scope);
+            return YAZA_CORE_ERR_OOM;
+        }
+        (void)yaza_rt_v1_scope_leave(scope);
+        return YAZA_CORE_ERR_SECURITY;
+    }
+#endif
+
+    uint8_t derived[32];
+    char *err_msg = NULL;
+    int32_t pb_ok = yaza_crypto_v1_pbkdf2_sha256_raw(
+        (const unsigned char *)password, (uint64_t)password_len,
+        salt, sizeof(salt), 210000LL, 32LL, derived, &err_msg);
+    if (!pb_ok) {
+        yaza_core_zeroize(salt, sizeof(salt));
+        yaza_core_zeroize(derived, sizeof(derived));
+        return YAZA_CORE_ERR_SECURITY;
+    }
+    YazaCoreBuf out = {0};
+    int ok = yaza_core_buf_append(&out, "$pbkdf2-sha256$i=210000$", 24U) &&
+             yaza_core_b64_encode(salt, sizeof(salt), 0, 0, &out) &&
+             yaza_core_buf_append_ch(&out, '$') &&
+             yaza_core_b64_encode(derived, sizeof(derived), 0, 0, &out);
+    yaza_core_zeroize(salt, sizeof(salt));
+    yaza_core_zeroize(derived, sizeof(derived));
+    if (!ok) {
+        free(out.data);
+        return YAZA_CORE_ERR_OOM;
+    }
+    *out_encoded = out.data;
+    *out_encoded_len = out.len;
+    return YAZA_CORE_OK;
+}
+
+int32_t yaza_core_v1_password_verify(const char *password, size_t password_len,
+                                     const char *encoded, size_t encoded_len) {
+    if ((password_len > 0 && !password) || password_len > 1024U || !encoded || encoded_len == 0) {
+        return YAZA_CORE_ERR_INVALID_ARG;
+    }
+    if (encoded_len >= 10U && memcmp(encoded, "$argon2id$", 10U) == 0) {
+        YazaTextV1 t = {(const unsigned char *)encoded, (uint64_t)encoded_len};
+        return yaza_crypto_v1_argon2id_verify((const unsigned char *)password, (uint64_t)password_len, &t)
+            ? YAZA_CORE_OK : YAZA_CORE_ERR_SECURITY;
+    }
+    static const char prefix[] = "$pbkdf2-sha256$i=210000$";
+    size_t plen = sizeof(prefix) - 1U;
+    if (encoded_len <= plen || memcmp(encoded, prefix, plen) != 0) {
+        return YAZA_CORE_ERR_SECURITY;
+    }
+    const char *rest = encoded + plen;
+    size_t rest_len = encoded_len - plen;
+    const char *sep = (const char *)memchr(rest, '$', rest_len);
+    if (!sep) return YAZA_CORE_ERR_SECURITY;
+    size_t salt_b64_len = (size_t)(sep - rest);
+    const char *hash_b64 = sep + 1;
+    size_t hash_b64_len = rest_len - salt_b64_len - 1U;
+
+    YazaCoreBuf salt_dec = {0};
+    YazaCoreBuf hash_dec = {0};
+    /* Pad length on stack to multiple of 4 for strict standard b64 decode */
+    char sbuf[128], hbuf[128];
+    if (salt_b64_len == 0 || salt_b64_len > 64 || hash_b64_len == 0 || hash_b64_len > 96) {
+        return YAZA_CORE_ERR_SECURITY;
+    }
+    memcpy(sbuf, rest, salt_b64_len);
+    size_t slen = salt_b64_len;
+    while (slen % 4U != 0U) sbuf[slen++] = '=';
+    memcpy(hbuf, hash_b64, hash_b64_len);
+    size_t hlen = hash_b64_len;
+    while (hlen % 4U != 0U) hbuf[hlen++] = '=';
+
+    if (!yaza_core_b64_decode(sbuf, slen, 0, &salt_dec) ||
+        !yaza_core_b64_decode(hbuf, hlen, 0, &hash_dec) ||
+        hash_dec.len != 32U) {
+        free(salt_dec.data); free(hash_dec.data);
+        return YAZA_CORE_ERR_SECURITY;
+    }
+    uint8_t derived[32];
+    char *err_msg = NULL;
+    int32_t ok = yaza_crypto_v1_pbkdf2_sha256_raw(
+        (const unsigned char *)password, (uint64_t)password_len,
+        (const uint8_t *)salt_dec.data, (uint64_t)salt_dec.len, 210000LL, 32LL, derived, &err_msg);
+    int match = ok ? yaza_core_v1_constant_time_eq(derived, 32U, (const uint8_t *)hash_dec.data, 32U) : 0;
+    yaza_core_zeroize(derived, sizeof(derived));
+    free(salt_dec.data); free(hash_dec.data);
+    return match ? YAZA_CORE_OK : YAZA_CORE_ERR_SECURITY;
+}
+
+int32_t yaza_core_v1_html_escape(const char *input, size_t input_len,
+                                 char **out_html, size_t *out_html_len) {
+    if (!out_html || !out_html_len || (input_len > 0 && !input)) return YAZA_CORE_ERR_INVALID_ARG;
+    *out_html = NULL;
+    *out_html_len = 0;
+    YazaCoreBuf b = {0};
+    if (!yaza_core_buf_reserve(&b, input_len)) return YAZA_CORE_ERR_OOM;
+    for (size_t i = 0; i < input_len; i++) {
+        char c = input[i];
+        int ok = 1;
+        switch (c) {
+            case '&': ok = yaza_core_buf_append(&b, "&amp;", 5U); break;
+            case '<': ok = yaza_core_buf_append(&b, "&lt;", 4U); break;
+            case '>': ok = yaza_core_buf_append(&b, "&gt;", 4U); break;
+            case '"': ok = yaza_core_buf_append(&b, "&quot;", 6U); break;
+            case '\'': ok = yaza_core_buf_append(&b, "&#x27;", 6U); break;
+            case '/': ok = yaza_core_buf_append(&b, "&#x2F;", 6U); break;
+            default: ok = yaza_core_buf_append_ch(&b, c); break;
+        }
+        if (!ok) {
+            free(b.data);
+            return YAZA_CORE_ERR_OOM;
+        }
+    }
+    *out_html = b.data;
+    *out_html_len = b.len;
+    return YAZA_CORE_OK;
+}
+
+int32_t yaza_core_v1_canonicalize_path(const char *raw_path, size_t raw_len,
+                                       char **out_path, size_t *out_path_len) {
+    if (!raw_path || raw_len == 0 || !out_path || !out_path_len) return YAZA_CORE_ERR_INVALID_ARG;
+    *out_path = NULL;
+    *out_path_len = 0;
+
+    YazaCoreBuf decoded = {0};
+    if (!yaza_core_buf_reserve(&decoded, raw_len)) return YAZA_CORE_ERR_OOM;
+    for (size_t i = 0; i < raw_len; i++) {
+        unsigned char c = (unsigned char)raw_path[i];
+        if (c == '\0' || c == '\\') {
+            free(decoded.data);
+            return YAZA_CORE_ERR_SECURITY;
+        }
+        if (c == '%') {
+            if (i + 2U >= raw_len) {
+                free(decoded.data);
+                return YAZA_CORE_ERR_SECURITY;
+            }
+            int hi = yaza_core_hex_nibble(raw_path[i + 1U]);
+            int lo = yaza_core_hex_nibble(raw_path[i + 2U]);
+            if (hi < 0 || lo < 0) {
+                free(decoded.data);
+                return YAZA_CORE_ERR_SECURITY;
+            }
+            unsigned char dc = (unsigned char)((hi << 4) | lo);
+            if (dc == '\0' || dc == '\\' || dc == '/') {
+                free(decoded.data);
+                return YAZA_CORE_ERR_SECURITY;
+            }
+            if (!yaza_core_buf_append_ch(&decoded, (char)dc)) {
+                free(decoded.data);
+                return YAZA_CORE_ERR_OOM;
+            }
+            i += 2U;
+        } else {
+            if (!yaza_core_buf_append_ch(&decoded, (char)c)) {
+                free(decoded.data);
+                return YAZA_CORE_ERR_OOM;
+            }
+        }
+    }
+
+    size_t seg_starts[256];
+    size_t seg_lens[256];
+    size_t depth = 0;
+    size_t pos = 0;
+    while (pos < decoded.len) {
+        while (pos < decoded.len && decoded.data[pos] == '/') pos++;
+        if (pos >= decoded.len) break;
+        size_t start = pos;
+        while (pos < decoded.len && decoded.data[pos] != '/') pos++;
+        size_t slen = pos - start;
+        if (slen == 1U && decoded.data[start] == '.') {
+            continue;
+        }
+        if (slen == 2U && decoded.data[start] == '.' && decoded.data[start + 1U] == '.') {
+            if (depth == 0) {
+                free(decoded.data);
+                return YAZA_CORE_ERR_SECURITY;
+            }
+            depth--;
+            continue;
+        }
+        if (depth >= 256U) {
+            free(decoded.data);
+            return YAZA_CORE_ERR_SECURITY;
+        }
+        seg_starts[depth] = start;
+        seg_lens[depth] = slen;
+        depth++;
+    }
+
+    YazaCoreBuf norm = {0};
+    if (depth == 0) {
+        if (!yaza_core_buf_append_ch(&norm, '/')) {
+            free(decoded.data);
+            return YAZA_CORE_ERR_OOM;
+        }
+    } else {
+        for (size_t i = 0; i < depth; i++) {
+            if (!yaza_core_buf_append_ch(&norm, '/') ||
+                !yaza_core_buf_append(&norm, decoded.data + seg_starts[i], seg_lens[i])) {
+                free(norm.data);
+                free(decoded.data);
+                return YAZA_CORE_ERR_OOM;
+            }
+        }
+    }
+    free(decoded.data);
+    *out_path = norm.data;
+    *out_path_len = norm.len;
+    return YAZA_CORE_OK;
+}
+
+static int32_t yaza_core_ipv4_is_reserved(const uint8_t ip4[4]) {
+    uint32_t v = ((uint32_t)ip4[0] << 24) | ((uint32_t)ip4[1] << 16) |
+                 ((uint32_t)ip4[2] << 8) | (uint32_t)ip4[3];
+    if ((v & 0xFF000000U) == 0x00000000U) return 1; /* 0.0.0.0/8 */
+    if ((v & 0xFF000000U) == 0x0A000000U) return 1; /* 10.0.0.0/8 RFC 1918 */
+    if ((v & 0xFFC00000U) == 0x64400000U) return 1; /* 100.64.0.0/10 CGNAT */
+    if ((v & 0xFF000000U) == 0x7F000000U) return 1; /* 127.0.0.0/8 loopback */
+    if ((v & 0xFFFF0000U) == 0xA9FE0000U) return 1; /* 169.254.0.0/16 metadata/link-local */
+    if ((v & 0xFFF00000U) == 0xAC100000U) return 1; /* 172.16.0.0/12 RFC 1918 */
+    if ((v & 0xFFFFFF00U) == 0xC0000000U) return 1; /* 192.0.0.0/24 IETF */
+    if ((v & 0xFFFFFF00U) == 0xC0000200U) return 1; /* 192.0.2.0/24 TEST-NET-1 */
+    if ((v & 0xFFFF0000U) == 0xC0A80000U) return 1; /* 192.168.0.0/16 RFC 1918 */
+    if ((v & 0xFFFE0000U) == 0xC6120000U) return 1; /* 198.18.0.0/15 benchmark */
+    if ((v & 0xFFFFFF00U) == 0xC6336400U) return 1; /* 198.51.100.0/24 TEST-NET-2 */
+    if ((v & 0xFFFFFF00U) == 0xCB007100U) return 1; /* 203.0.113.0/24 TEST-NET-3 */
+    if ((v & 0xE0000000U) == 0xE0000000U) return 1; /* 224.0.0.0/3 multicast/reserved/255.255.255.255 */
+    return 0;
+}
+
+int32_t yaza_core_v1_ssrf_is_reserved_ip(const char *ip_str, size_t ip_len) {
+    if (!ip_str || ip_len == 0 || ip_len > 128U) return YAZA_CORE_ERR_INVALID_ARG;
+    char buf[129];
+    /* Strip optional surrounding '[' ']' for IPv6 URI literals */
+    const char *src = ip_str;
+    size_t len = ip_len;
+    if (len >= 2U && src[0] == '[' && src[len - 1U] == ']') {
+        src++;
+        len -= 2U;
+    }
+    /* Reject zone IDs like fe80::1%eth0 cleanly as reserved or unparseable */
+    if (memchr(src, '%', len) != NULL) return 1;
+    memcpy(buf, src, len);
+    buf[len] = '\0';
+
+    struct in_addr a4;
+    if (inet_pton(AF_INET, buf, &a4) == 1) {
+        uint8_t bytes[4];
+        memcpy(bytes, &a4.s_addr, 4U);
+        return yaza_core_ipv4_is_reserved(bytes);
+    }
+
+    struct in6_addr a6;
+    if (inet_pton(AF_INET6, buf, &a6) == 1) {
+        const uint8_t *b = a6.s6_addr;
+        int all_zero = 1;
+        for (size_t i = 0; i < 15U; i++) {
+            if (b[i] != 0) { all_zero = 0; break; }
+        }
+        if (all_zero && (b[15] == 0U || b[15] == 1U)) return 1; /* :: and ::1 */
+        if ((b[0] & 0xFEU) == 0xFCU) return 1;                  /* fc00::/7 ULA */
+        if (b[0] == 0xFEU && (b[1] & 0xC0U) == 0x80U) return 1; /* fe80::/10 link-local */
+        if (b[0] == 0xFFU) return 1;                            /* ff00::/8 multicast */
+        /* IPv4-mapped ::ffff:0:0/96 or IPv4-compatible ::/96 */
+        int mapped = 1;
+        for (size_t i = 0; i < 10U; i++) {
+            if (b[i] != 0) { mapped = 0; break; }
+        }
+        if (mapped && ((b[10] == 0xFFU && b[11] == 0xFFU) || (b[10] == 0U && b[11] == 0U))) {
+            return yaza_core_ipv4_is_reserved(b + 12);
+        }
+        /* 64:ff9b::/96 NAT64 well-known prefix -> check embedded IPv4 */
+        if (b[0] == 0x00U && b[1] == 0x64U && b[2] == 0xFFU && b[3] == 0x9BU) {
+            int zeros = 1;
+            for (size_t i = 4; i < 12U; i++) {
+                if (b[i] != 0) { zeros = 0; break; }
+            }
+            if (zeros) return yaza_core_ipv4_is_reserved(b + 12);
+        }
+        return 0;
+    }
+    return YAZA_CORE_ERR_INVALID_ARG;
+}
+
+/* YazaBase persistent session wrapper + RFC4180 CSV -> JSON serializer */
+static char *yaza_core_resolve_yazabase_bin(const char *hint) {
+    const char *env_bin = getenv("YAZA_YAZABASE_BIN");
+    const char *candidates[7];
+    size_t n = 0;
+    if (hint && hint[0] != '\0') candidates[n++] = hint;
+    if (env_bin && env_bin[0] != '\0') candidates[n++] = env_bin;
+    candidates[n++] = "./build/yazabase-cli";
+    candidates[n++] = "./build/yazabase";
+    candidates[n++] = "yazabase-cli";
+    candidates[n++] = "yazabase";
+    candidates[n++] = "/usr/local/bin/yazabase";
+
+    for (size_t i = 0; i < n; i++) {
+        const char *c = candidates[i];
+        if (strchr(c, '/') != NULL) {
+            if (access(c, X_OK) == 0) return strdup(c);
+        } else {
+            return strdup(c);
+        }
+    }
+    return strdup("yazabase-cli");
+}
+
+static int yaza_core_json_append_escaped(YazaCoreBuf *out, const char *s, size_t len) {
+    if (!yaza_core_buf_append_ch(out, '"')) return 0;
+    for (size_t i = 0; i < len; i++) {
+        unsigned char c = (unsigned char)s[i];
+        if (c == '"') { if (!yaza_core_buf_append(out, "\\\"", 2U)) return 0; }
+        else if (c == '\\') { if (!yaza_core_buf_append(out, "\\\\", 2U)) return 0; }
+        else if (c == '\b') { if (!yaza_core_buf_append(out, "\\b", 2U)) return 0; }
+        else if (c == '\f') { if (!yaza_core_buf_append(out, "\\f", 2U)) return 0; }
+        else if (c == '\n') { if (!yaza_core_buf_append(out, "\\n", 2U)) return 0; }
+        else if (c == '\r') { if (!yaza_core_buf_append(out, "\\r", 2U)) return 0; }
+        else if (c == '\t') { if (!yaza_core_buf_append(out, "\\t", 2U)) return 0; }
+        else if (c < 0x20U) {
+            char esc[7];
+            snprintf(esc, sizeof(esc), "\\u%04x", (unsigned)c);
+            if (!yaza_core_buf_append(out, esc, 6U)) return 0;
+        } else {
+            if (!yaza_core_buf_append_ch(out, (char)c)) return 0;
+        }
+    }
+    return yaza_core_buf_append_ch(out, '"');
+}
+
+static int yaza_core_parse_csv_line(const char *line, size_t len,
+                                    YazaCoreBuf *fields_flat, size_t *offsets,
+                                    size_t *lengths, int *was_quoted, size_t max_cols, size_t *out_cols) {
+    size_t col = 0;
+    size_t i = 0;
+    while (i <= len) {
+        if (col >= max_cols) return 0;
+        offsets[col] = fields_flat->len;
+        int quoted = 0;
+        if (i < len && line[i] == '"') {
+            quoted = 1;
+            i++;
+            while (i < len) {
+                if (line[i] == '"') {
+                    if (i + 1U < len && line[i + 1U] == '"') {
+                        if (!yaza_core_buf_append_ch(fields_flat, '"')) return 0;
+                        i += 2U;
+                    } else {
+                        i++;
+                        break;
+                    }
+                } else {
+                    if (!yaza_core_buf_append_ch(fields_flat, line[i])) return 0;
+                    i++;
+                }
+            }
+            if (i < len && line[i] == ',') i++;
+            else if (i == len) {
+                lengths[col] = fields_flat->len - offsets[col];
+                was_quoted[col] = quoted;
+                col++;
+                break;
+            }
+        } else {
+            while (i < len && line[i] != ',') {
+                if (!yaza_core_buf_append_ch(fields_flat, line[i])) return 0;
+                i++;
+            }
+            if (i < len && line[i] == ',') {
+                lengths[col] = fields_flat->len - offsets[col];
+                was_quoted[col] = quoted;
+                col++;
+                i++;
+                if (i == len) {
+                    /* Trailing empty column */
+                    if (col >= max_cols) return 0;
+                    offsets[col] = fields_flat->len;
+                    lengths[col] = 0;
+                    was_quoted[col] = 0;
+                    col++;
+                    break;
+                }
+                continue;
+            }
+            lengths[col] = fields_flat->len - offsets[col];
+            was_quoted[col] = quoted;
+            col++;
+            break;
+        }
+        lengths[col] = fields_flat->len - offsets[col];
+        was_quoted[col] = quoted;
+        col++;
+        if (i == len) break;
+    }
+    *out_cols = col;
+    return 1;
+}
+
+/* Clean line-by-line RFC4180 CSV -> JSON serializer preserving pointer to each line start */
+static int yaza_core_serialize_csv_rows_to_json(const char *csv, size_t csv_len, YazaCoreBuf *json_out) {
+    if (!yaza_core_buf_append(json_out, "{\"ok\":true,\"rows\":[", 19U)) return 0;
+    const char *p = csv;
+    const char *end = csv + csv_len;
+
+    const char *eol = (const char *)memchr(p, '\n', (size_t)(end - p));
+    size_t hdr_line_len = eol ? (size_t)(eol - p) : (size_t)(end - p);
+    if (hdr_line_len > 0 && p[hdr_line_len - 1U] == '\r') hdr_line_len--;
+
+    YazaCoreBuf hdr_flat = {0};
+    size_t hdr_off[256], hdr_len[256];
+    int hdr_q[256];
+    size_t ncols = 0;
+    if (hdr_line_len == 0 || !yaza_core_parse_csv_line(p, hdr_line_len, &hdr_flat, hdr_off, hdr_len, hdr_q, 256U, &ncols)) {
+        free(hdr_flat.data);
+        return yaza_core_buf_append(json_out, "]}", 2U);
+    }
+    p = eol ? (eol + 1) : end;
+
+    size_t row_idx = 0;
+    while (p < end) {
+        const char *line_start = p;
+        const char *neol = (const char *)memchr(p, '\n', (size_t)(end - p));
+        size_t raw_len = neol ? (size_t)(neol - p) : (size_t)(end - p);
+        p = neol ? (neol + 1) : end;
+        size_t rlen = raw_len;
+        if (rlen > 0 && line_start[rlen - 1U] == '\r') rlen--;
+        if (rlen == 0) continue;
+
+        YazaCoreBuf row_flat = {0};
+        size_t r_off[256], r_len[256];
+        int r_q[256];
+        size_t rcols = 0;
+        if (!yaza_core_parse_csv_line(line_start, rlen, &row_flat, r_off, r_len, r_q, 256U, &rcols)) {
+            free(row_flat.data);
+            free(hdr_flat.data);
+            return 0;
+        }
+
+        if (row_idx > 0 && !yaza_core_buf_append_ch(json_out, ',')) {
+            free(row_flat.data); free(hdr_flat.data); return 0;
+        }
+        if (!yaza_core_buf_append_ch(json_out, '{')) {
+            free(row_flat.data); free(hdr_flat.data); return 0;
+        }
+        for (size_t c = 0; c < ncols; c++) {
+            if (c > 0 && !yaza_core_buf_append_ch(json_out, ',')) {
+                free(row_flat.data); free(hdr_flat.data); return 0;
+            }
+            if (!yaza_core_json_append_escaped(json_out, hdr_flat.data + hdr_off[c], hdr_len[c]) ||
+                !yaza_core_buf_append_ch(json_out, ':')) {
+                free(row_flat.data); free(hdr_flat.data); return 0;
+            }
+            if (c >= rcols) {
+                if (!yaza_core_buf_append(json_out, "null", 4U)) {
+                    free(row_flat.data); free(hdr_flat.data); return 0;
+                }
+            } else {
+                const char *val = row_flat.data + r_off[c];
+                size_t vlen = r_len[c];
+                if (!r_q[c] && vlen == 2U && val[0] == '\\' && val[1] == 'N') {
+                    if (!yaza_core_buf_append(json_out, "null", 4U)) {
+                        free(row_flat.data); free(hdr_flat.data); return 0;
+                    }
+                } else {
+                    if (!yaza_core_json_append_escaped(json_out, val, vlen)) {
+                        free(row_flat.data); free(hdr_flat.data); return 0;
+                    }
+                }
+            }
+        }
+        if (!yaza_core_buf_append_ch(json_out, '}')) {
+            free(row_flat.data); free(hdr_flat.data); return 0;
+        }
+        free(row_flat.data);
+        row_idx++;
+    }
+    free(hdr_flat.data);
+    return yaza_core_buf_append(json_out, "]}", 2U);
+}
+
+YazaCoreDbV1 *yaza_core_v1_db_open(const char *yazabase_bin,
+                                    const char *db_dir,
+                                    const char *db_name) {
+    if (!db_dir || db_dir[0] == '\0' || !db_name || db_name[0] == '\0') return NULL;
+    YazaCoreDbV1 *db = (YazaCoreDbV1 *)calloc(1, sizeof(YazaCoreDbV1));
+    if (!db) return NULL;
+    db->bin_path = yaza_core_resolve_yazabase_bin(yazabase_bin);
+    db->db_dir = strdup(db_dir);
+    db->db_name = strdup(db_name);
+    if (!db->bin_path || !db->db_dir || !db->db_name) {
+        free(db->bin_path); free(db->db_dir); free(db->db_name); free(db);
+        return NULL;
+    }
+    (void)mkdir(db->db_dir, 0755);
+    return db;
+}
+
+const char *yaza_core_v1_db_last_error(const YazaCoreDbV1 *db) {
+    return db ? db->last_error : "NULL database handle";
+}
+
+int32_t yaza_core_v1_db_query_json(YazaCoreDbV1 *db,
+                                    const char *sql, size_t sql_len,
+                                    const char *const *typed_params, size_t param_count,
+                                    char **out_json, size_t *out_json_len) {
+    if (!db || !sql || sql_len == 0 || !out_json || !out_json_len ||
+        (param_count > 0 && !typed_params)) {
+        return YAZA_CORE_ERR_INVALID_ARG;
+    }
+    *out_json = NULL;
+    *out_json_len = 0;
+    db->last_error[0] = '\0';
+
+    YazaArenaScopeV1 *scope = yaza_rt_v1_scope_enter(8ULL * 1024ULL * 1024ULL);
+    if (!scope) return YAZA_CORE_ERR_OOM;
+
+    YazaTextV1 t_bin = {(const unsigned char *)db->bin_path, (uint64_t)strlen(db->bin_path)};
+    YazaTextV1 t_dir = {(const unsigned char *)db->db_dir, (uint64_t)strlen(db->db_dir)};
+    YazaTextV1 t_name = {(const unsigned char *)db->db_name, (uint64_t)strlen(db->db_name)};
+    YazaTextV1 t_sql = {(const unsigned char *)sql, (uint64_t)sql_len};
+
+    void *param_list = yaza_list_v1_create_typed("TextList", sizeof(YazaTextV1 *));
+    if (!param_list) {
+        (void)yaza_rt_v1_scope_leave(scope);
+        return YAZA_CORE_ERR_OOM;
+    }
+    for (size_t i = 0; i < param_count; i++) {
+        const char *ps = typed_params[i] ? typed_params[i] : "";
+        YazaTextV1 *pt = yaza_rt_v1_text_from_cstr(ps);
+        if (!pt || !yaza_list_v1_try_push_typed(param_list, &pt, "TextList", sizeof(YazaTextV1 *))) {
+            (void)yaza_rt_v1_scope_leave(scope);
+            return YAZA_CORE_ERR_OOM;
+        }
+    }
+
+    YazaTextV1 *raw = yaza_rt_v1_yb_session_query(&t_bin, &t_dir, &t_name, &t_sql, param_list);
+    if (!raw || !raw->data) {
+        snprintf(db->last_error, sizeof(db->last_error), "YazaBase session returned empty response");
+        (void)yaza_rt_v1_scope_leave(scope);
+        return YAZA_CORE_ERR_DB;
+    }
+
+    const char *s = (const char *)raw->data;
+    size_t slen = (size_t)raw->length;
+    if (slen >= 4U && memcmp(s, "ERR:", 4U) == 0) {
+        size_t elen = slen - 4U;
+        if (elen >= sizeof(db->last_error)) elen = sizeof(db->last_error) - 1U;
+        memcpy(db->last_error, s + 4U, elen);
+        db->last_error[elen] = '\0';
+        (void)yaza_rt_v1_scope_leave(scope);
+        return YAZA_CORE_ERR_DB;
+    }
+    if (slen >= 8U && memcmp(s, "UNAVAIL:", 8U) == 0) {
+        size_t elen = slen - 8U;
+        if (elen >= sizeof(db->last_error)) elen = sizeof(db->last_error) - 1U;
+        memcpy(db->last_error, s + 8U, elen);
+        db->last_error[elen] = '\0';
+        (void)yaza_rt_v1_scope_leave(scope);
+        return YAZA_CORE_ERR_DB;
+    }
+    if (slen < 3U || memcmp(s, "OK:", 3U) != 0) {
+        snprintf(db->last_error, sizeof(db->last_error), "Unexpected session response prefix");
+        (void)yaza_rt_v1_scope_leave(scope);
+        return YAZA_CORE_ERR_DB;
+    }
+
+    const char *body = s + 3U;
+    size_t body_len = slen - 3U;
+    YazaCoreBuf jbuf = {0};
+    int ok = 1;
+    if (body_len == 22U && memcmp(body, "Committed transaction\n", 22U) == 0) {
+        ok = yaza_core_buf_append(&jbuf, "{\"ok\":true,\"committed\":true,\"rows\":[]}", 38U);
+    } else {
+        ok = yaza_core_serialize_csv_rows_to_json(body, body_len, &jbuf);
+    }
+    (void)yaza_rt_v1_scope_leave(scope);
+
+    if (!ok) {
+        free(jbuf.data);
+        return YAZA_CORE_ERR_OOM;
+    }
+    *out_json = jbuf.data;
+    *out_json_len = jbuf.len;
+    return YAZA_CORE_OK;
+}
+
+int32_t yaza_core_v1_db_close(YazaCoreDbV1 *db) {
+    if (!db) return YAZA_CORE_OK;
+    YazaTextV1 t_dir = {(const unsigned char *)db->db_dir, (uint64_t)strlen(db->db_dir)};
+    YazaTextV1 t_name = {(const unsigned char *)db->db_name, (uint64_t)strlen(db->db_name)};
+    (void)yaza_rt_v1_yb_session_close(&t_dir, &t_name);
+    free(db->bin_path);
+    free(db->db_dir);
+    free(db->db_name);
+    free(db);
+    return YAZA_CORE_OK;
+}
+
+/* Dynamic .yz --shared module bridge */
+YazaCoreModuleV1 *yaza_core_v1_module_open(const char *shared_lib_path) {
+    if (!shared_lib_path || shared_lib_path[0] == '\0') return NULL;
+    void *dl = dlopen(shared_lib_path, RTLD_LAZY | RTLD_LOCAL);
+    if (!dl) return NULL;
+    YazaCoreModuleV1 *mod = (YazaCoreModuleV1 *)calloc(1, sizeof(YazaCoreModuleV1));
+    if (!mod) {
+        dlclose(dl);
+        return NULL;
+    }
+    mod->dl = dl;
+    mod->scope_enter = (yaza_scope_enter_fn)dlsym(dl, "yaza_rt_v1_scope_enter");
+    mod->scope_leave = (yaza_scope_leave_fn)dlsym(dl, "yaza_rt_v1_scope_leave");
+    if (!mod->scope_enter) mod->scope_enter = yaza_rt_v1_scope_enter;
+    if (!mod->scope_leave) mod->scope_leave = yaza_rt_v1_scope_leave;
+    return mod;
+}
+
+const char *yaza_core_v1_module_last_error(const YazaCoreModuleV1 *mod) {
+    return mod ? mod->last_error : "NULL module handle";
+}
+
+int32_t yaza_core_v1_module_call_request(YazaCoreModuleV1 *mod,
+                                         const char *fn_name,
+                                         const char *const *inputs,
+                                         const size_t *input_lens,
+                                         size_t input_count,
+                                         char **out_data,
+                                         size_t *out_len,
+                                         int32_t *out_app_status) {
+    if (!mod || !mod->dl || !fn_name || !out_data || !out_len ||
+        (input_count > 0 && !inputs) || input_count > 32U) {
+        return YAZA_CORE_ERR_INVALID_ARG;
+    }
+    *out_data = NULL;
+    *out_len = 0;
+    if (out_app_status) *out_app_status = 0;
+    mod->last_error[0] = '\0';
+
+    char sym[256];
+    int n = snprintf(sym, sizeof(sym), "yaza_export_%s_v1", fn_name);
+    if (n <= 0 || (size_t)n >= sizeof(sym)) return YAZA_CORE_ERR_INVALID_ARG;
+
+    yaza_request_export_fn fn = (yaza_request_export_fn)dlsym(mod->dl, sym);
+    if (!fn) {
+        snprintf(mod->last_error, sizeof(mod->last_error), "Symbol not found: %s", sym);
+        return YAZA_CORE_ERR_MODULE;
+    }
+
+    YazaModuleInputV1 argv[32];
+    for (size_t i = 0; i < input_count; i++) {
+        const char *s = inputs[i] ? inputs[i] : "";
+        size_t sl = input_lens ? input_lens[i] : strlen(s);
+        argv[i].abi_version = 1U;
+        argv[i].struct_size = (uint32_t)sizeof(YazaModuleInputV1);
+        argv[i].kind = YAZA_MODULE_INPUT_V1_TEXT;
+        argv[i].reserved = 0U;
+        argv[i].data = (const unsigned char *)s;
+        argv[i].length = (uint64_t)sl;
+    }
+    YazaModuleResultV1 res = {1U, (uint32_t)sizeof(YazaModuleResultV1), 0, 0, NULL, 0};
+
+    YazaArenaScopeV1 *scope = mod->scope_enter(8ULL * 1024ULL * 1024ULL);
+    if (!scope) {
+        snprintf(mod->last_error, sizeof(mod->last_error), "Could not enter module request arena scope");
+        return YAZA_CORE_ERR_OOM;
+    }
+
+    int32_t status = fn(input_count > 0 ? argv : (const YazaModuleInputV1 *)&res, (int64_t)input_count, &res);
+    if (out_app_status) *out_app_status = res.status;
+
+    if (res.data != NULL && res.length > 0) {
+        char *copy = (char *)malloc((size_t)res.length + 1U);
+        if (!copy) {
+            (void)mod->scope_leave(scope);
+            return YAZA_CORE_ERR_OOM;
+        }
+        memcpy(copy, res.data, (size_t)res.length);
+        copy[res.length] = '\0';
+        *out_data = copy;
+        *out_len = (size_t)res.length;
+    } else {
+        char *empty = (char *)malloc(1U);
+        if (empty) empty[0] = '\0';
+        *out_data = empty;
+        *out_len = 0;
+    }
+    (void)mod->scope_leave(scope);
+
+    if (status != 0 || res.status != YAZA_MODULE_RESULT_V1_OK) {
+        return YAZA_CORE_ERR_MODULE;
+    }
+    return YAZA_CORE_OK;
+}
+
+int32_t yaza_core_v1_module_call_number(YazaCoreModuleV1 *mod,
+                                        const char *fn_name,
+                                        const int64_t *args,
+                                        size_t arg_count,
+                                        int64_t *out_value) {
+    if (!mod || !mod->dl || !fn_name || !out_value || (arg_count > 0 && !args) || arg_count > 6U) {
+        return YAZA_CORE_ERR_INVALID_ARG;
+    }
+    *out_value = 0;
+    mod->last_error[0] = '\0';
+    char sym[256];
+    int n = snprintf(sym, sizeof(sym), "yaza_export_%s", fn_name);
+    if (n <= 0 || (size_t)n >= sizeof(sym)) return YAZA_CORE_ERR_INVALID_ARG;
+
+    void *raw = dlsym(mod->dl, sym);
+    if (!raw) {
+        snprintf(mod->last_error, sizeof(mod->last_error), "Symbol not found: %s", sym);
+        return YAZA_CORE_ERR_MODULE;
+    }
+    switch (arg_count) {
+        case 0: *out_value = ((yaza_number_export_0)raw)(); break;
+        case 1: *out_value = ((yaza_number_export_1)raw)(args[0]); break;
+        case 2: *out_value = ((yaza_number_export_2)raw)(args[0], args[1]); break;
+        case 3: *out_value = ((yaza_number_export_3)raw)(args[0], args[1], args[2]); break;
+        case 4: *out_value = ((yaza_number_export_4)raw)(args[0], args[1], args[2], args[3]); break;
+        case 5: *out_value = ((yaza_number_export_5)raw)(args[0], args[1], args[2], args[3], args[4]); break;
+        case 6: *out_value = ((yaza_number_export_6)raw)(args[0], args[1], args[2], args[3], args[4], args[5]); break;
+        default: return YAZA_CORE_ERR_INVALID_ARG;
+    }
+    return YAZA_CORE_OK;
+}
+
+void yaza_core_v1_module_close(YazaCoreModuleV1 *mod) {
+    if (!mod) return;
+    if (mod->dl) dlclose(mod->dl);
+    free(mod);
+}

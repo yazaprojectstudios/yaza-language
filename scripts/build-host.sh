@@ -96,5 +96,8 @@ YAZA_COMPILER_MAX_LIST_ITEMS=${YAZA_COMPILER_MAX_LIST_ITEMS:-64000000}
   "$SCRIPT_DIR/build-yazabase-cli.sh"
 ln -sf yazabase-cli "$BUILD_DIR/yazabase"
 
+printf '==> Building YAZA Backend Server Core shared library...\n'
+YAZA_ARGON2_ROOT="$ARGON2_ROOT" "$SCRIPT_DIR/build-backend-core.sh"
+
 "$BUILD_DIR/yaza-llvm" --version
 printf 'Built: %s and %s\n' "$BUILD_DIR/yaza-llvm" "$BUILD_DIR/yazabase-cli"

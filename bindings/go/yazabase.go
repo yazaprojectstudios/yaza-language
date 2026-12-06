@@ -1,23 +1,37 @@
-// Package yazabase provides a Go client for YazaBase embedded database.
+// Package yazabase provides a native CGo client for YazaBase embedded database.
 package yazabase
 
+/*
+#include <stdlib.h>
+#include "yaza_core_v1.h"
+*/
+import "C"
+
 import (
-	"bytes"
-	"encoding/csv"
+	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
-	"os/exec"
 	"path/filepath"
-	"strings"
+	"unsafe"
 )
 
 type DB struct {
-	dirPath string
-	dbName  string
-	cliPath string
+	handle *C.YazaCoreDbV1
 }
 
-func Open(dirPath, dbName string) (*DB, error) {
+func resolveCliBin(cliPath string) string {
+	if cliPath != "" {
+		return cliPath
+	}
+	if env := os.Getenv("YAZA_YAZABASE_BIN"); env != "" {
+		return env
+	}
+	return ""
+}
+
+// Open initializes a persistent YazaBase core handle backed by YAZA's session pool.
+func Open(dirPath, dbName string, optionalCliBin ...string) (*DB, error) {
 	absDir, err := filepath.Abs(dirPath)
 	if err != nil {
 		return nil, err
@@ -26,63 +40,77 @@ func Open(dirPath, dbName string) (*DB, error) {
 		return nil, err
 	}
 
-	cliPath := "yazabase"
-	candidates := []string{
-		"yazabase",
-		"yazabase-cli",
-		filepath.Join(os.Getenv("HOME"), ".yaza/bin/yazabase"),
-		"/usr/local/bin/yazabase",
+	hint := ""
+	if len(optionalCliBin) > 0 {
+		hint = optionalCliBin[0]
 	}
-	for _, c := range candidates {
-		if path, err := exec.LookPath(c); err == nil {
-			cliPath = path
-			break
-		}
-	}
+	bin := resolveCliBin(hint)
 
-	db := &DB{dirPath: absDir, dbName: dbName, cliPath: cliPath}
-	dbFile := filepath.Join(absDir, dbName+".ydb")
-	if _, err := os.Stat(dbFile); os.IsNotExist(err) {
-		cmd := exec.Command(cliPath, "init", absDir, dbName)
-		if out, err := cmd.CombinedOutput(); err != nil {
-			return nil, fmt.Errorf("yazabase init failed: %s: %w", string(out), err)
-		}
+	var cBin *C.char
+	if bin != "" {
+		cBin = C.CString(bin)
+		defer C.free(unsafe.Pointer(cBin))
 	}
-	return db, nil
+	cDir := C.CString(absDir)
+	defer C.free(unsafe.Pointer(cDir))
+	cName := C.CString(dbName)
+	defer C.free(unsafe.Pointer(cName))
+
+	h := C.yaza_core_v1_db_open(cBin, cDir, cName)
+	if h == nil {
+		return nil, errors.New("failed to open native YazaBase handle")
+	}
+	return &DB{handle: h}, nil
 }
 
-func (db *DB) Query(sql string) ([]map[string]interface{}, error) {
-	cmd := exec.Command(db.cliPath, "sql", "--csv", db.dirPath, db.dbName, sql)
-	var out bytes.Buffer
-	var stderr bytes.Buffer
-	cmd.Stdout = &out
-	cmd.Stderr = &stderr
-
-	if err := cmd.Run(); err != nil {
-		return nil, fmt.Errorf("yazabase query error: %s: %w", stderr.String(), err)
+// Query executes SQL against the persistent YazaBase session and returns decoded row maps.
+func (db *DB) Query(sql string, typedParams ...string) ([]map[string]interface{}, error) {
+	if db == nil || db.handle == nil {
+		return nil, errors.New("database handle is closed")
+	}
+	var ptrs **C.char
+	var cParams []*C.char
+	if len(typedParams) > 0 {
+		cParams = make([]*C.char, len(typedParams))
+		for i, p := range typedParams {
+			cParams[i] = C.CString(p)
+		}
+		defer func() {
+			for _, p := range cParams {
+				C.free(unsafe.Pointer(p))
+			}
+		}()
+		ptrs = &cParams[0]
 	}
 
-	r := csv.NewReader(strings.NewReader(out.String()))
-	records, err := r.ReadAll()
-	if err != nil {
+	var outJSON *C.char
+	var outLen C.size_t
+	rc := C.yaza_core_v1_db_query_json(
+		db.handle,
+		(*C.char)(unsafe.Pointer(unsafe.StringData(sql))), C.size_t(len(sql)),
+		ptrs, C.size_t(len(typedParams)),
+		&outJSON, &outLen,
+	)
+	if rc != C.YAZA_CORE_OK || outJSON == nil {
+		C.yaza_core_v1_free(unsafe.Pointer(outJSON))
+		return nil, fmt.Errorf("yazabase query error: %s", C.GoString(C.yaza_core_v1_db_last_error(db.handle)))
+	}
+	defer C.yaza_core_v1_free(unsafe.Pointer(outJSON))
+
+	var payload struct {
+		Rows []map[string]interface{} `json:"rows"`
+	}
+	if err := json.Unmarshal([]byte(C.GoStringN(outJSON, C.int(outLen))), &payload); err != nil {
 		return nil, err
 	}
-	if len(records) == 0 {
-		return nil, nil
-	}
+	return payload.Rows, nil
+}
 
-	headers := records[0]
-	var results []map[string]interface{}
-	for _, row := range records[1:] {
-		m := make(map[string]interface{})
-		for i, h := range headers {
-			if row[i] == "\\N" {
-				m[h] = nil
-			} else {
-				m[h] = row[i]
-			}
-		}
-		results = append(results, m)
+// Close terminates the persistent session for this database handle.
+func (db *DB) Close() error {
+	if db != nil && db.handle != nil {
+		C.yaza_core_v1_db_close(db.handle)
+		db.handle = nil
 	}
-	return results, nil
+	return nil
 }

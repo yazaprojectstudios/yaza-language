@@ -264,6 +264,9 @@ int32_t yaza_reactor_v1_req_work_units(int64_t req_id, int64_t *out_units, char 
 int32_t yaza_reactor_v1_req_respond(int64_t req_id, const YazaBytesV1 *wire_bytes, int64_t close_conn, char **out_error);
 int32_t yaza_reactor_v1_server_stop(int64_t srv_handle, int64_t drain_timeout_ms, char **out_error);
 int32_t yaza_reactor_v1_server_metrics_prom(int64_t srv_handle, YazaBytesV1 *out_bytes, char **out_error);
+void yaza_crypto_v1_sha256_raw(const unsigned char *data, uint64_t length, unsigned char out_digest[32]);
+void yaza_crypto_v1_hmac_sha256_raw(const unsigned char *key, uint64_t key_length, const unsigned char *message, uint64_t message_length, unsigned char out_digest[32]);
+int32_t yaza_crypto_v1_pbkdf2_sha256_raw(const unsigned char *password, uint64_t password_length, const unsigned char *salt, uint64_t salt_length, int64_t iterations, int64_t key_length, unsigned char *out_derived, char **out_error);
 void yaza_crypto_v1_sha256(const unsigned char *data, uint64_t length, YazaBytesV1 *out_bytes);
 void yaza_crypto_v1_hmac_sha256(const unsigned char *key, uint64_t key_length, const unsigned char *message, uint64_t message_length, YazaBytesV1 *out_bytes);
 int32_t yaza_crypto_v1_pbkdf2_sha256(const unsigned char *password, uint64_t password_length, const unsigned char *salt, uint64_t salt_length, int64_t iterations, int64_t key_length, YazaBytesV1 *out_bytes, char **out_error);

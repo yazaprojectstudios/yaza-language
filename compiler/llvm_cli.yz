@@ -221,7 +221,7 @@ fn remove_core_build_artifacts(output_path: Text) -> Number:
     if file_exists(output_path + ".libyaza_runtime_v1.a"): file_remove(output_path + ".libyaza_runtime_v1.a")
     return 0
 
-fn build_core_runtime_v1_ex(object_path: Text, library_path: Text, optimization: Text, target_triple: Text, sanitize: Boolean, argon2_root: Text) -> Number:
+fn build_core_runtime_v1_shared_ex(object_path: Text, library_path: Text, optimization: Text, target_triple: Text, sanitize: Boolean, argon2_root: Text, pic: Boolean) -> Number:
     let runtime_root: Text = core_llvm_runtime_root()
     var runtime_source: Text = runtime_root + "/src/yaza_runtime_v1.c"
     var runtime_include: Text = runtime_root + "/include"
@@ -233,6 +233,8 @@ fn build_core_runtime_v1_ex(object_path: Text, library_path: Text, optimization:
     list_push(compile_arguments, "-std=c11")
     list_push(compile_arguments, "-pthread")
     list_push(compile_arguments, optimization)
+    if pic and not yaza_target_is_windows(target_triple):
+        list_push(compile_arguments, "-fPIC")
     if not yaza_target_is_windows(target_triple):
         list_push(compile_arguments, "-DYAZA_RT_V1_WITH_CURL=1")
     if sanitize:
@@ -249,7 +251,7 @@ fn build_core_runtime_v1_ex(object_path: Text, library_path: Text, optimization:
     let compile_status: Number = process("clang", compile_arguments)
     if compile_status != 0:
         fail("LLVM driver: could not compile runtime ABI v1 (exit " + number_text(compile_status) + ")")
-    if yaza_target_is_windows(target_triple):
+    if library_path == "" or yaza_target_is_windows(target_triple):
         return 0
     if file_exists(library_path):
         file_remove(library_path)
@@ -262,6 +264,69 @@ fn build_core_runtime_v1_ex(object_path: Text, library_path: Text, optimization:
         set archive_status = process("llvm-ar", archive_arguments)
     if archive_status != 0:
         fail("LLVM driver: could not archive runtime ABI v1 (exit " + number_text(archive_status) + ")")
+    return 0
+
+fn build_core_runtime_v1_ex(object_path: Text, library_path: Text, optimization: Text, target_triple: Text, sanitize: Boolean, argon2_root: Text) -> Number:
+    return build_core_runtime_v1_shared_ex(object_path, library_path, optimization, target_triple, sanitize, argon2_root, false)
+
+fn core_llvm_shared_extension(target_triple: Text) -> Text:
+    if yaza_target_is_windows(target_triple): return ".dll"
+    if target_triple == "":
+        if is_directory("/System/Library"): return ".dylib"
+        return ".so"
+    if text_find(target_triple, "apple") >= 0 or text_find(target_triple, "darwin") >= 0: return ".dylib"
+    return ".so"
+
+fn build_core_shared_ex(source_path: Text, export_kind: Text, export_name: Text, output_path: Text, optimization: Text, target_triple: Text, sanitize: Boolean) -> Number:
+    if export_name == "":
+        fail("yaza build --shared: missing --export-request <fn> or --export-number <fn>")
+    let program: YirProgram = load_core_yir(source_path)
+    let llvm_path: Text = output_path + ".ll"
+    let runtime_object_path: Text = output_path + ".runtime-v1.o"
+    let argon2_root: Text = core_llvm_argon2_root(target_triple)
+    var data_layout: Text = ""
+    if target_triple != "": set data_layout = read_llvm_target_data_layout(target_triple, output_path)
+    var lowered_ir: Text = ""
+    if export_kind == "request":
+        set lowered_ir = lower_core_yir_to_llvm_request_module(program, export_name)
+    else:
+        set lowered_ir = lower_core_yir_to_llvm_module(program, export_name)
+    let llvm_ir: Text = add_llvm_target_metadata(lowered_ir, target_triple, data_layout)
+    let _llvm_status: Number = write_core_text(llvm_path, llvm_ir)
+    build_core_runtime_v1_shared_ex(runtime_object_path, "", optimization, target_triple, sanitize, argon2_root, true)
+    let arguments: TextList = text_list()
+    if target_triple != "": list_push(arguments, "--target=" + target_triple)
+    list_push(arguments, "-shared")
+    if not yaza_target_is_windows(target_triple): list_push(arguments, "-fPIC")
+    list_push(arguments, "-Wno-override-module")
+    list_push(arguments, optimization)
+    if sanitize:
+        list_push(arguments, "-fsanitize=address,undefined")
+        list_push(arguments, "-fno-omit-frame-pointer")
+    list_push(arguments, "-x")
+    list_push(arguments, "ir")
+    list_push(arguments, llvm_path)
+    list_push(arguments, "-x")
+    list_push(arguments, "none")
+    list_push(arguments, runtime_object_path)
+    if argon2_root != "":
+        let archive: Text = core_llvm_argon2_archive(argon2_root)
+        if archive != "": list_push(arguments, archive)
+        else: list_push(arguments, "-largon2")
+    if not yaza_target_is_windows(target_triple): list_push(arguments, "-lcurl")
+    list_push(arguments, "-pthread")
+    if yaza_target_is_windows(target_triple):
+        list_push(arguments, "-lws2_32")
+        list_push(arguments, "-lbcrypt")
+        list_push(arguments, "-lm")
+    list_push(arguments, "-o")
+    list_push(arguments, output_path)
+    let status: Number = process("clang", arguments)
+    if status != 0:
+        fail("LLVM driver: Clang shared build failed with exit " + number_text(status) + "; generated .ll file was kept")
+    if env_get("YAZA_KEEP_TEMPS") != "1":
+        if file_exists(llvm_path): file_remove(llvm_path)
+        if file_exists(runtime_object_path): file_remove(runtime_object_path)
     return 0
 
 fn core_llvm_argon2_archive(argon2_root: Text) -> Text:
@@ -1369,6 +1434,9 @@ fn build_from_arguments() -> Number:
     let count: Number = arg_count()
     var optimization: Text = "-O0"
     var sanitize: Boolean = false
+    var shared_mode: Boolean = false
+    var export_kind: Text = ""
+    var export_name: Text = ""
     var target_triple: Text = ""
     var source_path: Text = ""
     var output_path: Text = ""
@@ -1378,36 +1446,53 @@ fn build_from_arguments() -> Number:
         if a == "--release":
             set optimization = "-O2"
             set index = index + 1
+        elif a == "--sanitize":
+            set sanitize = true
+            set index = index + 1
+        elif a == "--shared":
+            set shared_mode = true
+            set index = index + 1
+        elif a == "--export-request":
+            if index + 1 > count: fail("Usage: yaza build --shared --export-request <fn> ...")
+            set export_kind = "request"
+            set export_name = arg(index + 1)
+            set index = index + 2
+        elif a == "--export-number":
+            if index + 1 > count: fail("Usage: yaza build --shared --export-number <fn> ...")
+            set export_kind = "number"
+            set export_name = arg(index + 1)
+            set index = index + 2
+        elif a == "--target":
+            if index + 1 > count: fail("Usage: yaza build [--target <triple>] ...")
+            set target_triple = arg(index + 1)
+            set index = index + 2
+        elif a == "-o":
+            if index + 1 > count: fail("Usage: yaza build ... -o <binary>")
+            set output_path = arg(index + 1)
+            set index = index + 2
+        elif text_starts_with(a, "-"):
+            fail("yaza build: unrecognized option: " + a)
         else:
-            if a == "--sanitize":
-                set sanitize = true
-                set index = index + 1
-            else:
-                if a == "--target":
-                    if index + 1 > count: fail("Usage: yaza build [--target <triple>] ...")
-                    set target_triple = arg(index + 1)
-                    set index = index + 2
-                else:
-                    if a == "-o":
-                        if index + 1 > count: fail("Usage: yaza build ... -o <binary>")
-                        set output_path = arg(index + 1)
-                        set index = index + 2
-                    else:
-                        if text_starts_with(a, "-"):
-                            fail("yaza build: unrecognized option: " + a)
-                        else:
-                            set source_path = a
-                            set index = index + 1
+            set source_path = a
+            set index = index + 1
     if source_path == "":
         set source_path = resolve_project_entrypoint()
     if output_path == "":
         if not is_directory("build"):
             let _mk: Number = directory_create("build")
         let p_name: Text = gen_project_name(".")
-        if p_name != "":
-            set output_path = "build/" + p_name
+        var base_name: Text = "app"
+        if p_name != "": set base_name = p_name
+        if shared_mode:
+            let ext: Text = core_llvm_shared_extension(target_triple)
+            if yaza_target_is_windows(target_triple):
+                set output_path = "build/" + base_name + ext
+            else:
+                set output_path = "build/lib" + base_name + ext
         else:
-            set output_path = "build/app"
+            set output_path = "build/" + base_name
+    if shared_mode:
+        return build_core_shared_ex(source_path, export_kind, export_name, output_path, optimization, target_triple, sanitize)
     return build_core_program_ex(source_path, output_path, optimization, target_triple, sanitize)
 
 fn mobile_script_path(script_name: Text) -> Text:
@@ -2228,6 +2313,7 @@ fn print_yaza_llvm_help() -> Number:
     say "DEVELOPMENT"
     say "  run [--release] [--watch] [--port <port>] [file.yz] [-- args...]  Build and run"
     say "  build [--release] [--sanitize] [--target <triple>] <source.yz> -o <bin>"
+    say "  build --shared --export-request|--export-number <fn> [--release] <source.yz> -o <lib>"
     say "  check [file.yz] [--format json]  Check source or project entrypoint"
     say "  generate [--all | --postman | --openapi | --swagger] [project] [-o out.json]"
     say "                           Generate Postman collection & Swagger/OpenAPI 3.1 docs"

@@ -1,91 +1,156 @@
-/**
- * YazaBase Node.js / TypeScript Driver
- * High-performance embedded database driver for Node.js, Express, Fastify, Next.js.
- */
-
-const { execFileSync } = require('child_process');
-const fs = require('fs');
 const path = require('path');
+const fs = require('fs');
 
-class YazaBaseError extends Error {
-  constructor(message) {
-    super(message);
-    this.name = 'YazaBaseError';
+function loadNative() {
+  const candidates = [
+    process.env.YAZA_NODE_NATIVE,
+    path.resolve(__dirname, 'build/yaza_node_native.node'),
+    path.resolve(__dirname, '../../build/yaza_node_native.node'),
+  ].filter(Boolean);
+  for (const p of candidates) {
+    if (fs.existsSync(p)) {
+      return require(p);
+    }
+  }
+  throw new Error(
+    'YAZA Node native addon (yaza_node_native.node) not built. Run `npm run build` in bindings/node.'
+  );
+}
+
+const native = loadNative();
+
+class YazaRateLimiter {
+  constructor(capacity = 120, refillPerSec = 20, maxKeys = 65536) {
+    this._handle = native.limiterCreate(capacity, refillPerSec, maxKeys);
+  }
+
+  allow(key, cost = 1) {
+    if (!this._handle) {
+      throw new Error('YazaRateLimiter is closed.');
+    }
+    return native.limiterAllow(this._handle, String(key), cost);
+  }
+
+  close() {
+    if (this._handle) {
+      native.limiterClose(this._handle);
+      this._handle = null;
+    }
   }
 }
+
+const YazaSecurity = {
+  version: () => native.version(),
+  hasArgon2: () => native.hasArgon2(),
+  constantTimeEquals: (a, b) => native.constantTimeEquals(String(a), String(b)),
+  sha256Hex: (data) => native.sha256Hex(String(data)),
+  hmacSha256Hex: (key, msg) => native.hmacSha256Hex(String(key), String(msg)),
+  jwtSignHs256: (claims, secret) =>
+    native.jwtSignHs256(typeof claims === 'string' ? claims : JSON.stringify(claims), String(secret)),
+  jwtVerifyHs256: (token, secret, clockSkewSec = 0, nowSec = 0) =>
+    JSON.parse(native.jwtVerifyHs256(String(token), String(secret), clockSkewSec, nowSec)),
+  webhookSignV1: (payload, secret, timestampSec = 0) =>
+    native.webhookSignV1(
+      typeof payload === 'string' ? payload : JSON.stringify(payload),
+      String(secret),
+      timestampSec
+    ),
+  webhookVerifyV1: (header, payload, secret, toleranceSec = 300, nowSec = 0) =>
+    native.webhookVerifyV1(
+      String(header),
+      typeof payload === 'string' ? payload : JSON.stringify(payload),
+      String(secret),
+      toleranceSec,
+      nowSec
+    ),
+  passwordHash: (password) => native.passwordHash(String(password)),
+  passwordVerify: (password, encodedHash) => native.passwordVerify(String(password), String(encodedHash)),
+  htmlEscape: (input) => native.htmlEscape(String(input)),
+  canonicalizePath: (rawPath) => native.canonicalizePath(String(rawPath)),
+  isReservedIp: (ip) => native.isReservedIp(String(ip)),
+};
 
 class YazaBaseClient {
   constructor(dirPath, dbName = 'main', cliPath = null) {
     this.dirPath = path.resolve(dirPath);
     this.dbName = dbName;
     this.cliPath = cliPath || this._findCli();
-
-    if (!fs.existsSync(this.dirPath)) {
-      fs.mkdirSync(this.dirPath, { recursive: true });
-    }
-    const dbFile = path.join(this.dirPath, `${dbName}.ydb`);
-    if (!fs.existsSync(dbFile)) {
-      this._initDb();
-    }
+    this._handle = native.dbOpen(this.dirPath, this.dbName, this.cliPath);
   }
 
   _findCli() {
     const candidates = [
-      'yazabase',
-      'yazabase-cli',
-      path.join(process.env.HOME || '', '.yaza/bin/yazabase'),
-      path.join(process.env.HOME || '', '.yazabase/bin/yazabase'),
-      '/usr/local/bin/yazabase',
+      process.env.YAZA_YAZABASE_BIN,
       path.resolve(__dirname, '../../build/yazabase-cli'),
-    ];
+      path.resolve(__dirname, '../../build/yazabase'),
+      path.join(process.env.HOME || '', '.yaza/bin/yazabase'),
+      '/usr/local/bin/yazabase',
+      'yazabase-cli',
+      'yazabase',
+    ].filter(Boolean);
     for (const c of candidates) {
-      if (fs.existsSync(c)) {
-        return c;
-      }
+      if (path.isAbsolute(c) && fs.existsSync(c)) return c;
     }
-    return 'yazabase';
+    return 'yazabase-cli';
   }
 
-  _initDb() {
-    try {
-      execFileSync(this.cliPath, ['init', this.dirPath, this.dbName], { encoding: 'utf8' });
-    } catch (err) {
-      throw new YazaBaseError(`Failed to initialize database: ${err.message}`);
+  query(sql, typedParams = []) {
+    if (!this._handle) {
+      throw new Error('YazaBaseClient is closed.');
     }
+    const raw = native.dbQueryJson(this._handle, String(sql), typedParams.map(String));
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed.rows) ? parsed.rows : [];
   }
 
-  query(sql) {
-    try {
-      const output = execFileSync(this.cliPath, ['sql', '--csv', this.dirPath, this.dbName, sql], {
-        encoding: 'utf8',
-        maxBuffer: 64 * 1024 * 1024,
-      }).trim();
-
-      if (!output) return [];
-
-      const lines = output.split(/\r?\n/).filter(Boolean);
-      if (lines.length === 0) return [];
-      const headers = lines[0].split(',');
-      const rows = [];
-
-      for (let i = 1; i < lines.length; i++) {
-        const values = lines[i].split(',');
-        const row = {};
-        for (let j = 0; j < headers.length; j++) {
-          const val = values[j];
-          row[headers[j]] = val === '\\N' ? null : val;
-        }
-        rows.push(row);
-      }
-      return rows;
-    } catch (err) {
-      throw new YazaBaseError(`SQL execution error: ${err.stderr || err.message}`);
+  close() {
+    if (this._handle) {
+      native.dbClose(this._handle);
+      this._handle = null;
     }
   }
 }
 
+class YazaModule {
+  constructor(sharedLibPath) {
+    this._handle = native.moduleOpen(path.resolve(sharedLibPath));
+  }
+
+  callRequest(fnName, ...inputs) {
+    if (!this._handle) {
+      throw new Error('YazaModule is closed.');
+    }
+    return native.moduleCallRequest(this._handle, String(fnName), inputs.map(String));
+  }
+
+  callNumber(fnName, ...args) {
+    if (!this._handle) {
+      throw new Error('YazaModule is closed.');
+    }
+    return native.moduleCallNumber(this._handle, String(fnName), args.map(Number));
+  }
+
+  close() {
+    if (this._handle) {
+      native.moduleClose(this._handle);
+      this._handle = null;
+    }
+  }
+}
+
+function connect(dirPath, dbName = 'main', cliPath = null) {
+  return new YazaBaseClient(dirPath, dbName, cliPath);
+}
+
+const { createMiddleware } = require('./middleware');
+const middleware = createMiddleware({ YazaRateLimiter, YazaSecurity });
+
 module.exports = {
+  native,
   YazaBaseClient,
-  YazaBaseError,
-  connect: (dir, db, cli) => new YazaBaseClient(dir, db, cli),
+  YazaRateLimiter,
+  YazaSecurity,
+  YazaModule,
+  connect,
+  middleware,
 };

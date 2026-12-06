@@ -2978,12 +2978,9 @@ static void yaza_sw_pbkdf2_sha256_raw_v1(const unsigned char *password, uint64_t
 }
 #endif
 
-void yaza_crypto_v1_sha256(const unsigned char *data, uint64_t length, YazaBytesV1 *out_bytes) {
-    if (out_bytes == NULL) {
-        yaza_bytes_v1_fail("crypto_sha256 received a null output pointer");
-    }
+void yaza_crypto_v1_sha256_raw(const unsigned char *data, uint64_t length, unsigned char out_digest[32]) {
+    if (out_digest == NULL) return;
     const unsigned char *input_data = (data != NULL) ? data : (const unsigned char *)"";
-    unsigned char digest[32];
 #if defined(__APPLE__) && !defined(YAZA_TEST_SOFTWARE_SHA256)
     CC_SHA256_CTX ctx;
     (void)CC_SHA256_Init(&ctx);
@@ -2994,36 +2991,49 @@ void yaza_crypto_v1_sha256(const unsigned char *data, uint64_t length, YazaBytes
         (void)CC_SHA256_Update(&ctx, input_data + offset, chunk);
         offset += (uint64_t)chunk;
     }
-    (void)CC_SHA256_Final(digest, &ctx);
+    (void)CC_SHA256_Final(out_digest, &ctx);
     yaza_rt_v1_secure_zero(&ctx, sizeof(ctx));
 #else
-    yaza_sw_sha256_raw_v1(input_data, length, digest);
+    yaza_sw_sha256_raw_v1(input_data, length, out_digest);
 #endif
+}
+
+void yaza_crypto_v1_sha256(const unsigned char *data, uint64_t length, YazaBytesV1 *out_bytes) {
+    if (out_bytes == NULL) {
+        yaza_bytes_v1_fail("crypto_sha256 received a null output pointer");
+    }
+    unsigned char digest[32];
+    yaza_crypto_v1_sha256_raw(data, length, digest);
     *out_bytes = yaza_bytes_v1_copy(digest, 32);
     yaza_rt_v1_secure_zero(digest, sizeof(digest));
+}
+
+void yaza_crypto_v1_hmac_sha256_raw(const unsigned char *key, uint64_t key_length, const unsigned char *message, uint64_t message_length, unsigned char out_digest[32]) {
+    if (out_digest == NULL) return;
+    const unsigned char *k = (key != NULL) ? key : (const unsigned char *)"";
+    const unsigned char *m = (message != NULL) ? message : (const unsigned char *)"";
+#if defined(__APPLE__) && !defined(YAZA_TEST_SOFTWARE_SHA256)
+    CCHmac(kCCHmacAlgSHA256, k, (size_t)key_length, m, (size_t)message_length, out_digest);
+#else
+    yaza_sw_hmac_sha256_parts_v1(k, key_length, m, message_length, NULL, 0, out_digest);
+#endif
 }
 
 void yaza_crypto_v1_hmac_sha256(const unsigned char *key, uint64_t key_length, const unsigned char *message, uint64_t message_length, YazaBytesV1 *out_bytes) {
     if (out_bytes == NULL) {
         yaza_bytes_v1_fail("crypto_hmac_sha256 received a null output pointer");
     }
-    const unsigned char *k = (key != NULL) ? key : (const unsigned char *)"";
-    const unsigned char *m = (message != NULL) ? message : (const unsigned char *)"";
     unsigned char digest[32];
-#if defined(__APPLE__) && !defined(YAZA_TEST_SOFTWARE_SHA256)
-    CCHmac(kCCHmacAlgSHA256, k, (size_t)key_length, m, (size_t)message_length, digest);
-#else
-    yaza_sw_hmac_sha256_parts_v1(k, key_length, m, message_length, NULL, 0, digest);
-#endif
+    yaza_crypto_v1_hmac_sha256_raw(key, key_length, message, message_length, digest);
     *out_bytes = yaza_bytes_v1_copy(digest, 32);
     yaza_rt_v1_secure_zero(digest, sizeof(digest));
 }
 
-int32_t yaza_crypto_v1_pbkdf2_sha256(const unsigned char *password, uint64_t password_length, const unsigned char *salt, uint64_t salt_length, int64_t iterations, int64_t key_length, YazaBytesV1 *out_bytes, char **out_error) {
-    if (out_bytes == NULL || out_error == NULL) {
-        yaza_bytes_v1_fail("crypto_pbkdf2_sha256 received a null pointer");
+int32_t yaza_crypto_v1_pbkdf2_sha256_raw(const unsigned char *password, uint64_t password_length, const unsigned char *salt, uint64_t salt_length, int64_t iterations, int64_t key_length, unsigned char *out_derived, char **out_error) {
+    if (out_derived == NULL || out_error == NULL) {
+        if (out_error != NULL) *out_error = (char *)"crypto_pbkdf2_sha256_raw received a null pointer";
+        return 0;
     }
-    *out_bytes = (YazaBytesV1){NULL, 0};
     *out_error = NULL;
     if (iterations < 1 || iterations > 1000000) {
         *out_error = (char *)"PBKDF2 iterations must be between 1 and 1000000";
@@ -3038,20 +3048,31 @@ int32_t yaza_crypto_v1_pbkdf2_sha256(const unsigned char *password, uint64_t pas
         return 0;
     }
     const unsigned char *p = (password != NULL) ? password : (const unsigned char *)"";
-    unsigned char derived[64];
 #if defined(__APPLE__) && !defined(YAZA_TEST_SOFTWARE_SHA256)
     int status = CCKeyDerivationPBKDF(kCCPBKDF2, (const char *)p, (size_t)password_length,
                                       salt, (size_t)salt_length,
                                       kCCPRFHmacAlgSHA256, (uint32_t)iterations,
-                                      derived, (size_t)key_length);
+                                      out_derived, (size_t)key_length);
     if (status != 0) {
-        yaza_rt_v1_secure_zero(derived, sizeof(derived));
+        yaza_rt_v1_secure_zero(out_derived, (size_t)key_length);
         *out_error = (char *)"operating-system PBKDF2-SHA-256 provider failed";
         return 0;
     }
 #else
-    yaza_sw_pbkdf2_sha256_raw_v1(p, password_length, salt, salt_length, iterations, key_length, derived);
+    yaza_sw_pbkdf2_sha256_raw_v1(p, password_length, salt, salt_length, iterations, key_length, out_derived);
 #endif
+    return 1;
+}
+
+int32_t yaza_crypto_v1_pbkdf2_sha256(const unsigned char *password, uint64_t password_length, const unsigned char *salt, uint64_t salt_length, int64_t iterations, int64_t key_length, YazaBytesV1 *out_bytes, char **out_error) {
+    if (out_bytes == NULL || out_error == NULL) {
+        yaza_bytes_v1_fail("crypto_pbkdf2_sha256 received a null pointer");
+    }
+    *out_bytes = (YazaBytesV1){NULL, 0};
+    unsigned char derived[64];
+    if (!yaza_crypto_v1_pbkdf2_sha256_raw(password, password_length, salt, salt_length, iterations, key_length, derived, out_error)) {
+        return 0;
+    }
     *out_bytes = yaza_bytes_v1_copy(derived, (uint64_t)key_length);
     yaza_rt_v1_secure_zero(derived, sizeof(derived));
     return 1;
