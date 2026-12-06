@@ -14,6 +14,7 @@ package yazabase
 import "C"
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -115,9 +116,15 @@ func HmacSha256Hex(key, msg string) (string, error) {
 }
 
 func JwtSignHS256(claims map[string]any, secret string) (string, error) {
+	if len(secret) == 0 {
+		return "", errors.New("jwt secret must not be empty")
+	}
 	raw, err := json.Marshal(claims)
 	if err != nil {
 		return "", err
+	}
+	if len(raw) == 0 {
+		return "", errors.New("jwt claims must not be empty")
 	}
 	var outTok *C.char
 	var outLen C.size_t
@@ -135,6 +142,9 @@ func JwtSignHS256(claims map[string]any, secret string) (string, error) {
 }
 
 func JwtVerifyHS256(token, secret string, nowSec, clockSkewSec int64) (map[string]any, error) {
+	if len(token) == 0 || len(secret) == 0 {
+		return nil, errors.New("token and secret must not be empty")
+	}
 	var outClaims *C.char
 	var outLen C.size_t
 	rc := C.yaza_core_v1_jwt_verify_hs256(
@@ -156,6 +166,9 @@ func JwtVerifyHS256(token, secret string, nowSec, clockSkewSec int64) (map[strin
 }
 
 func WebhookSignV1(timestampSec int64, payload, secret string) (string, error) {
+	if len(secret) == 0 {
+		return "", errors.New("webhook secret must not be empty")
+	}
 	var pp *C.uint8_t
 	if len(payload) > 0 {
 		pp = (*C.uint8_t)(unsafe.Pointer(unsafe.StringData(payload)))
@@ -176,6 +189,9 @@ func WebhookSignV1(timestampSec int64, payload, secret string) (string, error) {
 }
 
 func WebhookVerifyV1(header, payload, secret string, nowSec, toleranceSec int64) bool {
+	if len(header) == 0 || len(secret) == 0 {
+		return false
+	}
 	var pp *C.uint8_t
 	if len(payload) > 0 {
 		pp = (*C.uint8_t)(unsafe.Pointer(unsafe.StringData(payload)))
@@ -363,7 +379,16 @@ func HTTPMiddlewareRateLimit(limiter *RateLimiter, next http.Handler) http.Handl
 	})
 }
 
-// HTTPMiddlewareJWT enforces pinned HS256 JWT Bearer verification via YAZA C core.
+type jwtClaimsCtxKey struct{}
+
+// ClaimsFromContext retrieves verified JWT claims attached by HTTPMiddlewareJWT.
+func ClaimsFromContext(ctx context.Context) (map[string]any, bool) {
+	claims, ok := ctx.Value(jwtClaimsCtxKey{}).(map[string]any)
+	return claims, ok
+}
+
+// HTTPMiddlewareJWT enforces pinned HS256 JWT Bearer verification via YAZA C core
+// and attaches parsed claims to the request context.
 func HTTPMiddlewareJWT(secret string, skewSec int64, next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		auth := r.Header.Get("Authorization")
@@ -371,10 +396,12 @@ func HTTPMiddlewareJWT(secret string, skewSec int64, next http.Handler) http.Han
 			http.Error(w, `{"error":"unauthorized"}`, http.StatusUnauthorized)
 			return
 		}
-		if _, err := JwtVerifyHS256(strings.TrimPrefix(auth, "Bearer "), secret, 0, skewSec); err != nil {
+		claims, err := JwtVerifyHS256(strings.TrimPrefix(auth, "Bearer "), secret, 0, skewSec)
+		if err != nil {
 			http.Error(w, `{"error":"unauthorized"}`, http.StatusUnauthorized)
 			return
 		}
-		next.ServeHTTP(w, r)
+		ctx := context.WithValue(r.Context(), jwtClaimsCtxKey{}, claims)
+		next.ServeHTTP(w, r.WithContext(ctx))
 	})
 }

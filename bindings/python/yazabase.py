@@ -8,10 +8,30 @@ from __future__ import annotations
 import ctypes
 import json
 import os
+import re
 import shutil
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Sequence
 
 from yaza_core import YazaCoreError, _consume_owned_str, get_core_lib
+
+_EXPLICIT_TYPE_RE = re.compile(
+    r"^(boolean|smallint|integer|bigint|double|text|date|uuid|time|timestamp|timestamptz|null|decimal\(\d+,\d+\)):"
+)
+
+
+def _encode_param(val: Any) -> str:
+    if val is None:
+        return "null:text"
+    if isinstance(val, bool):
+        return f"boolean:{'true' if val else 'false'}"
+    if isinstance(val, int):
+        return f"integer:{val}" if -2147483648 <= val <= 2147483647 else f"bigint:{val}"
+    if isinstance(val, float):
+        return f"double:{val}"
+    s = str(val)
+    if _EXPLICIT_TYPE_RE.match(s):
+        return s
+    return f"text:{s}"
 
 
 class YazaBaseError(YazaCoreError):
@@ -51,11 +71,11 @@ class YazaBaseConnection:
                 return resolved
         return "yazabase-cli"
 
-    def execute(self, sql: str, typed_params: Optional[List[str]] = None) -> List[Dict[str, Any]]:
+    def execute(self, sql: str, params: Optional[Sequence[Any]] = None) -> List[Dict[str, Any]]:
         if not self._handle:
             raise YazaBaseError("Database connection is closed")
         sql_bytes = sql.encode("utf-8")
-        params_list = typed_params or []
+        params_list = [_encode_param(p) for p in params] if params else []
         count = len(params_list)
         param_arr = (ctypes.c_char_p * count)(*(p.encode("utf-8") for p in params_list)) if count > 0 else None
         out_p = ctypes.c_void_p()

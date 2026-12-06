@@ -9,6 +9,7 @@
 #include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <math.h>
 #include <netinet/in.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -420,26 +421,28 @@ static void yaza_core_inspect_json_object(const char *json, size_t len, YazaCore
             out->has_crit = 1;
         } else if ((klen == 3 && memcmp(kdata, "exp", 3) == 0) ||
                    (klen == 3 && memcmp(kdata, "nbf", 3) == 0)) {
-            if (vlen == 0 || vlen > 20) {
+            if (vlen == 0 || vlen > 32U) {
                 out->invalid_time_type = 1;
                 return;
             }
-            char num_buf[24];
+            char num_buf[40];
             memcpy(num_buf, v_start, vlen);
             num_buf[vlen] = '\0';
             char *parse_end = NULL;
             errno = 0;
-            long long val = strtoll(num_buf, &parse_end, 10);
-            if (errno != 0 || parse_end != num_buf + vlen) {
+            double dval = strtod(num_buf, &parse_end);
+            if (errno != 0 || parse_end != num_buf + vlen || !isfinite(dval) ||
+                dval < -9.0e15 || dval > 9.0e15) {
                 out->invalid_time_type = 1;
                 return;
             }
+            int64_t val = (int64_t)dval;
             if (memcmp(kdata, "exp", 3) == 0) {
                 out->has_exp = 1;
-                out->exp_val = (int64_t)val;
+                out->exp_val = val;
             } else {
                 out->has_nbf = 1;
-                out->nbf_val = (int64_t)val;
+                out->nbf_val = val;
             }
         }
         p = yaza_core_json_skip_ws(v_end, end);
@@ -1052,14 +1055,50 @@ static int yaza_core_json_append_escaped(YazaCoreBuf *out, const char *s, size_t
     return yaza_core_buf_append_ch(out, '"');
 }
 
+typedef struct YazaCoreCsvCols {
+    size_t *offsets;
+    size_t *lengths;
+    int *quoted;
+    size_t count;
+    size_t cap;
+} YazaCoreCsvCols;
+
+static void yaza_core_csv_cols_free(YazaCoreCsvCols *cols) {
+    if (!cols) return;
+    free(cols->offsets);
+    free(cols->lengths);
+    free(cols->quoted);
+    memset(cols, 0, sizeof(*cols));
+}
+
+static int yaza_core_csv_cols_push(YazaCoreCsvCols *cols, size_t off, size_t len, int q) {
+    if (cols->count == cols->cap) {
+        size_t next_cap = cols->cap ? cols->cap * 2U : 32U;
+        if (next_cap > 65536U) return 0;
+        size_t *no = (size_t *)realloc(cols->offsets, next_cap * sizeof(size_t));
+        if (!no) return 0;
+        cols->offsets = no;
+        size_t *nl = (size_t *)realloc(cols->lengths, next_cap * sizeof(size_t));
+        if (!nl) return 0;
+        cols->lengths = nl;
+        int *nq = (int *)realloc(cols->quoted, next_cap * sizeof(int));
+        if (!nq) return 0;
+        cols->quoted = nq;
+        cols->cap = next_cap;
+    }
+    cols->offsets[cols->count] = off;
+    cols->lengths[cols->count] = len;
+    cols->quoted[cols->count] = q;
+    cols->count++;
+    return 1;
+}
+
 static int yaza_core_parse_csv_line(const char *line, size_t len,
-                                    YazaCoreBuf *fields_flat, size_t *offsets,
-                                    size_t *lengths, int *was_quoted, size_t max_cols, size_t *out_cols) {
-    size_t col = 0;
+                                    YazaCoreBuf *fields_flat, YazaCoreCsvCols *cols) {
+    cols->count = 0;
     size_t i = 0;
     while (i <= len) {
-        if (col >= max_cols) return 0;
-        offsets[col] = fields_flat->len;
+        size_t off = fields_flat->len;
         int quoted = 0;
         if (i < len && line[i] == '"') {
             quoted = 1;
@@ -1078,45 +1117,35 @@ static int yaza_core_parse_csv_line(const char *line, size_t len,
                     i++;
                 }
             }
-            if (i < len && line[i] == ',') i++;
-            else if (i == len) {
-                lengths[col] = fields_flat->len - offsets[col];
-                was_quoted[col] = quoted;
-                col++;
-                break;
+            if (i < len && line[i] == ',') {
+                if (!yaza_core_csv_cols_push(cols, off, fields_flat->len - off, quoted)) return 0;
+                i++;
+                if (i == len) {
+                    if (!yaza_core_csv_cols_push(cols, fields_flat->len, 0, 0)) return 0;
+                    break;
+                }
+                continue;
             }
+            if (!yaza_core_csv_cols_push(cols, off, fields_flat->len - off, quoted)) return 0;
+            break;
         } else {
             while (i < len && line[i] != ',') {
                 if (!yaza_core_buf_append_ch(fields_flat, line[i])) return 0;
                 i++;
             }
             if (i < len && line[i] == ',') {
-                lengths[col] = fields_flat->len - offsets[col];
-                was_quoted[col] = quoted;
-                col++;
+                if (!yaza_core_csv_cols_push(cols, off, fields_flat->len - off, quoted)) return 0;
                 i++;
                 if (i == len) {
-                    /* Trailing empty column */
-                    if (col >= max_cols) return 0;
-                    offsets[col] = fields_flat->len;
-                    lengths[col] = 0;
-                    was_quoted[col] = 0;
-                    col++;
+                    if (!yaza_core_csv_cols_push(cols, fields_flat->len, 0, 0)) return 0;
                     break;
                 }
                 continue;
             }
-            lengths[col] = fields_flat->len - offsets[col];
-            was_quoted[col] = quoted;
-            col++;
+            if (!yaza_core_csv_cols_push(cols, off, fields_flat->len - off, quoted)) return 0;
             break;
         }
-        lengths[col] = fields_flat->len - offsets[col];
-        was_quoted[col] = quoted;
-        col++;
-        if (i == len) break;
     }
-    *out_cols = col;
     return 1;
 }
 
@@ -1131,15 +1160,16 @@ static int yaza_core_serialize_csv_rows_to_json(const char *csv, size_t csv_len,
     if (hdr_line_len > 0 && p[hdr_line_len - 1U] == '\r') hdr_line_len--;
 
     YazaCoreBuf hdr_flat = {0};
-    size_t hdr_off[256], hdr_len[256];
-    int hdr_q[256];
-    size_t ncols = 0;
-    if (hdr_line_len == 0 || !yaza_core_parse_csv_line(p, hdr_line_len, &hdr_flat, hdr_off, hdr_len, hdr_q, 256U, &ncols)) {
+    YazaCoreCsvCols hdr_cols = {0};
+    if (hdr_line_len == 0 || !yaza_core_parse_csv_line(p, hdr_line_len, &hdr_flat, &hdr_cols)) {
+        yaza_core_csv_cols_free(&hdr_cols);
         free(hdr_flat.data);
         return yaza_core_buf_append(json_out, "]}", 2U);
     }
     p = eol ? (eol + 1) : end;
 
+    YazaCoreBuf row_flat = {0};
+    YazaCoreCsvCols row_cols = {0};
     size_t row_idx = 0;
     while (p < end) {
         const char *line_start = p;
@@ -1150,55 +1180,69 @@ static int yaza_core_serialize_csv_rows_to_json(const char *csv, size_t csv_len,
         if (rlen > 0 && line_start[rlen - 1U] == '\r') rlen--;
         if (rlen == 0) continue;
 
-        YazaCoreBuf row_flat = {0};
-        size_t r_off[256], r_len[256];
-        int r_q[256];
-        size_t rcols = 0;
-        if (!yaza_core_parse_csv_line(line_start, rlen, &row_flat, r_off, r_len, r_q, 256U, &rcols)) {
-            free(row_flat.data);
-            free(hdr_flat.data);
+        row_flat.len = 0;
+        if (row_flat.data) row_flat.data[0] = '\0';
+        if (!yaza_core_parse_csv_line(line_start, rlen, &row_flat, &row_cols)) {
+            yaza_core_csv_cols_free(&row_cols); free(row_flat.data);
+            yaza_core_csv_cols_free(&hdr_cols); free(hdr_flat.data);
             return 0;
         }
 
         if (row_idx > 0 && !yaza_core_buf_append_ch(json_out, ',')) {
-            free(row_flat.data); free(hdr_flat.data); return 0;
+            yaza_core_csv_cols_free(&row_cols); free(row_flat.data);
+            yaza_core_csv_cols_free(&hdr_cols); free(hdr_flat.data);
+            return 0;
         }
         if (!yaza_core_buf_append_ch(json_out, '{')) {
-            free(row_flat.data); free(hdr_flat.data); return 0;
+            yaza_core_csv_cols_free(&row_cols); free(row_flat.data);
+            yaza_core_csv_cols_free(&hdr_cols); free(hdr_flat.data);
+            return 0;
         }
-        for (size_t c = 0; c < ncols; c++) {
+        for (size_t c = 0; c < hdr_cols.count; c++) {
             if (c > 0 && !yaza_core_buf_append_ch(json_out, ',')) {
-                free(row_flat.data); free(hdr_flat.data); return 0;
+                yaza_core_csv_cols_free(&row_cols); free(row_flat.data);
+                yaza_core_csv_cols_free(&hdr_cols); free(hdr_flat.data);
+                return 0;
             }
-            if (!yaza_core_json_append_escaped(json_out, hdr_flat.data + hdr_off[c], hdr_len[c]) ||
+            if (!yaza_core_json_append_escaped(json_out, hdr_flat.data + hdr_cols.offsets[c], hdr_cols.lengths[c]) ||
                 !yaza_core_buf_append_ch(json_out, ':')) {
-                free(row_flat.data); free(hdr_flat.data); return 0;
+                yaza_core_csv_cols_free(&row_cols); free(row_flat.data);
+                yaza_core_csv_cols_free(&hdr_cols); free(hdr_flat.data);
+                return 0;
             }
-            if (c >= rcols) {
+            if (c >= row_cols.count) {
                 if (!yaza_core_buf_append(json_out, "null", 4U)) {
-                    free(row_flat.data); free(hdr_flat.data); return 0;
+                    yaza_core_csv_cols_free(&row_cols); free(row_flat.data);
+                    yaza_core_csv_cols_free(&hdr_cols); free(hdr_flat.data);
+                    return 0;
                 }
             } else {
-                const char *val = row_flat.data + r_off[c];
-                size_t vlen = r_len[c];
-                if (!r_q[c] && vlen == 2U && val[0] == '\\' && val[1] == 'N') {
+                const char *val = row_flat.data + row_cols.offsets[c];
+                size_t vlen = row_cols.lengths[c];
+                if (!row_cols.quoted[c] && vlen == 2U && val[0] == '\\' && val[1] == 'N') {
                     if (!yaza_core_buf_append(json_out, "null", 4U)) {
-                        free(row_flat.data); free(hdr_flat.data); return 0;
+                        yaza_core_csv_cols_free(&row_cols); free(row_flat.data);
+                        yaza_core_csv_cols_free(&hdr_cols); free(hdr_flat.data);
+                        return 0;
                     }
                 } else {
                     if (!yaza_core_json_append_escaped(json_out, val, vlen)) {
-                        free(row_flat.data); free(hdr_flat.data); return 0;
+                        yaza_core_csv_cols_free(&row_cols); free(row_flat.data);
+                        yaza_core_csv_cols_free(&hdr_cols); free(hdr_flat.data);
+                        return 0;
                     }
                 }
             }
         }
         if (!yaza_core_buf_append_ch(json_out, '}')) {
-            free(row_flat.data); free(hdr_flat.data); return 0;
+            yaza_core_csv_cols_free(&row_cols); free(row_flat.data);
+            yaza_core_csv_cols_free(&hdr_cols); free(hdr_flat.data);
+            return 0;
         }
-        free(row_flat.data);
         row_idx++;
     }
-    free(hdr_flat.data);
+    yaza_core_csv_cols_free(&row_cols); free(row_flat.data);
+    yaza_core_csv_cols_free(&hdr_cols); free(hdr_flat.data);
     return yaza_core_buf_append(json_out, "]}", 2U);
 }
 

@@ -70,6 +70,23 @@ const YazaSecurity = {
   isReservedIp: (ip) => native.isReservedIp(String(ip)),
 };
 
+const EXPLICIT_YAZABASE_PARAM_RE = /^(boolean|smallint|integer|bigint|double|text|date|uuid|time|timestamp|timestamptz|null|decimal\(\d+,\d+\)):/;
+
+function encodeParam(val) {
+  if (val === null || val === undefined) return 'null:text';
+  if (typeof val === 'boolean') return `boolean:${val ? 'true' : 'false'}`;
+  if (typeof val === 'bigint') return `bigint:${val.toString()}`;
+  if (typeof val === 'number') {
+    if (Number.isInteger(val) && val >= -2147483648 && val <= 2147483647) {
+      return `integer:${val}`;
+    }
+    if (Number.isInteger(val)) return `bigint:${val}`;
+    return `double:${val}`;
+  }
+  const str = String(val);
+  return EXPLICIT_YAZABASE_PARAM_RE.test(str) ? str : `text:${str}`;
+}
+
 class YazaBaseClient {
   constructor(dirPath, dbName = 'main', cliPath = null) {
     this.dirPath = path.resolve(dirPath);
@@ -94,11 +111,11 @@ class YazaBaseClient {
     return 'yazabase-cli';
   }
 
-  query(sql, typedParams = []) {
+  query(sql, params = []) {
     if (!this._handle) {
       throw new Error('YazaBaseClient is closed.');
     }
-    const raw = native.dbQueryJson(this._handle, String(sql), typedParams.map(String));
+    const raw = native.dbQueryJson(this._handle, String(sql), params.map(encodeParam));
     const parsed = JSON.parse(raw);
     return Array.isArray(parsed.rows) ? parsed.rows : [];
   }

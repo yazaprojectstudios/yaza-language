@@ -204,6 +204,7 @@ typedef struct {
 } YazaYbSessionSlotV1;
 
 static pthread_mutex_t yaza_yb_reg_lock_v1 = PTHREAD_MUTEX_INITIALIZER;
+static pthread_once_t yaza_yb_atfork_once_v1 = PTHREAD_ONCE_INIT;
 static YazaYbSessionSlotV1 yaza_yb_slots_v1[YAZA_YB_SESSION_SLOTS_V1] = {
     {.io_lock = PTHREAD_MUTEX_INITIALIZER, .pid = -1, .to_child_fd = -1, .from_child_fd = -1},
     {.io_lock = PTHREAD_MUTEX_INITIALIZER, .pid = -1, .to_child_fd = -1, .from_child_fd = -1},
@@ -214,6 +215,31 @@ static YazaYbSessionSlotV1 yaza_yb_slots_v1[YAZA_YB_SESSION_SLOTS_V1] = {
     {.io_lock = PTHREAD_MUTEX_INITIALIZER, .pid = -1, .to_child_fd = -1, .from_child_fd = -1},
     {.io_lock = PTHREAD_MUTEX_INITIALIZER, .pid = -1, .to_child_fd = -1, .from_child_fd = -1}
 };
+
+static void yaza_yb_postfork_child_v1(void) {
+    (void)pthread_mutex_init(&yaza_yb_reg_lock_v1, NULL);
+    (void)pthread_mutex_init(&yaza_yb_cred_lock_v1, NULL);
+    for (int i = 0; i < YAZA_YB_SESSION_SLOTS_V1; i++) {
+        YazaYbSessionSlotV1 *s = &yaza_yb_slots_v1[i];
+        (void)pthread_mutex_init(&s->io_lock, NULL);
+        if (s->to_child_fd >= 0) close(s->to_child_fd);
+        if (s->from_child_fd >= 0) close(s->from_child_fd);
+        s->to_child_fd = -1;
+        s->from_child_fd = -1;
+        s->pid = -1;
+        s->used = 0;
+        free(s->binary_path); s->binary_path = NULL;
+        free(s->db_dir); s->db_dir = NULL;
+        free(s->db_name); s->db_name = NULL;
+        free(s->rx_buf); s->rx_buf = NULL;
+        s->rx_len = 0;
+        s->rx_cap = 0;
+    }
+}
+
+static void yaza_yb_register_atfork_v1(void) {
+    (void)pthread_atfork(NULL, NULL, yaza_yb_postfork_child_v1);
+}
 
 static int yaza_yb_write_all_v1(int fd, const unsigned char *buf, size_t len) {
     size_t sent = 0;
@@ -364,6 +390,7 @@ static int yaza_yb_slot_spawn_v1(YazaYbSessionSlotV1 *slot, YazaYbBufV1 *err_out
 }
 
 static YazaYbSessionSlotV1 *yaza_yb_find_or_alloc_slot_v1(const char *binary_path, const char *db_dir, const char *db_name) {
+    (void)pthread_once(&yaza_yb_atfork_once_v1, yaza_yb_register_atfork_v1);
     pthread_mutex_lock(&yaza_yb_reg_lock_v1);
     int free_idx = -1;
     for (int i = 0; i < YAZA_YB_SESSION_SLOTS_V1; i++) {

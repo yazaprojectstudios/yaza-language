@@ -48,13 +48,18 @@ if (fs.existsSync(testDir)) {
 const client = connect(testDir, 'main', path.resolve(__dirname, '../../build/yazabase-cli'));
 try {
   client.query('CREATE TABLE users (id integer primary key, name text, email text);');
-  client.query("INSERT INTO users VALUES (1, 'Alice Smith', 'alice@example.com');");
+  client.query('INSERT INTO users VALUES (?, ?, ?);', [1, 'Alice Smith', 'https://alice.example.com:8443/profile']);
   client.query("INSERT INTO users VALUES (2, 'Bob Jones', 'bob@acme.org');");
   client.query("INSERT INTO users VALUES (3, 'Charlie Brown', 'charlie@gmail.com');");
 
   const allUsers = client.query('SELECT * FROM users;');
   assert.strictEqual(allUsers.length, 3);
   assert.strictEqual(allUsers[0].name, 'Alice Smith');
+  assert.strictEqual(allUsers[0].email, 'https://alice.example.com:8443/profile');
+
+  const paramRow = client.query('SELECT * FROM users WHERE id = ?;', [1]);
+  assert.strictEqual(paramRow.length, 1);
+  assert.strictEqual(paramRow[0].name, 'Alice Smith');
 
   const likeUsers = client.query("SELECT * FROM users WHERE name LIKE 'Ali%';");
   assert.strictEqual(likeUsers.length, 1);

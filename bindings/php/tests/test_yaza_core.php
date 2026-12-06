@@ -98,9 +98,9 @@ if (is_dir($dbDir)) {
 }
 $db = YazaBase::open($dbDir, 'main', dirname(__DIR__, 3) . '/build/yazabase-cli');
 $db->query('CREATE TABLE tasks (id integer primary key, label text);');
-$db->query("INSERT INTO tasks VALUES (1, 'Laravel Native Core');");
-$rows = $db->query('SELECT * FROM tasks;');
-assertTrue(count($rows) === 1 && $rows[0]['label'] === 'Laravel Native Core', 'YazaBase query from PHP FFI works');
+$db->query('INSERT INTO tasks VALUES (?, ?);', [1, 'https://laravel.yaza:8080/tasks']);
+$rows = $db->query('SELECT * FROM tasks WHERE id = ?;', [1]);
+assertTrue(count($rows) === 1 && $rows[0]['label'] === 'https://laravel.yaza:8080/tasks', 'YazaBase auto-typed param query from PHP FFI works');
 $db->close();
 
 echo "PHP/Laravel FFI backend core tests passed successfully!\n";

@@ -46,8 +46,14 @@ func TestYazaCoreAndYazaBase(t *testing.T) {
 		t.Fatal("expected alg=none JWT rejection")
 	}
 
-	// Verify HTTP middlewares
-	okHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(200) })
+	// Verify HTTP middlewares + ClaimsFromContext
+	var seenSub any
+	okHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if c, ok := ClaimsFromContext(r.Context()); ok {
+			seenSub = c["sub"]
+		}
+		w.WriteHeader(200)
+	})
 	mwLim, _ := NewRateLimiter(1, 1, 128)
 	defer mwLim.Close()
 	mw := HTTPMiddlewareRateLimit(mwLim, HTTPMiddlewareJWT("go-secret", 5, okHandler))
@@ -57,8 +63,8 @@ func TestYazaCoreAndYazaBase(t *testing.T) {
 	req1.Header.Set("Authorization", "Bearer "+tok)
 	rec1 := httptest.NewRecorder()
 	mw.ServeHTTP(rec1, req1)
-	if rec1.Code != 200 {
-		t.Fatalf("expected 200 on first request, got %d", rec1.Code)
+	if rec1.Code != 200 || seenSub != "go-1" {
+		t.Fatalf("expected 200 with context claims on first request, got code=%d sub=%v", rec1.Code, seenSub)
 	}
 	rec2 := httptest.NewRecorder()
 	mw.ServeHTTP(rec2, req1)
@@ -90,11 +96,11 @@ func TestYazaCoreAndYazaBase(t *testing.T) {
 	if _, err := db.Query("CREATE TABLE notes (id integer primary key, body text);"); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := db.Query("INSERT INTO notes VALUES (1, 'Zero-GC Go');"); err != nil {
+	if _, err := db.Query("INSERT INTO notes VALUES (?, ?);", 1, "https://go.yaza:8080/ok"); err != nil {
 		t.Fatal(err)
 	}
-	rows, err := db.Query("SELECT * FROM notes;")
-	if err != nil || len(rows) != 1 || rows[0]["body"] != "Zero-GC Go" {
+	rows, err := db.Query("SELECT * FROM notes WHERE id = ?;", 1)
+	if err != nil || len(rows) != 1 || rows[0]["body"] != "https://go.yaza:8080/ok" {
 		t.Fatalf("unexpected rows: %+v err=%v", rows, err)
 	}
 }

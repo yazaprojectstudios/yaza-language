@@ -27,9 +27,11 @@ export const YazaSecurity: {
   isReservedIp(ip: string): boolean;
 };
 
+export type YazaParam = string | number | bigint | boolean | null | undefined;
+
 export class YazaBaseClient {
   constructor(dirPath: string, dbName?: string, cliPath?: string | null);
-  query(sql: string, typedParams?: string[]): Array<Record<string, string | null>>;
+  query(sql: string, params?: YazaParam[]): Array<Record<string, string | null>>;
   close(): void;
 }
 

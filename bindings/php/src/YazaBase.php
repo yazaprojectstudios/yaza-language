@@ -32,24 +32,50 @@ final class YazaBase
         return new self($ffi, $handle);
     }
 
+    private const EXPLICIT_TYPE_REGEX = '/^(boolean|smallint|integer|bigint|double|text|date|uuid|time|timestamp|timestamptz|null|decimal\(\d+,\d+\)):/';
+
+    public static function encodeParam(mixed $val): string
+    {
+        if ($val === null) {
+            return 'null:text';
+        }
+        if (is_bool($val)) {
+            return 'boolean:' . ($val ? 'true' : 'false');
+        }
+        if (is_int($val)) {
+            return ($val >= -2147483648 && $val <= 2147483647)
+                ? 'integer:' . $val
+                : 'bigint:' . $val;
+        }
+        if (is_float($val)) {
+            return 'double:' . $val;
+        }
+        $str = (string)$val;
+        if (preg_match(self::EXPLICIT_TYPE_REGEX, $str) === 1) {
+            return $str;
+        }
+        return 'text:' . $str;
+    }
+
     /**
-     * Execute SQL with optional typed bind parameters (e.g. ["text:Alice", "bigint:42"]).
+     * Execute SQL with native PHP parameters or explicit typed bind parameters
+     * (e.g. [42, "Alice"] or ["bigint:42", "text:Alice"]).
      *
-     * @param list<string> $typedParams
+     * @param list<mixed> $params
      * @return list<array<string, string|null>>
      */
-    public function query(string $sql, array $typedParams = []): array
+    public function query(string $sql, array $params = []): array
     {
         if ($this->handle === null) {
             throw new RuntimeException('YazaBase handle is closed.');
         }
-        $count = count($typedParams);
+        $count = count($params);
         $paramArr = null;
         $cStrings = [];
         if ($count > 0) {
             $paramArr = $this->ffi->new('char *[' . $count . ']');
-            foreach (array_values($typedParams) as $i => $val) {
-                $s = (string)$val;
+            foreach (array_values($params) as $i => $val) {
+                $s = self::encodeParam($val);
                 $buf = $this->ffi->new('char[' . (strlen($s) + 1) . ']', false);
                 if (strlen($s) > 0) {
                     FFI::memcpy($buf, $s, strlen($s));

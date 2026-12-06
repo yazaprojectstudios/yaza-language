@@ -62,10 +62,10 @@ def test_core_primitives():
         shutil.rmtree(db_dir)
     with connect(db_dir, "main") as db:
         db.execute("CREATE TABLE items (id integer primary key, title text);")
-        db.execute("INSERT INTO items VALUES (1, 'FastAPI Native');")
-        rows = db.execute("SELECT * FROM items;")
+        db.execute("INSERT INTO items VALUES (?, ?);", [1, "https://fastapi.yaza:9000/ok"])
+        rows = db.execute("SELECT * FROM items WHERE id = ?;", [1])
         assert len(rows) == 1
-        assert rows[0]["title"] == "FastAPI Native"
+        assert rows[0]["title"] == "https://fastapi.yaza:9000/ok"
 
     print(f"Python yaza_core tests passed! (core={YazaSecurity.version()}, argon2={YazaSecurity.has_argon2()})")
 

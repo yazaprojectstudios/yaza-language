@@ -21,10 +21,26 @@ cat > "$TMP_DIR/c_core_test.c" << 'EOF'
 #include "yaza_core_v1.h"
 
 #include <assert.h>
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/wait.h>
 #include <time.h>
+#include <unistd.h>
+
+static void *mt_worker(void *arg) {
+    int64_t lim = *(int64_t *)arg;
+    YazaCoreRateLimitDecisionV1 dec;
+    for (int i = 0; i < 2500; i++) {
+        char k[32];
+        snprintf(k, sizeof(k), "k:%d", i & 63);
+        assert(yaza_core_v1_limiter_allow(lim, k, strlen(k), 1, &dec) != YAZA_CORE_ERR_INVALID_ARG);
+        char hex[65];
+        assert(yaza_core_v1_hmac_sha256_hex((const uint8_t *)"s", 1, (const uint8_t *)k, strlen(k), hex) == YAZA_CORE_OK);
+    }
+    return NULL;
+}
 
 int main(int argc, char **argv) {
     assert(yaza_core_v1_abi_version() == 1U);
@@ -66,6 +82,14 @@ int main(int argc, char **argv) {
     assert(yaza_core_v1_jwt_verify_hs256(tok, tlen, (const uint8_t *)"sec", 3, now - 100, 0, &dec_claims, &dlen) == YAZA_CORE_ERR_SECURITY);
     const char *alg_none = "eyJhbGciOiJub25lIiwidHlwIjoiSldUIn0.eyJzdWIiOiJhZG1pbiJ9.sig";
     assert(yaza_core_v1_jwt_verify_hs256(alg_none, strlen(alg_none), (const uint8_t *)"sec", 3, now, 0, &dec_claims, &dlen) == YAZA_CORE_ERR_SECURITY);
+    yaza_core_v1_free(tok);
+
+    // 4b. Float NumericDate JWT claims (RFC 7519 Python/JS interop)
+    const char *float_claims = "{\"sub\":\"u-float\",\"exp\":1800000060.5,\"nbf\":1799999990.25}";
+    assert(yaza_core_v1_jwt_sign_hs256(float_claims, strlen(float_claims), (const uint8_t *)"sec", 3, &tok, &tlen) == YAZA_CORE_OK);
+    assert(yaza_core_v1_jwt_verify_hs256(tok, tlen, (const uint8_t *)"sec", 3, now, 0, &dec_claims, &dlen) == YAZA_CORE_OK);
+    assert(strstr(dec_claims, "\"sub\":\"u-float\"") != NULL);
+    yaza_core_v1_free(dec_claims);
     yaza_core_v1_free(tok);
 
     // 5. Webhooks anti-replay
@@ -133,8 +157,36 @@ int main(int argc, char **argv) {
         }
         assert(strstr(j, "' OR 1=1 --") != NULL);
         yaza_core_v1_free(j);
+
+        // 8b. Pre-fork isolation check (child fork resets inherited pipe FDs cleanly)
+        pid_t pid = fork();
+        if (pid == 0) {
+            YazaCoreDbV1 *cdb = yaza_core_v1_db_open(argv[1], argv[2], "san_db_child");
+            assert(cdb != NULL);
+            char *cj = NULL; size_t cjl = 0;
+            const char *cq1 = "CREATE TABLE ctab (id integer primary key, v text);";
+            assert(yaza_core_v1_db_query_json(cdb, cq1, strlen(cq1), NULL, 0, &cj, &cjl) == YAZA_CORE_OK);
+            yaza_core_v1_free(cj);
+            assert(yaza_core_v1_db_close(cdb) == YAZA_CORE_OK);
+            _exit(0);
+        }
+        assert(pid > 0);
+        int st = 0;
+        assert(waitpid(pid, &st, 0) == pid && WIFEXITED(st) && WEXITSTATUS(st) == 0);
+        // Parent's pipe must remain completely healthy after child exited!
+        assert(yaza_core_v1_db_query_json(db, q3, strlen(q3), p3, 1, &j, &jl) == YAZA_CORE_OK);
+        assert(strstr(j, "' OR 1=1 --") != NULL);
+        yaza_core_v1_free(j);
         assert(yaza_core_v1_db_close(db) == YAZA_CORE_OK);
     }
+
+    // 8c. 8-thread concurrent limiter + crypto contention check
+    int64_t mt_lim = yaza_core_v1_limiter_create(1000000, 1000000, 2048);
+    assert(mt_lim > 0);
+    pthread_t threads[8];
+    for (int i = 0; i < 8; i++) assert(pthread_create(&threads[i], NULL, mt_worker, &mt_lim) == 0);
+    for (int i = 0; i < 8; i++) assert(pthread_join(threads[i], NULL) == 0);
+    assert(yaza_core_v1_limiter_destroy(mt_lim) == YAZA_CORE_OK);
 
     // 9. Compiled .yz --shared modules (numeric & request)
     if (argc >= 5) {

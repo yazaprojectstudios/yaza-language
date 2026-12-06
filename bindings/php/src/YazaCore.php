@@ -71,6 +71,15 @@ CDEF;
         if (self::$ffi !== null) {
             return self::$ffi;
         }
+        if ($libraryPath === null) {
+            try {
+                self::$ffi = FFI::scope('yaza_core');
+                self::$loadedPath = 'preloaded:yaza_core';
+                return self::$ffi;
+            } catch (\FFI\Exception $e) {
+                // Fall back to runtime FFI::cdef when ffi.enable=true (CLI or enabled INI).
+            }
+        }
         $resolved = self::resolveLibraryPath($libraryPath);
         self::$ffi = FFI::cdef(self::CDEF, $resolved);
         self::$loadedPath = $resolved;

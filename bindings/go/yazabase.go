@@ -13,8 +13,45 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
+	"strconv"
 	"unsafe"
 )
+
+var explicitTypeRe = regexp.MustCompile(`^(boolean|smallint|integer|bigint|double|text|date|uuid|time|timestamp|timestamptz|null|decimal\(\d+,\d+\)):`)
+
+func encodeParam(v any) string {
+	switch val := v.(type) {
+	case nil:
+		return "null:text"
+	case bool:
+		if val {
+			return "boolean:true"
+		}
+		return "boolean:false"
+	case int:
+		if val >= -2147483648 && val <= 2147483647 {
+			return "integer:" + strconv.Itoa(val)
+		}
+		return "bigint:" + strconv.Itoa(val)
+	case int32:
+		return "integer:" + strconv.FormatInt(int64(val), 10)
+	case int64:
+		if val >= -2147483648 && val <= 2147483647 {
+			return "integer:" + strconv.FormatInt(val, 10)
+		}
+		return "bigint:" + strconv.FormatInt(val, 10)
+	case float64:
+		return "double:" + strconv.FormatFloat(val, 'g', -1, 64)
+	case string:
+		if explicitTypeRe.MatchString(val) {
+			return val
+		}
+		return "text:" + val
+	default:
+		return fmt.Sprintf("text:%v", val)
+	}
+}
 
 type DB struct {
 	handle *C.YazaCoreDbV1
@@ -64,16 +101,21 @@ func Open(dirPath, dbName string, optionalCliBin ...string) (*DB, error) {
 }
 
 // Query executes SQL against the persistent YazaBase session and returns decoded row maps.
-func (db *DB) Query(sql string, typedParams ...string) ([]map[string]interface{}, error) {
+// Native Go parameters (int, int64, float64, bool, nil, string) are auto-boxed cleanly,
+// while explicit typed strings ("bigint:42", "text:foo") are preserved verbatim.
+func (db *DB) Query(sql string, params ...any) ([]map[string]interface{}, error) {
 	if db == nil || db.handle == nil {
 		return nil, errors.New("database handle is closed")
 	}
+	if len(sql) == 0 {
+		return nil, errors.New("sql query must not be empty")
+	}
 	var ptrs **C.char
 	var cParams []*C.char
-	if len(typedParams) > 0 {
-		cParams = make([]*C.char, len(typedParams))
-		for i, p := range typedParams {
-			cParams[i] = C.CString(p)
+	if len(params) > 0 {
+		cParams = make([]*C.char, len(params))
+		for i, p := range params {
+			cParams[i] = C.CString(encodeParam(p))
 		}
 		defer func() {
 			for _, p := range cParams {
@@ -88,7 +130,7 @@ func (db *DB) Query(sql string, typedParams ...string) ([]map[string]interface{}
 	rc := C.yaza_core_v1_db_query_json(
 		db.handle,
 		(*C.char)(unsafe.Pointer(unsafe.StringData(sql))), C.size_t(len(sql)),
-		ptrs, C.size_t(len(typedParams)),
+		ptrs, C.size_t(len(params)),
 		&outJSON, &outLen,
 	)
 	if rc != C.YAZA_CORE_OK || outJSON == nil {
