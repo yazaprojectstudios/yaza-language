@@ -317,7 +317,8 @@ static void yaza_yb_slot_close_child_v1(YazaYbSessionSlotV1 *slot, int send_quit
     slot->rx_len = 0;
 }
 
-static int yaza_yb_slot_spawn_v1(YazaYbSessionSlotV1 *slot, YazaYbBufV1 *err_out) {
+static int yaza_yb_slot_spawn_once_v1(YazaYbSessionSlotV1 *slot, int use_auto_init, int *saw_protocol_err_out, YazaYbBufV1 *err_out) {
+    if (saw_protocol_err_out) *saw_protocol_err_out = 0;
     int in_fds[2] = {-1, -1};
     int out_fds[2] = {-1, -1};
     if (pipe(in_fds) != 0) {
@@ -351,7 +352,7 @@ static int yaza_yb_slot_spawn_v1(YazaYbSessionSlotV1 *slot, YazaYbBufV1 *err_out
         (char *)"session",
         slot->db_dir,
         slot->db_name,
-        (char *)"--auto-init",
+        use_auto_init ? (char *)"--auto-init" : NULL,
         NULL
     };
     pid_t child = -1;
@@ -378,14 +379,32 @@ static int yaza_yb_slot_spawn_v1(YazaYbSessionSlotV1 *slot, YazaYbBufV1 *err_out
         return 1;
     }
     if (r == 1 && line.len >= 4 && memcmp(line.data, "ERR|", 4) == 0) {
+        if (saw_protocol_err_out) *saw_protocol_err_out = 1;
         if (!yaza_yb_b64_decode_append_v1(err_out, (const char *)(line.data + 4), line.len - 4U)) {
             (void)yaza_yb_buf_append_v1(err_out, "yazabase session initialization failed", 38);
         }
-    } else {
-        (void)yaza_yb_buf_append_v1(err_out, "yazabase session did not send ready banner", 42);
     }
     free(line.data);
     yaza_yb_slot_close_child_v1(slot, 0);
+    return 0;
+}
+
+static int yaza_yb_slot_spawn_v1(YazaYbSessionSlotV1 *slot, YazaYbBufV1 *err_out) {
+    int saw_protocol_err = 0;
+    if (yaza_yb_slot_spawn_once_v1(slot, 1, &saw_protocol_err, err_out)) {
+        return 1;
+    }
+    if (!saw_protocol_err && err_out->len == 0) {
+        /* Fallback without --auto-init for older standalone yazabase binaries. */
+        if (yaza_yb_slot_spawn_once_v1(slot, 0, &saw_protocol_err, err_out)) {
+            return 1;
+        }
+        if (err_out->len == 0) {
+            (void)yaza_yb_buf_append_v1(err_out, "yazabase session did not send ready banner (", 44);
+            (void)yaza_yb_buf_append_v1(err_out, slot->binary_path, strlen(slot->binary_path));
+            (void)yaza_yb_buf_append_v1(err_out, ")", 1);
+        }
+    }
     return 0;
 }
 
