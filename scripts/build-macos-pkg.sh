@@ -59,9 +59,11 @@ install -d "$PAYLOAD/usr/local/bin" \
     "$PAYLOAD/usr/local/share/yaza/templates"
 
 install -m 755 "$PROJECT_ROOT/build/yaza-llvm" "$PAYLOAD/usr/local/bin/yaza"
+ln -sf yaza "$PAYLOAD/usr/local/bin/yaza-llvm"
 
 if [ -f "$PROJECT_ROOT/build/yazabase-cli" ]; then
     install -m 755 "$PROJECT_ROOT/build/yazabase-cli" "$PAYLOAD/usr/local/bin/yazabase"
+    ln -sf yazabase "$PAYLOAD/usr/local/bin/yazabase-cli"
 fi
 
 if [ -f "$PROJECT_ROOT/runtime/include/yazabase.h" ]; then
