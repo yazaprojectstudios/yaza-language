@@ -585,6 +585,122 @@ fn core_yir_builtin_call(name: Text) -> Boolean:
 fn core_yir_arena_metric_builtin(name: Text) -> Boolean:
     return name == "arena_used" or name == "arena_storage_used" or name == "arena_reserved" or name == "arena_peak_used" or name == "arena_peak_storage_used" or name == "arena_peak_reserved" or name == "arena_allocation_count" or name == "arena_generation" or name == "arena_live_scopes"
 
+fn core_yir_has_named_args(expression: HirExpr) -> Boolean:
+    var index: Number = 0
+    while index < list_count(expression.children):
+        if list_get(expression.children, index).kind == "named_arg":
+            return true
+        set index = index + 1
+    return false
+
+fn core_yir_validate_named_shape_args(expression: HirExpr, shape: HirShape) -> TextList:
+    let field_count: Number = list_count(shape.fields)
+    let field_to_arg: TextList = text_list()
+    var f_init: Number = 0
+    while f_init < field_count:
+        list_push(field_to_arg, "-1")
+        set f_init = f_init + 1
+    var arg_index: Number = 0
+    while arg_index < list_count(expression.children):
+        let arg: HirExpr = list_get(expression.children, arg_index)
+        if arg.kind != "named_arg" or list_count(arg.children) != 1:
+            fail("YIR type check: invalid named argument in constructor '" + shape.name + "'" + core_yir_expression_location(arg))
+        let field_name: Text = arg.value
+        var found_field: Number = -1
+        var field_index: Number = 0
+        while field_index < field_count:
+            if list_get(shape.fields, field_index).name == field_name:
+                set found_field = field_index
+                set field_index = field_count
+            else:
+                set field_index = field_index + 1
+        if found_field < 0:
+            fail("YIR type check: unknown field '" + field_name + "' in constructor '" + shape.name + "'" + core_yir_expression_location(arg))
+        if list_get(field_to_arg, found_field) != "-1":
+            fail("YIR type check: duplicate field '" + field_name + "' in constructor '" + shape.name + "'" + core_yir_expression_location(arg))
+        list_set(field_to_arg, found_field, number_text(arg_index))
+        set arg_index = arg_index + 1
+    let missing: TextList = text_list()
+    var check_index: Number = 0
+    while check_index < field_count:
+        if list_get(field_to_arg, check_index) == "-1":
+            list_push(missing, list_get(shape.fields, check_index).name)
+        set check_index = check_index + 1
+    if list_count(missing) > 0:
+        fail("YIR type check: constructor '" + shape.name + "' is missing required field(s): " + text_join(missing, ", ") + core_yir_expression_location(expression))
+    return field_to_arg
+
+fn core_yir_resolve_named_shape_args(expression: HirExpr, shape: HirShape, names: TextList, slots: TextList, types: TextList, active_count: Number, functions: List[HirFunction], shapes: List[HirShape], variants: List[HirVariant]) -> List[YirExpr]:
+    let field_to_arg: TextList = core_yir_validate_named_shape_args(expression, shape)
+    let children: List[YirExpr] = List[YirExpr]()
+    var field_index: Number = 0
+    while field_index < list_count(shape.fields):
+        let arg_index: Number = number_parse(list_get(field_to_arg, field_index))
+        let named_arg: HirExpr = list_get(expression.children, arg_index)
+        let value_expr: HirExpr = list_get(named_arg.children, 0)
+        let field: HirField = list_get(shape.fields, field_index)
+        list_push(children, core_yir_lower_expr_expected(value_expr, names, slots, types, active_count, functions, shapes, variants, field.value_type))
+        set field_index = field_index + 1
+    return children
+
+fn core_yir_hoist_named_shapes_expr(expression: HirExpr, shapes: List[HirShape], pre_statements: List[HirStatement], serial: TextList) -> HirExpr:
+    var result: HirExpr = expression
+    var child_index: Number = 0
+    while child_index < list_count(result.children):
+        let child: HirExpr = list_get(result.children, child_index)
+        if child.kind == "named_arg" and list_count(child.children) == 1:
+            var updated_child: HirExpr = child
+            let inner: HirExpr = core_yir_hoist_named_shapes_expr(list_get(child.children, 0), shapes, pre_statements, serial)
+            let inner_list: List[HirExpr] = List[HirExpr]()
+            list_push(inner_list, inner)
+            set updated_child.children = inner_list
+            list_set(result.children, child_index, updated_child)
+        else:
+            list_set(result.children, child_index, core_yir_hoist_named_shapes_expr(child, shapes, pre_statements, serial))
+        set child_index = child_index + 1
+    if result.kind == "call" and core_yir_has_named_args(result):
+        let shape_index: Number = core_yir_find_shape(shapes, result.value)
+        if shape_index < 0:
+            fail("YIR type check: named arguments are only supported for shape constructors" + core_yir_expression_location(result))
+        let shape: HirShape = list_get(shapes, shape_index)
+        let field_to_arg: TextList = core_yir_validate_named_shape_args(result, shape)
+        let field_count: Number = list_count(shape.fields)
+        let arg_to_field: TextList = text_list()
+        let temp_names: TextList = text_list()
+        var init_i: Number = 0
+        while init_i < field_count:
+            list_push(arg_to_field, "-1")
+            list_push(temp_names, "")
+            set init_i = init_i + 1
+        var f_i: Number = 0
+        while f_i < field_count:
+            let a_i: Number = number_parse(list_get(field_to_arg, f_i))
+            list_set(arg_to_field, a_i, number_text(f_i))
+            set f_i = f_i + 1
+        var arg_i: Number = 0
+        while arg_i < list_count(result.children):
+            let named_arg: HirExpr = list_get(result.children, arg_i)
+            let target_field_index: Number = number_parse(list_get(arg_to_field, arg_i))
+            let target_field: HirField = list_get(shape.fields, target_field_index)
+            let temp_id: Number = number_parse(list_get(serial, 0))
+            list_set(serial, 0, number_text(temp_id + 1))
+            let temp_name: Text = "__yaza_named_" + number_text(temp_id)
+            var temp_stmt: HirStatement = core_statement("let", temp_name, target_field.value_type, list_get(named_arg.children, 0), named_arg.source_line)
+            set temp_stmt.source_column = named_arg.source_column
+            set temp_stmt.source_end_column = named_arg.source_end_column
+            set temp_stmt.source_file = named_arg.source_file
+            list_push(pre_statements, temp_stmt)
+            list_set(temp_names, target_field_index, temp_name)
+            set arg_i = arg_i + 1
+        let positional_args: List[HirExpr] = List[HirExpr]()
+        var p_i: Number = 0
+        while p_i < field_count:
+            var var_expr: HirExpr = HirExpr("variable", list_get(temp_names, p_i), List[HirExpr](), result.source_line, result.source_column, result.source_end_column, result.source_file)
+            list_push(positional_args, var_expr)
+            set p_i = p_i + 1
+        set result.children = positional_args
+    return result
+
 fn core_yir_lower_special_call(expression: HirExpr, names: TextList, slots: TextList, types: TextList, active_count: Number, functions: List[HirFunction], shapes: List[HirShape], variants: List[HirVariant]) -> YirExpr:
     let empty: List[YirExpr] = List[YirExpr]()
     if expression.kind != "call": return core_yir_expr("not_special", "", "", empty, expression.source_line)
@@ -593,6 +709,12 @@ fn core_yir_lower_special_call(expression: HirExpr, names: TextList, slots: Text
     if expression.value == "list_try_get_result": fail("YIR type check: list_try_get_result requires an explicit Result[Option[T],Text] type context" + core_yir_expression_location(expression))
     if expression.value == "text_try_interpolate": fail("YIR type check: text_try_interpolate requires a Result[Text,Text] type context" + core_yir_expression_location(expression))
     let shape_index: Number = core_yir_find_shape(shapes, expression.value)
+    if core_yir_has_named_args(expression):
+        if shape_index < 0:
+            fail("YIR type check: named arguments are only supported for shape constructors" + core_yir_expression_location(expression))
+        let shape: HirShape = list_get(shapes, shape_index)
+        let children: List[YirExpr] = core_yir_resolve_named_shape_args(expression, shape, names, slots, types, active_count, functions, shapes, variants)
+        return core_yir_expr("shape_create", shape.name, shape.name, children, expression.source_line)
     if shape_index >= 0:
         let shape: HirShape = list_get(shapes, shape_index)
         if list_count(expression.children) != list_count(shape.fields): fail("YIR type check: constructor '" + shape.name + "' expects " + number_text(list_count(shape.fields)) + " fields" + core_yir_expression_location(expression))
@@ -862,6 +984,13 @@ fn core_yir_lower_expr_inner(expression: HirExpr, names: TextList, slots: TextLi
                         fail("YIR type check: Float64 remainder is not defined" + core_yir_source_location(expression.source_file, expression.source_line, expression.source_column, expression.source_end_column))
         return core_yir_expr("binary", operator, result_type, children, expression.source_line)
     if expression.kind == "call":
+        if core_yir_has_named_args(expression):
+            let named_shape_index: Number = core_yir_find_shape(shapes, expression.value)
+            if named_shape_index < 0:
+                fail("YIR type check: named arguments are only supported for shape constructors" + core_yir_expression_location(expression))
+            let named_shape: HirShape = list_get(shapes, named_shape_index)
+            let named_children: List[YirExpr] = core_yir_resolve_named_shape_args(expression, named_shape, names, slots, types, active_count, functions, shapes, variants)
+            return core_yir_expr("shape_create", named_shape.name, named_shape.name, named_children, expression.source_line)
         var argument_index: Number = 0
         while argument_index < list_count(expression.children):
             list_push(children, core_yir_lower_expr(list_get(expression.children, argument_index), names, slots, types, active_count, functions, shapes, variants))
@@ -1872,7 +2001,15 @@ fn core_yir_lower_block(source: List[HirStatement], names: TextList, slots: Text
     let result: List[YirStatement] = List[YirStatement]()
     var index: Number = 0
     while index < list_count(source):
-        let lowered: YirStatement = core_yir_lower_stmt(list_get(source, index), names, slots, types, mutable_values, active_count, slot_serial, functions, shapes, variants, return_type, loop_depth)
+        var stmt_to_lower: HirStatement = list_get(source, index)
+        if stmt_to_lower.kind == "let" or stmt_to_lower.kind == "var" or stmt_to_lower.kind == "set" or stmt_to_lower.kind == "return" or stmt_to_lower.kind == "expr" or stmt_to_lower.kind == "match" or stmt_to_lower.kind == "assert":
+            let pre_statements: List[HirStatement] = List[HirStatement]()
+            set stmt_to_lower.expression = core_yir_hoist_named_shapes_expr(stmt_to_lower.expression, shapes, pre_statements, slot_serial)
+            var pre_idx: Number = 0
+            while pre_idx < list_count(pre_statements):
+                list_push(result, core_yir_lower_stmt(list_get(pre_statements, pre_idx), names, slots, types, mutable_values, active_count, slot_serial, functions, shapes, variants, return_type, loop_depth))
+                set pre_idx = pre_idx + 1
+        let lowered: YirStatement = core_yir_lower_stmt(stmt_to_lower, names, slots, types, mutable_values, active_count, slot_serial, functions, shapes, variants, return_type, loop_depth)
         list_push(result, lowered)
         if lowered.kind == "let" and core_yir_list_view_element_type(lowered.value_type) != "":
             let cleanup_serial: Number = number_parse(list_get(slot_serial, 0))
