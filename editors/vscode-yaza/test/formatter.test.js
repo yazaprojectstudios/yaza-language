@@ -50,4 +50,33 @@ assert.strictEqual(formatYaza(quotedComment), quotedComment);
 const crlf = "start:\r\n  say \"ready\"\r\n";
 assert.strictEqual(formatYaza(crlf, { eol: "\r\n" }), "start:\r\n    say \"ready\"\r\n");
 
-process.stdout.write("YAZA formatter: indentation, match arms, comments, CRLF, and idempotence passed.\n");
+const longNamedConstructor = "fn update_item(item: OrderItem) -> OrderItem:\n    let updated: OrderItem = OrderItem(id = item.id, order_id = item.order_id, product_id = item.product_id, name = item.name, theme = item.theme, price = item.price, qty = item.qty, reviewed = 1)\n    return updated\n";
+const expectedWrappedConstructor = [
+  "fn update_item(item: OrderItem) -> OrderItem:",
+  "    let updated: OrderItem = OrderItem(",
+  "        id = item.id,",
+  "        order_id = item.order_id,",
+  "        product_id = item.product_id,",
+  "        name = item.name,",
+  "        theme = item.theme,",
+  "        price = item.price,",
+  "        qty = item.qty,",
+  "        reviewed = 1",
+  "    )",
+  "    return updated",
+  ""
+].join("\n");
+assert.strictEqual(formatYaza(longNamedConstructor), expectedWrappedConstructor);
+assert.strictEqual(formatYaza(expectedWrappedConstructor), expectedWrappedConstructor);
+
+const operatorAndCommaSpacing = "fn calc(a: Number,b: Number)->Number:\n    let x: Number=a==b # keep x=1,a,b in comment\n    let s: Text=\"x=1,a,b\"\n    return sum_pair(a,b)\n";
+const expectedSpacing = [
+  "fn calc(a: Number, b: Number) -> Number:",
+  "    let x: Number = a == b # keep x=1,a,b in comment",
+  "    let s: Text = \"x=1,a,b\"",
+  "    return sum_pair(a, b)",
+  ""
+].join("\n");
+assert.strictEqual(formatYaza(operatorAndCommaSpacing), expectedSpacing);
+
+process.stdout.write("YAZA formatter: indentation, match arms, comments, CRLF, wrapping, spacing, and idempotence passed.\n");
