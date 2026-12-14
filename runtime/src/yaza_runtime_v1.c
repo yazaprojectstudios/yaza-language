@@ -9289,6 +9289,75 @@ void *yaza_rt_v1_task_ctx_alloc(uint64_t size) {
     return mem;
 }
 
+YazaTextV1 *yaza_rt_v1_text_clone_current(const YazaTextV1 *source) {
+    if (source == NULL) return NULL;
+    yaza_text_v1_require(source, "spawned task result Text copy");
+    YazaTextV1 *copy = yaza_text_v1_copy_to_arena(yaza_arena_v1_current(), source->data, source->length);
+    if (copy == NULL) {
+        yaza_rt_v1_fail("arena limit or allocation failure copying a task result Text");
+    }
+    return copy;
+}
+
+typedef struct YazaRtV1BytesSlot {
+    unsigned char *data;
+    uint64_t length;
+} YazaRtV1BytesSlot;
+
+void yaza_rt_v1_bytes_clone_current(const void *source, void *destination) {
+    if (source == NULL || destination == NULL) return;
+    const YazaRtV1BytesSlot *from = (const YazaRtV1BytesSlot *)source;
+    YazaRtV1BytesSlot *to = (YazaRtV1BytesSlot *)destination;
+    if (from->length == 0 || from->data == NULL) {
+        to->data = NULL;
+        to->length = 0;
+        return;
+    }
+    unsigned char *copy = (unsigned char *)yaza_arena_v1_alloc(yaza_arena_v1_current(), from->length);
+    if (copy == NULL) {
+        yaza_rt_v1_fail("arena limit or allocation failure copying a task result Bytes");
+    }
+    memcpy(copy, from->data, (size_t)from->length);
+    to->data = copy;
+    to->length = from->length;
+}
+
+void *yaza_rt_v1_value_alloc_current(uint64_t size) {
+    void *memory = yaza_arena_v1_alloc(yaza_arena_v1_current(), size == 0 ? 1 : size);
+    if (memory == NULL) {
+        yaza_rt_v1_fail("arena limit or allocation failure copying a task result value");
+    }
+    return memory;
+}
+
+void yaza_rt_v1_list_clone_current(void *destination_slot, void *source_list, int32_t (*element_copy)(void *, const void *)) {
+    if (destination_slot == NULL) return;
+    YazaListV1 *source = (YazaListV1 *)source_list;
+    void *copy = NULL;
+    if (source != NULL) {
+        if (source->collection_type == NULL || source->element_size == 0 || element_copy == NULL) {
+            yaza_rt_v1_fail("invalid List descriptor in task result copy");
+        }
+        YazaListV1 *destination = yaza_list_v1_alloc_typed_in_arena(yaza_arena_v1_current(), source->collection_type, source->element_size, 0, source->length);
+        if (destination == NULL) {
+            yaza_rt_v1_fail("arena limit or allocation failure copying a task result List");
+        }
+        uint64_t index = 0;
+        while (index < source->length) {
+            unsigned char *from = source->items + index * source->element_size;
+            unsigned char *to = destination->items + index * destination->element_size;
+            memcpy(to, from, (size_t)destination->element_size);
+            if (!element_copy(to, from)) {
+                yaza_rt_v1_fail("unsupported element type in task result List copy");
+            }
+            index += 1;
+        }
+        destination->length = source->length;
+        copy = destination;
+    }
+    memcpy(destination_slot, &copy, sizeof(copy));
+}
+
 static void *yaza_rt_v1_task_worker_entry(void *opaque) {
     struct YazaTaskV1 *task = (struct YazaTaskV1 *)opaque;
     YazaArenaV1 *task_arena = yaza_arena_v1_create(yaza_rt_v1_config.process_limit_bytes);
@@ -9415,6 +9484,63 @@ void yaza_rt_v1_task_await(YazaTaskV1 *task, void *out_result, uint64_t result_s
     pthread_mutex_unlock(&task->join_mutex);
 
     if (reclaim_now) {
+        pthread_mutex_lock(&yaza_rt_v1_async_registry_lock);
+        struct YazaTaskV1 **link = &yaza_rt_v1_task_registry_head;
+        int unlinked = 0;
+        while (*link != NULL) {
+            if (*link == task) {
+                *link = task->registry_next;
+                unlinked = 1;
+                break;
+            }
+            link = &(*link)->registry_next;
+        }
+        pthread_mutex_unlock(&yaza_rt_v1_async_registry_lock);
+        if (unlinked) {
+            free(task->result_buffer);
+            (void)pthread_mutex_destroy(&task->join_mutex);
+            free(task);
+        }
+    }
+}
+
+void yaza_rt_v1_task_await_copy(YazaTaskV1 *task, void *out_result, uint64_t result_size, int32_t (*copy_fn)(void *, const void *)) {
+    if (task == NULL) {
+        yaza_rt_v1_fail("await called on null task handle");
+        return;
+    }
+    pthread_mutex_lock(&task->join_mutex);
+    if (task->started && !task->joined) {
+        const int status = pthread_join(task->thread, NULL);
+        if (status != 0) {
+            pthread_mutex_unlock(&task->join_mutex);
+            yaza_rt_v1_fail("await failed joining worker thread");
+            return;
+        }
+        task->joined = 1;
+        if (task->context != NULL) {
+            free(task->context);
+            task->context = NULL;
+        }
+    }
+    if (result_size > 0 && out_result != NULL && task->result_buffer != NULL) {
+        const uint64_t copy_bytes = result_size < task->result_size ? result_size : task->result_size;
+        memcpy(out_result, task->result_buffer, (size_t)copy_bytes);
+    }
+    /* The copy runs in the awaiting arena, so the task arena can be destroyed at once. */
+    const int copied = copy_fn != NULL && out_result != NULL && task->result_buffer != NULL && copy_fn(out_result, task->result_buffer);
+    int reclaimed = 0;
+    if (copied) {
+        if (task->task_arena != NULL) {
+            if (yaza_arena_v1_destroy(task->task_arena)) {
+                task->task_arena = NULL;
+            }
+        }
+        reclaimed = task->task_arena == NULL;
+    }
+    pthread_mutex_unlock(&task->join_mutex);
+
+    if (reclaimed) {
         pthread_mutex_lock(&yaza_rt_v1_async_registry_lock);
         struct YazaTaskV1 **link = &yaza_rt_v1_task_registry_head;
         int unlinked = 0;
