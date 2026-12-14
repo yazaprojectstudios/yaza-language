@@ -9308,10 +9308,13 @@ void yaza_rt_v1_bytes_clone_current(const void *source, void *destination) {
     if (source == NULL || destination == NULL) return;
     const YazaRtV1BytesSlot *from = (const YazaRtV1BytesSlot *)source;
     YazaRtV1BytesSlot *to = (YazaRtV1BytesSlot *)destination;
-    if (from->length == 0 || from->data == NULL) {
+    if (from->length == 0) {
         to->data = NULL;
         to->length = 0;
         return;
+    }
+    if (from->data == NULL) {
+        yaza_rt_v1_fail("invalid Bytes descriptor in task result copy");
     }
     unsigned char *copy = (unsigned char *)yaza_arena_v1_alloc(yaza_arena_v1_current(), from->length);
     if (copy == NULL) {
