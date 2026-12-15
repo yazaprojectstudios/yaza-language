@@ -239,7 +239,7 @@ function formatYaza(source, options = {}) {
         else if (ch === "(") parenDepth += 1;
         else if (ch === ")" && parenDepth > 0) parenDepth -= 1;
       }
-      if (parenDepth === 0 && blockHeader(normalized)) {
+      if (parenDepth === 0 && codeOnly.endsWith(":")) {
         blocks.push(normalized);
       }
       continue;

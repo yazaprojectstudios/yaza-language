@@ -209,13 +209,31 @@ fn yaza_db_allocator_find_free_existing_after_v1(storage: YazaDbStorageHandleV1,
         set bitmap_page_id = bitmap_page_id + capacity
     return err("YDBv1 has no later free page in the current allocation ranges; extend capacity before beginning another transaction")
 
-fn yaza_db_allocator_allocate_existing_v1(storage: YazaDbStorageHandleV1, wal: YazaDbWalLogV1, txn_id: Number, prev_lsn: Number) -> Result[YazaDbPageSpaceChangeV1, Text]:
+shape YazaDbPageSpaceOverlayChangeV1:
+    change: YazaDbPageSpaceChangeV1
+    bitmap_page_id: Number
+    bitmap_page: Bytes
+
+fn yaza_db_allocator_find_overlay_v1(overlay_page_ids: List[Number], target: Number) -> Number:
+    var i: Number = 0
+    while i < list_count(overlay_page_ids):
+        if list_get(overlay_page_ids, i) == target:
+            return i
+        set i = i + 1
+    return -1
+
+fn yaza_db_allocator_allocate_existing_with_overlay_v1(storage: YazaDbStorageHandleV1, wal: YazaDbWalLogV1, txn_id: Number, prev_lsn: Number, overlay_page_ids: List[Number], overlay_pages: List[Bytes], sync_wal: Boolean) -> Result[YazaDbPageSpaceOverlayChangeV1, Text]:
     if txn_id < 1 or prev_lsn < 0: return err("YDBv1 page allocation requires a valid transaction chain")
     if storage.root != wal.root or not bytes_equal(storage.header.db_uuid, wal.db_uuid): return err("YDBv1 PAGE_ALLOC WAL does not belong to this database")
     let capacity: Number = yaza_db_bitmap_page_bit_count_v1()
     var bitmap_page_id: Number = 2
     while bitmap_page_id < storage.header.page_count:
-        let bitmap: Bytes = yaza_db_storage_read_page_v1(storage.file, storage.header, bitmap_page_id)?
+        var bitmap: Bytes = bytes_empty()
+        let ov_idx: Number = yaza_db_allocator_find_overlay_v1(overlay_page_ids, bitmap_page_id)
+        if ov_idx >= 0:
+            set bitmap = bytes_try_slice(list_get(overlay_pages, ov_idx), 0, yaza_db_page_size_v1())?
+        else:
+            set bitmap = yaza_db_storage_read_page_v1(storage.file, storage.header, bitmap_page_id)?
         let remaining_pages: Number = storage.header.page_count - bitmap_page_id
         var end_bit_exclusive: Number = capacity
         if remaining_pages < capacity: set end_bit_exclusive = remaining_pages
@@ -225,7 +243,7 @@ fn yaza_db_allocator_allocate_existing_v1(storage: YazaDbStorageHandleV1, wal: Y
                 let page_id: Number = bitmap_page_id + free_bit
                 let payload: Bytes = yaza_db_page_space_payload_encode_v1(1, page_id, bitmap_page_id, free_bit)?
                 let input_record: YazaDbWalRecordV1 = YazaDbWalRecordV1(0, prev_lsn, txn_id, yaza_db_wal_type_page_alloc_v1(), 0, payload)
-                let appended: YazaDbWalAppendV1 = yaza_db_wal_log_append_v1(wal, input_record)?
+                let appended: YazaDbWalAppendV1 = yaza_db_wal_log_append_internal_v1(wal, input_record, sync_wal)?
                 let allocation_record: YazaDbWalRecordV1 = appended.record
                 let claim_result: Result[Boolean, Text] = yaza_db_bitmap_page_set_allocated_v1(bitmap, free_bit, true, allocation_record.lsn, bitmap_page_id)
                 if not result_is_ok(claim_result):
@@ -235,13 +253,18 @@ fn yaza_db_allocator_allocate_existing_v1(storage: YazaDbStorageHandleV1, wal: Y
                 if not claimed:
                     let ignored_close: Result[Boolean, Text] = yaza_db_wal_log_close_v1(appended.log)
                     return err("YDBv1 PAGE_ALLOC is durable but its free bit changed; PAGE_ALLOC redo is required before database reuse")
-                let bitmap_write: Result[Number, Text] = yaza_db_storage_write_page_sync_v1(storage.file, storage.header, bitmap)
-                if not result_is_ok(bitmap_write):
-                    let ignored_close: Result[Boolean, Text] = yaza_db_wal_log_close_v1(appended.log)
-                    return err("YDBv1 PAGE_ALLOC is durable but its bitmap write or sync failed; PAGE_ALLOC redo is required before database reuse")
-                return ok(YazaDbPageSpaceChangeV1(storage, appended.log, allocation_record, page_id, bitmap_page_id, free_bit))
+                if sync_wal:
+                    let bitmap_write: Result[Number, Text] = yaza_db_storage_write_validated_page_v1(storage.file, storage.header, bitmap_page_id, bitmap)
+                    if not result_is_ok(bitmap_write):
+                        let ignored_close: Result[Boolean, Text] = yaza_db_wal_log_close_v1(appended.log)
+                        return err("YDBv1 PAGE_ALLOC is durable but its bitmap write or sync failed; PAGE_ALLOC redo is required before database reuse")
+                return ok(YazaDbPageSpaceOverlayChangeV1(YazaDbPageSpaceChangeV1(storage, appended.log, allocation_record, page_id, bitmap_page_id, free_bit), bitmap_page_id, bitmap))
         set bitmap_page_id = bitmap_page_id + capacity
     return err("YDBv1 has no free page in the current allocation ranges; the transaction exhausted its pre-reserved capacity")
+
+fn yaza_db_allocator_allocate_existing_v1(storage: YazaDbStorageHandleV1, wal: YazaDbWalLogV1, txn_id: Number, prev_lsn: Number) -> Result[YazaDbPageSpaceChangeV1, Text]:
+    let res: YazaDbPageSpaceOverlayChangeV1 = yaza_db_allocator_allocate_existing_with_overlay_v1(storage, wal, txn_id, prev_lsn, List[Number](), List[Bytes](), true)?
+    return ok(res.change)
 
 fn yaza_db_allocator_free_existing_v1(storage: YazaDbStorageHandleV1, wal: YazaDbWalLogV1, txn_id: Number, prev_lsn: Number, page_id: Number) -> Result[YazaDbPageSpaceChangeV1, Text]:
     if txn_id < 1 or prev_lsn < 0: return err("YDBv1 page release requires a valid transaction chain")
@@ -264,7 +287,7 @@ fn yaza_db_allocator_free_existing_v1(storage: YazaDbStorageHandleV1, wal: YazaD
     if not freed:
         let ignored_close: Result[Boolean, Text] = yaza_db_wal_log_close_v1(appended.log)
         return err("YDBv1 PAGE_FREE is durable but its allocation bit changed; PAGE_FREE redo is required before database reuse")
-    let bitmap_write: Result[Number, Text] = yaza_db_storage_write_page_sync_v1(storage.file, storage.header, bitmap)
+    let bitmap_write: Result[Number, Text] = yaza_db_storage_write_page_v1(storage.file, storage.header, bitmap)
     if not result_is_ok(bitmap_write):
         let ignored_close: Result[Boolean, Text] = yaza_db_wal_log_close_v1(appended.log)
         return err("YDBv1 PAGE_FREE is durable but its bitmap write or sync failed; PAGE_FREE redo is required before database reuse")

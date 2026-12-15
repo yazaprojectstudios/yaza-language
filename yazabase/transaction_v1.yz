@@ -42,6 +42,12 @@ shape YazaDbTxDmlResultV1:
     transaction: YazaDbWriteTransactionV1
     affected_rows: Number
 
+shape YazaDbTxOverlayDmlResultV1:
+    transaction: YazaDbWriteTransactionV1
+    overlay: YazaDbDirtyPageOverlayV1
+    affected_rows: Number
+    handled: Boolean
+
 shape YazaDbWriteLeafUpdateV1:
     key: Bytes
     row_payload: Bytes
@@ -95,6 +101,14 @@ shape YazaDbOverlayCommitResultV1:
     commit: YazaDbWriteCommitV1
     overlay: YazaDbDirtyPageOverlayV1
 
+shape YazaDbOverlaySplitResultV1:
+    transaction: YazaDbWriteTransactionV1
+    overlay: YazaDbDirtyPageOverlayV1
+
+
+fn yaza_db_write_transaction_replace_wal_v1(transaction: YazaDbWriteTransactionV1, wal: YazaDbWalLogV1) -> YazaDbWriteTransactionV1:
+    return YazaDbWriteTransactionV1(transaction.storage, wal, transaction.txn_id, transaction.commit_ts, transaction.last_lsn, transaction.pending_pages, transaction.pending_keys_hex, transaction.pending_rows_hex, transaction.active)
+
 fn yaza_db_dirty_overlay_new_v1() -> Result[YazaDbDirtyPageOverlayV1, Text]:
     let ids_res: Result[List[Number], Text] = list_try_new()
     let pages_res: Result[List[Bytes], Text] = list_try_new()
@@ -120,12 +134,31 @@ fn yaza_db_dirty_overlay_has_fpi_v1(overlay: YazaDbDirtyPageOverlayV1, page_id: 
     return false
 
 fn yaza_db_dirty_overlay_merge_fpi_v1(existing: List[Number], add_ids: List[Number]) -> Result[List[Number], Text]:
+    let old_len: Number = list_count(existing)
+    let add_len: Number = list_count(add_ids)
+    if add_len == 0:
+        return ok(existing)
+    var all_present: Boolean = true
+    var ci: Number = 0
+    while ci < add_len and all_present:
+        let cid: Number = list_get(add_ids, ci)
+        var found: Boolean = false
+        var ek: Number = 0
+        while ek < old_len:
+            if list_get(existing, ek) == cid:
+                set found = true
+                set ek = old_len
+            else:
+                set ek = ek + 1
+        if not found:
+            set all_present = false
+        set ci = ci + 1
+    if all_present:
+        return ok(existing)
     let out_res: Result[List[Number], Text] = list_try_new()
     if not result_is_ok(out_res):
         return err("YDBv1 dirty overlay FPI page list could not be allocated")
     let out: List[Number] = result_unwrap(out_res)
-    let old_len: Number = list_count(existing)
-    let add_len: Number = list_count(add_ids)
     let _r: Boolean = list_try_reserve(out, old_len + add_len)
     var i: Number = 0
     while i < old_len:
@@ -157,6 +190,8 @@ fn yaza_db_dirty_overlay_put_many_v1(overlay: YazaDbDirtyPageOverlayV1, page_ids
     let count: Number = list_count(page_ids)
     if count != list_count(pages):
         return err("YDBv1 dirty page overlay page-ID and image counts disagree")
+    if count == 0:
+        return ok(overlay)
     let new_ids_res: Result[List[Number], Text] = list_try_new()
     let new_pages_res: Result[List[Bytes], Text] = list_try_new()
     if not result_is_ok(new_ids_res) or not result_is_ok(new_pages_res):
@@ -196,6 +231,25 @@ fn yaza_db_dirty_overlay_read_page_validated_v1(overlay: YazaDbDirtyPageOverlayV
         return ok(YazaDbValidatedPageV1(page, header))
     return yaza_db_storage_read_page_validated_with_header_file_v1(file, file_header, page_id)
 
+fn yaza_db_dirty_overlay_write_back_pages_v1(overlay: YazaDbDirtyPageOverlayV1, storage: YazaDbStorageHandleV1) -> Result[Number, Text]:
+    let page_count: Number = list_count(overlay.page_ids)
+    if page_count != list_count(overlay.pages):
+        return err("dirty page overlay image count mismatch")
+    var idx: Number = 0
+    while idx < page_count:
+        let page_id: Number = list_get(overlay.page_ids, idx)
+        let page_image: Bytes = list_get(overlay.pages, idx)
+        let written: Result[Number, Text] = yaza_db_storage_write_validated_page_v1(storage.file, storage.header, page_id, page_image)
+        if not result_is_ok(written) or result_unwrap(written) != yaza_db_page_size_v1():
+            return err("overlay data-page write failed")
+        set idx = idx + 1
+    return ok(page_count)
+
+fn yaza_db_dirty_overlay_cleared_v1(overlay: YazaDbDirtyPageOverlayV1) -> Result[YazaDbDirtyPageOverlayV1, Text]:
+    let base_overlay: YazaDbDirtyPageOverlayV1 = yaza_db_dirty_overlay_new_v1()?
+    let retained_fpi: List[Number] = yaza_db_dirty_overlay_merge_fpi_v1(overlay.fpi_pages, overlay.page_ids)?
+    return ok(YazaDbDirtyPageOverlayV1(base_overlay.page_ids, base_overlay.pages, retained_fpi))
+
 fn yaza_db_dirty_overlay_flush_after_wal_sync_v1(overlay: YazaDbDirtyPageOverlayV1, storage: YazaDbStorageHandleV1, wal: YazaDbWalLogV1) -> Result[YazaDbOverlayFlushResultV1, Text]:
     let page_count: Number = list_count(overlay.page_ids)
     if page_count != list_count(overlay.pages):
@@ -204,25 +258,37 @@ fn yaza_db_dirty_overlay_flush_after_wal_sync_v1(overlay: YazaDbDirtyPageOverlay
         return err("YDBv1 dirty page overlay image count mismatch; writer handles were closed and recovery is required")
     if page_count == 0:
         return ok(YazaDbOverlayFlushResultV1(overlay, 0, 0))
+    let buffer_flush: Result[Boolean, Text] = yaza_db_wal_log_flush_write_buffer_v1(wal)
+    if not result_is_ok(buffer_flush):
+        let ignored_wal_close: Result[Boolean, Text] = yaza_db_wal_log_close_v1(wal)
+        let ignored_storage_close: Result[Boolean, Text] = yaza_db_storage_close_v1(storage)
+        return err("YDBv1 WAL write-buffer flush failed before overlay flush; reopen through recovery before reuse: " + result_unwrap_error(buffer_flush))
     let wal_sync: Result[Boolean, Text] = sync(wal.file)
     if not result_is_ok(wal_sync) or not result_unwrap(wal_sync):
         let ignored_wal_close: Result[Boolean, Text] = yaza_db_wal_log_close_v1(wal)
         let ignored_storage_close: Result[Boolean, Text] = yaza_db_storage_close_v1(storage)
         return err("YDBv1 group commit WAL sync failed before overlay flush; reopen through recovery before reuse")
-    var idx: Number = 0
-    while idx < page_count:
-        let page_id: Number = list_get(overlay.page_ids, idx)
-        let page_image: Bytes = list_get(overlay.pages, idx)
-        let written: Result[Number, Text] = yaza_db_storage_write_validated_page_v1(storage.file, storage.header, page_id, page_image)
-        if not result_is_ok(written) or result_unwrap(written) != yaza_db_page_size_v1():
-            let ignored_wal_close: Result[Boolean, Text] = yaza_db_wal_log_close_v1(wal)
-            let ignored_storage_close: Result[Boolean, Text] = yaza_db_storage_close_v1(storage)
-            return err("YDBv1 WAL is durable, but an overlay data-page write failed; reopen through recovery before reuse")
-        set idx = idx + 1
-    let base_overlay: YazaDbDirtyPageOverlayV1 = yaza_db_dirty_overlay_new_v1()?
-    let retained_fpi: List[Number] = yaza_db_dirty_overlay_merge_fpi_v1(overlay.fpi_pages, overlay.page_ids)?
-    let empty_overlay: YazaDbDirtyPageOverlayV1 = YazaDbDirtyPageOverlayV1(base_overlay.page_ids, base_overlay.pages, retained_fpi)
+    let pages_written: Result[Number, Text] = yaza_db_dirty_overlay_write_back_pages_v1(overlay, storage)
+    if not result_is_ok(pages_written):
+        let ignored_wal_close: Result[Boolean, Text] = yaza_db_wal_log_close_v1(wal)
+        let ignored_storage_close: Result[Boolean, Text] = yaza_db_storage_close_v1(storage)
+        return err("YDBv1 WAL is durable, but an overlay data-page write failed; reopen through recovery before reuse")
+    let empty_overlay: YazaDbDirtyPageOverlayV1 = yaza_db_dirty_overlay_cleared_v1(overlay)?
     return ok(YazaDbOverlayFlushResultV1(empty_overlay, page_count, 1))
+
+# COMMIT already wrote its WAL records plus the commit record and synced once.
+# This path only writes the overlay pages, with no second WAL sync.
+fn yaza_db_dirty_overlay_flush_after_durable_wal_v1(overlay: YazaDbDirtyPageOverlayV1, storage: YazaDbStorageHandleV1) -> Result[YazaDbOverlayFlushResultV1, Text]:
+    let page_count: Number = list_count(overlay.page_ids)
+    if page_count != list_count(overlay.pages):
+        return err("YDBv1 COMMIT is durable, but the dirty page overlay image count is inconsistent; reopen through recovery before reuse")
+    if page_count == 0:
+        return ok(YazaDbOverlayFlushResultV1(overlay, 0, 0))
+    let pages_written: Result[Number, Text] = yaza_db_dirty_overlay_write_back_pages_v1(overlay, storage)
+    if not result_is_ok(pages_written):
+        return err("YDBv1 COMMIT is durable, but an overlay data-page write failed; reopen through recovery before reuse")
+    let empty_overlay: YazaDbDirtyPageOverlayV1 = yaza_db_dirty_overlay_cleared_v1(overlay)?
+    return ok(YazaDbOverlayFlushResultV1(empty_overlay, page_count, 0))
 
 fn yaza_db_write_transaction_default_free_page_reserve_v1() -> Number:
     return 2048
@@ -1224,6 +1290,14 @@ fn yaza_db_write_transaction_split_leaf_root_v1(transaction: YazaDbWriteTransact
         set pending_index = pending_index + 1
     return ok(YazaDbWriteTransactionV1(transaction.storage, appended.log, transaction.txn_id, transaction.commit_ts, appended.record.lsn, transaction.pending_pages, transaction.pending_keys_hex, transaction.pending_rows_hex, true))
 
+fn yaza_db_write_transaction_leaf_is_right_append_v1(leaf_page: Bytes, leaf_page_id: Number, search_key: Bytes) -> Result[Boolean, Text]:
+    let leaf_header: YazaDbPageHeaderV1 = yaza_db_page_header_decode_v1(leaf_page, leaf_page_id)?
+    if leaf_header.page_type != 1 or leaf_header.high_fence_len != 0 or leaf_header.count < 4:
+        return ok(false)
+    let last_slot: YazaDbPageSlotV1 = yaza_db_page_slot_from_validated_header_v1(leaf_page, leaf_header, leaf_header.count - 1)?
+    let last_key: Bytes = yaza_db_page_slot_key_from_validated_header_v1(leaf_page, leaf_header, last_slot)?
+    return ok(yaza_db_compare_bytes_v1(search_key, last_key) > 0)
+
 fn yaza_db_write_transaction_split_leaf_with_parent_v1(transaction: YazaDbWriteTransactionV1, tree_root_page_id: Number, leaf_page_id: Number, search_key: Bytes) -> Result[YazaDbWriteTransactionV1, Text]:
     let path: YazaDbBtreeSeekPathV1 = yaza_db_btree_seek_leaf_with_path_v1(transaction.storage.file, transaction.storage.header, tree_root_page_id, search_key)?
     let path_length: Number = list_count(path.parent_path)
@@ -1232,12 +1306,13 @@ fn yaza_db_write_transaction_split_leaf_with_parent_v1(transaction: YazaDbWriteT
     let parent_page_id: Number = list_get(path.parent_path, path_length - 1).page_id
     let leaf_before: Bytes = yaza_db_storage_read_page_v1(transaction.storage.file, transaction.storage.header, leaf_page_id)?
     let parent_before: Bytes = yaza_db_storage_read_page_v1(transaction.storage.file, transaction.storage.header, parent_page_id)?
+    let is_right_append: Boolean = yaza_db_write_transaction_leaf_is_right_append_v1(leaf_before, leaf_page_id, search_key)?
     let preview_right_page_id: Number = transaction.storage.header.page_count + 1
     let preview_lsn: Number = transaction.wal.next_lsn
-    let preview_split_result: Result[YazaDbLeafSplitV1, Text] = yaza_db_page_split_leaf_v1(leaf_before, preview_right_page_id, preview_lsn)
-    if not result_is_ok(preview_split_result): return err(result_unwrap_error(preview_split_result))
-    let preview_split: YazaDbLeafSplitV1 = result_unwrap(preview_split_result)
-    let preview_parent_result: Result[Bytes, Text] = yaza_db_page_insert_leaf_split_into_parent_v1(parent_before, preview_lsn, leaf_page_id, preview_split.separator, preview_right_page_id)
+    let preview_separator_result: Result[Bytes, Text] = yaza_db_page_split_leaf_separator_with_policy_v1(leaf_before, is_right_append)
+    if not result_is_ok(preview_separator_result): return err(result_unwrap_error(preview_separator_result))
+    let preview_separator: Bytes = result_unwrap(preview_separator_result)
+    let preview_parent_result: Result[Bytes, Text] = yaza_db_page_insert_leaf_split_into_parent_v1(parent_before, preview_lsn, leaf_page_id, preview_separator, preview_right_page_id)
     if not result_is_ok(preview_parent_result):
         let parent_error: Text = result_unwrap_error(preview_parent_result)
         let parent_is_full: Boolean = text_starts_with(parent_error, "YDBv1 page has insufficient free space") or text_starts_with(parent_error, "YDBv1 page has insufficient room for its fences") or text_starts_with(parent_error, "YDBv1 slot array is full")
@@ -1257,7 +1332,7 @@ fn yaza_db_write_transaction_split_leaf_with_parent_v1(transaction: YazaDbWriteT
     let split_lsn_result: Result[Number, Text] = yaza_db_wal_record_lsn_for_append_v1(allocated_transaction.wal, split_record_length)
     if not result_is_ok(split_lsn_result): return yaza_db_write_transaction_split_failed_v1(allocated_transaction.storage, allocated_transaction.wal, result_unwrap_error(split_lsn_result))
     let split_lsn: Number = result_unwrap(split_lsn_result)
-    let split_result: Result[YazaDbLeafSplitV1, Text] = yaza_db_page_split_leaf_v1(leaf_before, allocation.page_id, split_lsn)
+    let split_result: Result[YazaDbLeafSplitV1, Text] = yaza_db_page_split_leaf_with_policy_v1(leaf_before, allocation.page_id, split_lsn, is_right_append)
     if not result_is_ok(split_result): return yaza_db_write_transaction_split_failed_v1(allocated_transaction.storage, allocated_transaction.wal, result_unwrap_error(split_result))
     let split: YazaDbLeafSplitV1 = result_unwrap(split_result)
     let parent_result: Result[Bytes, Text] = yaza_db_page_insert_leaf_split_into_parent_v1(parent_before, split_lsn, leaf_page_id, split.separator, allocation.page_id)
@@ -1283,6 +1358,139 @@ fn yaza_db_write_transaction_split_leaf_with_parent_v1(transaction: YazaDbWriteT
                 if not list_try_set(transaction.pending_pages, pending_index, allocation.page_id): return yaza_db_write_transaction_split_failed_v1(allocated_transaction.storage, appended.log, "could not relocate pending-row page metadata")
         set pending_index = pending_index + 1
     return ok(YazaDbWriteTransactionV1(transaction.storage, appended.log, transaction.txn_id, transaction.commit_ts, appended.record.lsn, transaction.pending_pages, transaction.pending_keys_hex, transaction.pending_rows_hex, true))
+
+fn yaza_db_write_transaction_split_leaf_with_parent_in_overlay_v1(transaction: YazaDbWriteTransactionV1, tree_root_page_id: Number, leaf_page_id: Number, search_key: Bytes, overlay: YazaDbDirtyPageOverlayV1) -> Result[YazaDbOverlaySplitResultV1, Text]:
+    let path: YazaDbBtreeSeekPathV1 = yaza_db_btree_seek_leaf_with_path_overlay_v1(transaction.storage.file, transaction.storage.header, tree_root_page_id, search_key, overlay.page_ids, overlay.pages)?
+    let path_length: Number = list_count(path.parent_path)
+    if path.leaf_page_id != leaf_page_id: return err("YDBv1 leaf split requires a verified parent path")
+    if path_length == 0:
+        var flushed_ov: YazaDbDirtyPageOverlayV1 = overlay
+        if list_count(overlay.page_ids) > 0:
+            let fl: YazaDbOverlayFlushResultV1 = yaza_db_dirty_overlay_flush_after_wal_sync_v1(overlay, transaction.storage, transaction.wal)?
+            set flushed_ov = fl.overlay
+        let root_tx: YazaDbWriteTransactionV1 = yaza_db_write_transaction_split_leaf_root_v1(transaction, tree_root_page_id, leaf_page_id)?
+        let mark_ids: List[Number] = List[Number]()
+        let _m1: Boolean = list_try_push(mark_ids, tree_root_page_id)
+        let marked_ov: YazaDbDirtyPageOverlayV1 = yaza_db_dirty_overlay_mark_fpi_v1(flushed_ov, mark_ids)?
+        return ok(YazaDbOverlaySplitResultV1(root_tx, marked_ov))
+    let parent_page_id: Number = list_get(path.parent_path, path_length - 1).page_id
+    let leaf_validated: YazaDbValidatedPageV1 = yaza_db_dirty_overlay_read_page_validated_v1(overlay, transaction.storage.file, transaction.storage.header, leaf_page_id)?
+    let parent_validated: YazaDbValidatedPageV1 = yaza_db_dirty_overlay_read_page_validated_v1(overlay, transaction.storage.file, transaction.storage.header, parent_page_id)?
+    let leaf_before: Bytes = leaf_validated.page
+    let parent_before: Bytes = parent_validated.page
+    let is_right_append: Boolean = yaza_db_write_transaction_leaf_is_right_append_v1(leaf_before, leaf_page_id, search_key)?
+    let preview_right_page_id: Number = transaction.storage.header.page_count + 1
+    let preview_lsn: Number = transaction.wal.next_lsn
+    let preview_separator_result: Result[Bytes, Text] = yaza_db_page_split_leaf_separator_with_policy_v1(leaf_before, is_right_append)
+    if not result_is_ok(preview_separator_result): return err(result_unwrap_error(preview_separator_result))
+    let preview_separator: Bytes = result_unwrap(preview_separator_result)
+    if not yaza_db_page_parent_has_room_for_split_v1(parent_validated.header, bytes_length(preview_separator)):
+        let preview_parent_result: Result[Bytes, Text] = yaza_db_page_insert_leaf_split_into_parent_v1(parent_before, preview_lsn, leaf_page_id, preview_separator, preview_right_page_id)
+        if not result_is_ok(preview_parent_result):
+            let parent_error: Text = result_unwrap_error(preview_parent_result)
+            let parent_is_full: Boolean = text_starts_with(parent_error, "YDBv1 page has insufficient free space") or text_starts_with(parent_error, "YDBv1 page has insufficient room for its fences") or text_starts_with(parent_error, "YDBv1 slot array is full")
+            if not parent_is_full: return err(parent_error)
+            var flushed_ov: YazaDbDirtyPageOverlayV1 = overlay
+            if list_count(overlay.page_ids) > 0:
+                let fl: YazaDbOverlayFlushResultV1 = yaza_db_dirty_overlay_flush_after_wal_sync_v1(overlay, transaction.storage, transaction.wal)?
+                set flushed_ov = fl.overlay
+            let prepared_result: Result[YazaDbWriteTransactionV1, Text] = yaza_db_write_transaction_prepare_leaf_parent_v1(transaction, tree_root_page_id, leaf_page_id, search_key)
+            if not result_is_ok(prepared_result): return err(result_unwrap_error(prepared_result))
+            return yaza_db_write_transaction_split_leaf_with_parent_in_overlay_v1(result_unwrap(prepared_result), tree_root_page_id, leaf_page_id, search_key, flushed_ov)
+    let page_count: Number = 3
+    let leaf_header: YazaDbPageHeaderV1 = leaf_validated.header
+    let can_split_delta: Boolean = yaza_db_dirty_overlay_has_fpi_v1(overlay, leaf_page_id) and yaza_db_dirty_overlay_has_fpi_v1(overlay, parent_page_id) and leaf_header.prefix_len == 0
+    var use_split_delta: Boolean = false
+    var delta_split_index: Number = 0
+    var delta_has_old_high: Boolean = false
+    var delta_old_high: Bytes = bytes_empty()
+    let moved_entries_res: Result[List[YazaDbWalLeafSplitSlotV1], Text] = list_try_new()
+    if not result_is_ok(moved_entries_res): return err("YDBv1 split delta list allocation failed")
+    let moved_entries: List[YazaDbWalLeafSplitSlotV1] = result_unwrap(moved_entries_res)
+    var reserved_split_bytes: Number = yaza_db_wal_header_size_v1() + yaza_db_wal_node_split_payload_size_v1(page_count)
+    if can_split_delta:
+        set delta_split_index = yaza_db_page_split_leaf_index_with_policy_v1(leaf_before, leaf_header, false, is_right_append)?
+        let moved_count: Number = leaf_header.count - delta_split_index
+        if delta_split_index >= 1 and moved_count >= 1 and moved_count <= 900:
+            set delta_has_old_high = leaf_header.high_fence_len > 0
+            if delta_has_old_high:
+                set delta_old_high = bytes_try_slice(leaf_before, leaf_header.high_fence_offset, leaf_header.high_fence_len)?
+            var est_bytes: Number = yaza_db_wal_header_size_v1() + yaza_db_wal_leaf_split_delta_header_size_v1() + bytes_length(preview_separator) + bytes_length(delta_old_high)
+            let _rm: Boolean = list_try_reserve(moved_entries, moved_count)
+            var mi: Number = delta_split_index
+            while mi < leaf_header.count:
+                let mslot: YazaDbPageSlotV1 = yaza_db_page_slot_from_validated_header_v1(leaf_before, leaf_header, mi)?
+                let mkey: Bytes = yaza_db_page_slot_key_from_validated_header_v1(leaf_before, leaf_header, mslot)?
+                set est_bytes = est_bytes + 6 + bytes_length(mkey) + bytes_length(mslot.payload)
+                if not list_try_push(moved_entries, YazaDbWalLeafSplitSlotV1(mkey, mslot.payload)):
+                    return err("YDBv1 LEAF_SPLIT_DELTA moved slot stage failed")
+                set mi = mi + 1
+            if est_bytes < reserved_split_bytes:
+                set use_split_delta = true
+                set reserved_split_bytes = est_bytes
+    let alloc_record_length: Number = yaza_db_wal_header_size_v1() + yaza_db_page_space_payload_size_v1()
+    let pending_and_row_records: Number = list_count(transaction.pending_pages) + 2
+    let leaf_record_length: Number = yaza_db_wal_header_size_v1() + yaza_db_wal_leaf_mutation_payload_size_v1()
+    let total_reserved_bytes: Number = pending_and_row_records * leaf_record_length + reserved_split_bytes + alloc_record_length
+    if not yaza_db_write_transaction_tail_fits_bytes_v1(transaction, total_reserved_bytes): return err("YDBv1 leaf split and pending row stamps exceed the bounded recovery-tail budget")
+    let alloc_ov: YazaDbPageSpaceOverlayChangeV1 = yaza_db_allocator_allocate_existing_with_overlay_v1(transaction.storage, transaction.wal, transaction.txn_id, transaction.last_lsn, overlay.page_ids, overlay.pages, false)?
+    let allocation: YazaDbPageSpaceChangeV1 = alloc_ov.change
+    let alloc_ids_res: Result[List[Number], Text] = list_try_new()
+    let alloc_pages_res: Result[List[Bytes], Text] = list_try_new()
+    if not result_is_ok(alloc_ids_res) or not result_is_ok(alloc_pages_res): return err("YDBv1 split overlay could not allocate bitmap staging list")
+    let alloc_ids: List[Number] = result_unwrap(alloc_ids_res)
+    let alloc_pages: List[Bytes] = result_unwrap(alloc_pages_res)
+    let _ap1: Boolean = list_try_push(alloc_ids, alloc_ov.bitmap_page_id)
+    let _ap2: Boolean = list_try_push(alloc_pages, alloc_ov.bitmap_page)
+    let ov_after_alloc: YazaDbDirtyPageOverlayV1 = yaza_db_dirty_overlay_put_many_v1(overlay, alloc_ids, alloc_pages)?
+    let allocated_transaction: YazaDbWriteTransactionV1 = YazaDbWriteTransactionV1(transaction.storage, allocation.wal, transaction.txn_id, transaction.commit_ts, allocation.record.lsn, transaction.pending_pages, transaction.pending_keys_hex, transaction.pending_rows_hex, true)
+    var split_lsn: Number = 0
+    var split: YazaDbLeafSplitV1 = YazaDbLeafSplitV1(bytes_empty(), bytes_empty(), bytes_empty(), 0, 0, 0)
+    var parent_after: Bytes = bytes_empty()
+    var appended_res: Result[YazaDbWalAppendV1, Text] = err("YDBv1 NODE_SPLIT overlay append path not selected")
+    if use_split_delta:
+        let delta_payload: Bytes = yaza_db_wal_leaf_split_delta_encode_v1(leaf_page_id, parent_page_id, allocation.page_id, delta_split_index, preview_separator, delta_has_old_high, delta_old_high, moved_entries)?
+        let delta_rec_len: Number = yaza_db_wal_header_size_v1() + bytes_length(delta_payload)
+        let split_lsn_res: Result[Number, Text] = yaza_db_wal_record_lsn_for_append_v1(allocated_transaction.wal, delta_rec_len)
+        if not result_is_ok(split_lsn_res): return err(result_unwrap_error(split_lsn_res))
+        set split_lsn = result_unwrap(split_lsn_res)
+        set split = yaza_db_page_split_leaf_with_policy_v1(leaf_before, allocation.page_id, split_lsn, is_right_append)?
+        set parent_after = yaza_db_page_insert_leaf_split_into_parent_v1(parent_before, split_lsn, leaf_page_id, split.separator, allocation.page_id)?
+        let delta_rec: YazaDbWalRecordV1 = YazaDbWalRecordV1(0, allocated_transaction.last_lsn, transaction.txn_id, yaza_db_wal_type_leaf_split_delta_v1(), 0, delta_payload)
+        set appended_res = yaza_db_wal_log_append_unflushed_v1(allocated_transaction.wal, delta_rec)
+    else:
+        let split_lsn_result: Result[Number, Text] = yaza_db_wal_record_lsn_for_append_v1(allocated_transaction.wal, reserved_split_bytes)
+        if not result_is_ok(split_lsn_result): return err(result_unwrap_error(split_lsn_result))
+        set split_lsn = result_unwrap(split_lsn_result)
+        set split = yaza_db_page_split_leaf_with_policy_v1(leaf_before, allocation.page_id, split_lsn, is_right_append)?
+        set parent_after = yaza_db_page_insert_leaf_split_into_parent_v1(parent_before, split_lsn, leaf_page_id, split.separator, allocation.page_id)?
+        let split_pages_result: Result[List[YazaDbWalNodeSplitPageV1], Text] = list_try_new()
+        if not result_is_ok(split_pages_result): return err(result_unwrap_error(split_pages_result))
+        let split_pages: List[YazaDbWalNodeSplitPageV1] = result_unwrap(split_pages_result)
+        if not list_try_push(split_pages, YazaDbWalNodeSplitPageV1(leaf_page_id, true, leaf_before, split.left_page)) or not list_try_push(split_pages, YazaDbWalNodeSplitPageV1(parent_page_id, true, parent_before, parent_after)) or not list_try_push(split_pages, YazaDbWalNodeSplitPageV1(allocation.page_id, false, bytes_from_text(""), split.right_page)): return err("YDBv1 NODE_SPLIT overlay could not stage the bounded page set")
+        if not yaza_db_write_transaction_sort_split_pages_v1(split_pages): return err("YDBv1 NODE_SPLIT overlay could not order the page set")
+        set appended_res = yaza_db_storage_append_node_split_with_overlay_v1(transaction.storage, allocated_transaction.wal, transaction.txn_id, allocated_transaction.last_lsn, split_pages, ov_after_alloc.page_ids, ov_after_alloc.pages, false)
+    let appended: YazaDbWalAppendV1 = appended_res?
+    if appended.record.lsn != split_lsn: return err("YDBv1 NODE_SPLIT overlay received an unexpected LSN")
+    let ov_ids_res: Result[List[Number], Text] = list_try_new()
+    let ov_pages_res: Result[List[Bytes], Text] = list_try_new()
+    if not result_is_ok(ov_ids_res) or not result_is_ok(ov_pages_res): return err("YDBv1 NODE_SPLIT overlay could not allocate output pages")
+    let ov_ids: List[Number] = result_unwrap(ov_ids_res)
+    let ov_pages: List[Bytes] = result_unwrap(ov_pages_res)
+    let _o1: Boolean = list_try_push(ov_ids, leaf_page_id) and list_try_push(ov_pages, split.left_page)
+    let _o2: Boolean = list_try_push(ov_ids, parent_page_id) and list_try_push(ov_pages, parent_after)
+    let _o3: Boolean = list_try_push(ov_ids, allocation.page_id) and list_try_push(ov_pages, split.right_page)
+    let next_ov: YazaDbDirtyPageOverlayV1 = yaza_db_dirty_overlay_put_many_v1(ov_after_alloc, ov_ids, ov_pages)?
+    var pending_index: Number = 0
+    while pending_index < list_count(transaction.pending_pages):
+        if list_get(transaction.pending_pages, pending_index) == leaf_page_id:
+            let pending_key_hex: Text = list_get(transaction.pending_keys_hex, pending_index)
+            let pending_key: Bytes = yaza_db_write_transaction_hex_bytes_v1(pending_key_hex)?
+            if yaza_db_compare_bytes_v1(pending_key, split.separator) >= 0:
+                if not list_try_set(transaction.pending_pages, pending_index, allocation.page_id): return err("YDBv1 NODE_SPLIT overlay could not relocate pending-row metadata")
+        set pending_index = pending_index + 1
+    let next_tx: YazaDbWriteTransactionV1 = YazaDbWriteTransactionV1(transaction.storage, appended.log, transaction.txn_id, transaction.commit_ts, appended.record.lsn, transaction.pending_pages, transaction.pending_keys_hex, transaction.pending_rows_hex, true)
+    return ok(YazaDbOverlaySplitResultV1(next_tx, next_ov))
 
 fn yaza_db_write_transaction_insert_row_inner_for_schema_v1(transaction: YazaDbWriteTransactionV1, tree_root_page_id: Number, values: List[YazaSqlValueV1], nulls: List[Boolean], overflow_refs: List[YazaDbOverflowRefV1], columns: List[YazaSqlColumnSchemaV1], schema_version: Number, key_ordinals: List[Number], initial_version: Number) -> Result[YazaDbWriteTransactionV1, Text]:
     if not transaction.active: return err("YDBv1 write transaction is not active")
@@ -1362,7 +1570,7 @@ fn yaza_db_write_transaction_insert_row_with_version_and_overflow_for_schema_v1(
     if failed:
         if list_count(failures) > 0: return err(list_get(failures, 0))
         return err("YDBv1 row insert failed and could not preserve its diagnostic")
-    let output_wal: YazaDbWalLogV1 = YazaDbWalLogV1(transaction.wal.root, transaction.wal.db_uuid, output_wal_file, output_wal_segment_index, output_wal_segment_base_lsn, output_wal_next_lsn)
+    let output_wal: YazaDbWalLogV1 = yaza_db_wal_log_plain_v1(transaction.wal.root, transaction.wal.db_uuid, output_wal_file, output_wal_segment_index, output_wal_segment_base_lsn, output_wal_next_lsn)
     return ok(YazaDbWriteTransactionV1(transaction.storage, output_wal, transaction.txn_id, transaction.commit_ts, output_last_lsn, transaction.pending_pages, transaction.pending_keys_hex, transaction.pending_rows_hex, true))
 
 fn yaza_db_write_transaction_insert_row_with_version_for_schema_v1(transaction: YazaDbWriteTransactionV1, tree_root_page_id: Number, values: List[YazaSqlValueV1], nulls: List[Boolean], columns: List[YazaSqlColumnSchemaV1], schema_version: Number, key_ordinals: List[Number], initial_version: Number) -> Result[YazaDbWriteTransactionV1, Text]:
@@ -1432,7 +1640,7 @@ fn yaza_db_write_transaction_finalize_pending_row_v1(transaction: YazaDbWriteTra
     if failed:
         if list_count(failures) > 0: return err(list_get(failures, 0))
         return err("YDBv1 pending row finalization failed and could not preserve its diagnostic")
-    let output_wal: YazaDbWalLogV1 = YazaDbWalLogV1(transaction.wal.root, transaction.wal.db_uuid, output_wal_file, output_wal_segment_index, output_wal_segment_base_lsn, output_wal_next_lsn)
+    let output_wal: YazaDbWalLogV1 = yaza_db_wal_log_plain_v1(transaction.wal.root, transaction.wal.db_uuid, output_wal_file, output_wal_segment_index, output_wal_segment_base_lsn, output_wal_next_lsn)
     return ok(YazaDbWriteTransactionV1(transaction.storage, output_wal, transaction.txn_id, transaction.commit_ts, output_last_lsn, transaction.pending_pages, transaction.pending_keys_hex, transaction.pending_rows_hex, true))
 
 fn yaza_db_write_transaction_validate_durable_head_v1(transaction: YazaDbWriteTransactionV1) -> Result[Boolean, Text]:
@@ -1614,7 +1822,7 @@ fn yaza_db_write_transaction_commit_staged_pages_sync_policy_v1(transaction: Yaz
 fn yaza_db_write_transaction_commit_staged_pages_v1(transaction: YazaDbWriteTransactionV1, staged_page_ids: List[Number], staged_pages: List[Bytes], checkpoint_immediately: Boolean) -> Result[YazaDbWriteCommitV1, Text]:
     return yaza_db_write_transaction_commit_staged_pages_sync_policy_v1(transaction, staged_page_ids, staged_pages, checkpoint_immediately, true)
 
-fn yaza_db_write_transaction_commit_staged_overlay_v1(transaction: YazaDbWriteTransactionV1, staged_page_ids: List[Number], staged_pages: List[Bytes], overlay: YazaDbDirtyPageOverlayV1) -> Result[YazaDbOverlayCommitResultV1, Text]:
+fn yaza_db_write_transaction_commit_staged_overlay_sync_v1(transaction: YazaDbWriteTransactionV1, staged_page_ids: List[Number], staged_pages: List[Bytes], overlay: YazaDbDirtyPageOverlayV1, sync_commit_wal: Boolean) -> Result[YazaDbOverlayCommitResultV1, Text]:
     if not transaction.active or transaction.txn_id != transaction.storage.header.next_txn_id or transaction.commit_ts != transaction.storage.header.next_commit_ts:
         return err("YDBv1 write transaction state or counters are stale")
     if list_count(transaction.pending_pages) != 0:
@@ -1635,7 +1843,11 @@ fn yaza_db_write_transaction_commit_staged_overlay_v1(transaction: YazaDbWriteTr
         let ignored_wal_close: Result[Boolean, Text] = yaza_db_wal_log_close_v1(transaction.wal)
         let ignored_storage_close: Result[Boolean, Text] = yaza_db_storage_close_v1(transaction.storage)
         return err("YDBv1 COMMIT payload could not be prepared: " + result_unwrap_error(payload_result))
-    let commit_result: Result[YazaDbWalAppendV1, Text] = yaza_db_wal_log_append_unflushed_v1(transaction.wal, YazaDbWalRecordV1(0, transaction.last_lsn, transaction.txn_id, yaza_db_wal_type_commit_v1(), 0, result_unwrap(payload_result)))
+    var commit_result: Result[YazaDbWalAppendV1, Text] = err("YDBv1 staged overlay COMMIT append path was not selected")
+    if sync_commit_wal:
+        set commit_result = yaza_db_wal_log_append_v1(transaction.wal, YazaDbWalRecordV1(0, transaction.last_lsn, transaction.txn_id, yaza_db_wal_type_commit_v1(), 0, result_unwrap(payload_result)))
+    else:
+        set commit_result = yaza_db_wal_log_append_unflushed_v1(transaction.wal, YazaDbWalRecordV1(0, transaction.last_lsn, transaction.txn_id, yaza_db_wal_type_commit_v1(), 0, result_unwrap(payload_result)))
     if not result_is_ok(commit_result):
         let ignored_wal_close: Result[Boolean, Text] = yaza_db_wal_log_close_v1(transaction.wal)
         let ignored_storage_close: Result[Boolean, Text] = yaza_db_storage_close_v1(transaction.storage)
@@ -1655,6 +1867,11 @@ fn yaza_db_write_transaction_commit_staged_overlay_v1(transaction: YazaDbWriteTr
 fn yaza_db_write_transaction_undo_to_lsn_v1(transaction: YazaDbWriteTransactionV1, stop_lsn: Number) -> Result[YazaDbWriteTransactionV1, Text]:
     if not transaction.active or transaction.txn_id < 1: return err("YDBv1 rollback requires an active write transaction")
     if stop_lsn < 0 or stop_lsn > transaction.last_lsn: return err("YDBv1 rollback target LSN is outside the active transaction chain")
+    let flushed_before_undo: Result[Boolean, Text] = yaza_db_wal_log_flush_write_buffer_v1(transaction.wal)
+    if not result_is_ok(flushed_before_undo):
+        let ignored_wal_close: Result[Boolean, Text] = yaza_db_wal_log_close_v1(transaction.wal)
+        let ignored_storage_close: Result[Boolean, Text] = yaza_db_storage_close_v1(transaction.storage)
+        return err("YDBv1 rollback could not flush the staged WAL write buffer before undo: " + result_unwrap_error(flushed_before_undo))
     let failures_res: Result[TextList, Text] = text_list_try_new()
     if not result_is_ok(failures_res): return err("YDBv1 rollback could not allocate error metadata")
     let failures: TextList = result_unwrap(failures_res)
@@ -1667,13 +1884,13 @@ fn yaza_db_write_transaction_undo_to_lsn_v1(transaction: YazaDbWriteTransactionV
     var steps: Number = 0
     while cursor_lsn > stop_lsn:
         if steps >= 65536:
-            let step_wal: YazaDbWalLogV1 = YazaDbWalLogV1(transaction.wal.root, transaction.wal.db_uuid, current_wal_file, current_wal_segment_index, current_wal_segment_base_lsn, current_wal_next_lsn)
+            let step_wal: YazaDbWalLogV1 = yaza_db_wal_log_plain_v1(transaction.wal.root, transaction.wal.db_uuid, current_wal_file, current_wal_segment_index, current_wal_segment_base_lsn, current_wal_next_lsn)
             let ignored_wal_close: Result[Boolean, Text] = yaza_db_wal_log_close_v1(step_wal)
             let ignored_storage_close: Result[Boolean, Text] = yaza_db_storage_close_v1(transaction.storage)
             return err("YDBv1 explicit transaction rollback exceeded 65,536-record chain bound; reopen through recovery")
         var step_failed: Boolean = false
         arena_scope 8388608:
-            let step_wal: YazaDbWalLogV1 = YazaDbWalLogV1(transaction.wal.root, transaction.wal.db_uuid, current_wal_file, current_wal_segment_index, current_wal_segment_base_lsn, current_wal_next_lsn)
+            let step_wal: YazaDbWalLogV1 = yaza_db_wal_log_plain_v1(transaction.wal.root, transaction.wal.db_uuid, current_wal_file, current_wal_segment_index, current_wal_segment_base_lsn, current_wal_next_lsn)
             let seg_res: Result[Number, Text] = yaza_db_wal_segment_count_for_v1(transaction.storage.root, transaction.storage.header.db_uuid)
             if not result_is_ok(seg_res):
                 set step_failed = true
@@ -1724,7 +1941,7 @@ fn yaza_db_write_transaction_undo_to_lsn_v1(transaction: YazaDbWriteTransactionV
                         set current_wal_next_lsn = app.log.next_lsn
                         set head_lsn = app.record.lsn
                         set cursor_lsn = rec.prev_lsn
-                elif rec.rec_type == yaza_db_wal_type_node_split_v1():
+                elif rec.rec_type == yaza_db_wal_type_node_split_v1() or rec.rec_type == yaza_db_wal_type_leaf_split_delta_v1():
                     let app_res: Result[YazaDbWalAppendV1, Text] = yaza_db_checkpoint_append_node_split_undo_clr_v1(transaction.storage, step_wal, transaction.txn_id, head_lsn, rec.lsn, seg_count)
                     if not result_is_ok(app_res):
                         set step_failed = true
@@ -1745,13 +1962,13 @@ fn yaza_db_write_transaction_undo_to_lsn_v1(transaction: YazaDbWriteTransactionV
                     set step_failed = true
                     let ignored_p: Boolean = list_try_push(failures, "YDBv1 rollback encountered a WAL record without an implemented inverse")
         if step_failed:
-            let fail_wal: YazaDbWalLogV1 = YazaDbWalLogV1(transaction.wal.root, transaction.wal.db_uuid, current_wal_file, current_wal_segment_index, current_wal_segment_base_lsn, current_wal_next_lsn)
+            let fail_wal: YazaDbWalLogV1 = yaza_db_wal_log_plain_v1(transaction.wal.root, transaction.wal.db_uuid, current_wal_file, current_wal_segment_index, current_wal_segment_base_lsn, current_wal_next_lsn)
             let ignored_wal_close: Result[Boolean, Text] = yaza_db_wal_log_close_v1(fail_wal)
             let ignored_storage_close: Result[Boolean, Text] = yaza_db_storage_close_v1(transaction.storage)
             if list_count(failures) > 0: return err(list_get(failures, 0))
             return err("YDBv1 rollback step failed; reopen through recovery")
         set steps = steps + 1
-    let out_wal: YazaDbWalLogV1 = YazaDbWalLogV1(transaction.wal.root, transaction.wal.db_uuid, current_wal_file, current_wal_segment_index, current_wal_segment_base_lsn, current_wal_next_lsn)
+    let out_wal: YazaDbWalLogV1 = yaza_db_wal_log_plain_v1(transaction.wal.root, transaction.wal.db_uuid, current_wal_file, current_wal_segment_index, current_wal_segment_base_lsn, current_wal_next_lsn)
     return ok(YazaDbWriteTransactionV1(transaction.storage, out_wal, transaction.txn_id, transaction.commit_ts, head_lsn, transaction.pending_pages, transaction.pending_keys_hex, transaction.pending_rows_hex, true))
 
 fn yaza_db_write_transaction_abort_v1(transaction: YazaDbWriteTransactionV1) -> Result[YazaDbWriteCommitV1, Text]:

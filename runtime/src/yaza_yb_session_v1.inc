@@ -120,34 +120,29 @@ static int yaza_yb_buf_append_v1(YazaYbBufV1 *b, const void *src, size_t n) {
     return 1;
 }
 
-static int yaza_yb_b64_append_v1(YazaYbBufV1 *dst, const unsigned char *src, size_t len) {
-    static const char tbl[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    const size_t enc_len = ((len + 2U) / 3U) * 4U;
-    if (!yaza_yb_buf_ensure_v1(dst, enc_len)) return 0;
-    size_t i = 0;
-    while (i + 3U <= len) {
-        const uint32_t v = ((uint32_t)src[i] << 16) | ((uint32_t)src[i + 1] << 8) | (uint32_t)src[i + 2];
-        dst->data[dst->len++] = (unsigned char)tbl[(v >> 18) & 0x3F];
-        dst->data[dst->len++] = (unsigned char)tbl[(v >> 12) & 0x3F];
-        dst->data[dst->len++] = (unsigned char)tbl[(v >> 6) & 0x3F];
-        dst->data[dst->len++] = (unsigned char)tbl[v & 0x3F];
-        i += 3U;
+static int yaza_yb_escape_append_v1(YazaYbBufV1 *dst, const unsigned char *src, size_t len) {
+    if (len == 0U) return 1;
+    if (src == NULL) return 0;
+    size_t run_start = 0;
+    for (size_t i = 0; i < len; ++i) {
+        const unsigned char c = src[i];
+        const char *esc = NULL;
+        if (c == '\\') esc = "\\\\";
+        else if (c == '|') esc = "\\p";
+        else if (c == '\n') esc = "\\n";
+        else if (c == '\r') esc = "\\r";
+        else if (c == '\0') esc = "\\0";
+        if (esc != NULL) {
+            if (i > run_start && !yaza_yb_buf_append_v1(dst, (const char *)(src + run_start), i - run_start)) {
+                return 0;
+            }
+            if (!yaza_yb_buf_append_v1(dst, esc, 2U)) return 0;
+            run_start = i + 1U;
+        }
     }
-    const size_t rem = len - i;
-    if (rem == 1U) {
-        const uint32_t v = ((uint32_t)src[i] << 16);
-        dst->data[dst->len++] = (unsigned char)tbl[(v >> 18) & 0x3F];
-        dst->data[dst->len++] = (unsigned char)tbl[(v >> 12) & 0x3F];
-        dst->data[dst->len++] = '=';
-        dst->data[dst->len++] = '=';
-    } else if (rem == 2U) {
-        const uint32_t v = ((uint32_t)src[i] << 16) | ((uint32_t)src[i + 1] << 8);
-        dst->data[dst->len++] = (unsigned char)tbl[(v >> 18) & 0x3F];
-        dst->data[dst->len++] = (unsigned char)tbl[(v >> 12) & 0x3F];
-        dst->data[dst->len++] = (unsigned char)tbl[(v >> 6) & 0x3F];
-        dst->data[dst->len++] = '=';
+    if (len > run_start && !yaza_yb_buf_append_v1(dst, (const char *)(src + run_start), len - run_start)) {
+        return 0;
     }
-    dst->data[dst->len] = '\0';
     return 1;
 }
 
@@ -463,18 +458,18 @@ static YazaTextV1 *yaza_yb_session_query_impl_v1(
         !yaza_yb_text_is_cstr_safe_v1(db_dir, 4096) || db_dir->length == 0 ||
         !yaza_yb_text_is_cstr_safe_v1(db_name, 255) || db_name->length == 0 ||
         sql == NULL || (sql->length > 0 && sql->data == NULL) || sql->length == 0 ||
-        sql->length > 65536 || typed_params == NULL) {
+        sql->length > 524288 || typed_params == NULL) {
         return yaza_yb_prefixed_text_v1("UNAVAIL:", (const unsigned char *)"invalid arguments", 17);
     }
 
     const uint64_t param_count = yaza_list_v1_count_typed(typed_params, "TextList", sizeof(YazaTextV1 *));
-    if (param_count > 4096) {
-        return yaza_yb_prefixed_text_v1("ERR:", (const unsigned char *)"parameter count exceeds 4096", 28);
+    if (param_count > 16384) {
+        return yaza_yb_prefixed_text_v1("ERR:", (const unsigned char *)"parameter count exceeds 16384", 29);
     }
 
     YazaYbBufV1 req = {0};
-    if (!yaza_yb_buf_append_v1(&req, "Q1|", 3) ||
-        !yaza_yb_b64_append_v1(&req, sql->data, (size_t)sql->length)) {
+    if (!yaza_yb_buf_append_v1(&req, "E1|", 3) ||
+        !yaza_yb_escape_append_v1(&req, sql->data, (size_t)sql->length)) {
         free(req.data);
         return yaza_yb_prefixed_text_v1("UNAVAIL:", (const unsigned char *)"oom encoding sql", 16);
     }
@@ -492,7 +487,7 @@ static YazaTextV1 *yaza_yb_session_query_impl_v1(
             return yaza_yb_prefixed_text_v1("ERR:", (const unsigned char *)"invalid SQL bind parameter", 26);
         }
         if (!yaza_yb_buf_append_v1(&req, "|", 1) ||
-            !yaza_yb_b64_append_v1(&req, p->data ? p->data : (const unsigned char *)"", (size_t)p->length)) {
+            !yaza_yb_escape_append_v1(&req, p->data ? p->data : (const unsigned char *)"", (size_t)p->length)) {
             free(req.data);
             return yaza_yb_prefixed_text_v1("UNAVAIL:", (const unsigned char *)"oom encoding param", 18);
         }

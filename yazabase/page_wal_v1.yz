@@ -166,31 +166,58 @@ fn yaza_db_storage_validate_leaf_page_allocated_v1(storage: YazaDbStorageHandleV
     if not allocated: return err("YDBv1 leaf mutation target page is not allocated")
     return ok(true)
 
-fn yaza_db_storage_validate_index_page_allocated_v1(storage: YazaDbStorageHandleV1, page_id: Number) -> Result[Boolean, Text]:
+fn yaza_db_storage_find_overlay_v1(overlay_page_ids: List[Number], target: Number) -> Number:
+    var i: Number = 0
+    while i < list_count(overlay_page_ids):
+        if list_get(overlay_page_ids, i) == target:
+            return i
+        set i = i + 1
+    return -1
+
+fn yaza_db_storage_validate_index_page_allocated_with_overlay_v1(storage: YazaDbStorageHandleV1, page_id: Number, overlay_page_ids: List[Number], overlay_pages: List[Bytes]) -> Result[Boolean, Text]:
     if page_id < 2 or page_id >= storage.header.page_count: return err("YDBv1 index page ID is outside the published database")
     let address: YazaDbBitmapAddressV1 = yaza_db_bitmap_address_v1(page_id)?
     if address.is_bitmap_page or address.bitmap_page_id >= storage.header.page_count: return err("YDBv1 index page cannot be a BITMAP or unmapped page")
-    let bitmap: Bytes = yaza_db_storage_read_page_v1(storage.file, storage.header, address.bitmap_page_id)?
+    var bitmap: Bytes = bytes_empty()
+    let ov_idx: Number = yaza_db_storage_find_overlay_v1(overlay_page_ids, address.bitmap_page_id)
+    if ov_idx >= 0:
+        set bitmap = list_get(overlay_pages, ov_idx)
+    else:
+        set bitmap = yaza_db_storage_read_page_v1(storage.file, storage.header, address.bitmap_page_id)?
     let allocated: Boolean = yaza_db_bitmap_page_bit_v1(bitmap, address.bit_index, address.bitmap_page_id)?
     if not allocated: return err("YDBv1 index page is not allocated")
     return ok(true)
 
-fn yaza_db_storage_redo_page_set_image_v1(storage: YazaDbStorageHandleV1, page_id: Number, record_lsn: Number, image: Bytes, wal_end_lsn: Number) -> Result[Boolean, Text]:
+fn yaza_db_storage_validate_index_page_allocated_v1(storage: YazaDbStorageHandleV1, page_id: Number) -> Result[Boolean, Text]:
+    return yaza_db_storage_validate_index_page_allocated_with_overlay_v1(storage, page_id, List[Number](), List[Bytes]())
+
+fn yaza_db_storage_redo_page_set_image_core_v1(storage: YazaDbStorageHandleV1, page_id: Number, record_lsn: Number, image: Bytes, wal_end_lsn: Number, allow_uninitialized_zero: Boolean) -> Result[Boolean, Text]:
     if record_lsn < 1 or record_lsn >= wal_end_lsn: return err("YDBv1 page-set redo LSN is outside the recovered WAL range")
     let image_header: YazaDbPageHeaderV1 = yaza_db_page_header_decode_v1(image, page_id)?
     if image_header.page_lsn != record_lsn or (image_header.page_type != 1 and image_header.page_type != 2 and image_header.page_type != 4): return err("YDBv1 page-set redo image has an invalid type or page LSN")
     let ignored_allocated: Boolean = yaza_db_storage_validate_index_page_allocated_v1(storage, page_id)?
-    let current: Bytes = yaza_db_storage_read_page_v1(storage.file, storage.header, page_id)?
-    let current_header_result: Result[YazaDbPageHeaderV1, Text] = yaza_db_page_header_decode_v1(current, page_id)
-    if result_is_ok(current_header_result):
-        let current_header: YazaDbPageHeaderV1 = result_unwrap(current_header_result)
-        if current_header.page_lsn > record_lsn: return ok(true)
-        if current_header.page_lsn == record_lsn:
-            if not bytes_equal(current, image): return err("YDBv1 page LSN matches a page-set record but the bytes differ")
-            return ok(true)
+    let current_res: Result[Bytes, Text] = yaza_db_storage_read_page_v1(storage.file, storage.header, page_id)
+    if result_is_ok(current_res):
+        let current: Bytes = result_unwrap(current_res)
+        let current_header_result: Result[YazaDbPageHeaderV1, Text] = yaza_db_page_header_decode_v1(current, page_id)
+        if result_is_ok(current_header_result):
+            let current_header: YazaDbPageHeaderV1 = result_unwrap(current_header_result)
+            if current_header.page_lsn > record_lsn: return ok(true)
+            if current_header.page_lsn == record_lsn:
+                if not bytes_equal(current, image): return err("YDBv1 page LSN matches a page-set record but the bytes differ")
+                return ok(true)
+    elif allow_uninitialized_zero:
+        let raw_current: Bytes = yaza_db_storage_read_raw_page_v1(storage.file, storage.header, page_id)?
+        if not yaza_db_wal_bytes_all_zero_v1(raw_current):
+            return err(result_unwrap_error(current_res))
+    else:
+        return err(result_unwrap_error(current_res))
     let written: Number = yaza_db_storage_write_page_sync_v1(storage.file, storage.header, image)?
     if written != yaza_db_page_size_v1(): return err("YDBv1 page-set redo write was incomplete")
     return ok(true)
+
+fn yaza_db_storage_redo_page_set_image_v1(storage: YazaDbStorageHandleV1, page_id: Number, record_lsn: Number, image: Bytes, wal_end_lsn: Number) -> Result[Boolean, Text]:
+    return yaza_db_storage_redo_page_set_image_core_v1(storage, page_id, record_lsn, image, wal_end_lsn, false)
 
 fn yaza_db_storage_redo_node_split_v1(storage: YazaDbStorageHandleV1, record: YazaDbWalRecordV1, wal_end_lsn: Number) -> Result[Boolean, Text]:
     if record.rec_type != yaza_db_wal_type_node_split_v1(): return err("YDBv1 structural redo requires a NODE_SPLIT record")
@@ -201,7 +228,7 @@ fn yaza_db_storage_redo_node_split_v1(storage: YazaDbStorageHandleV1, record: Ya
     var index: Number = 0
     while index < list_count(split.pages):
         let page: YazaDbWalNodeSplitPageV1 = list_get(split.pages, index)
-        let applied: Boolean = yaza_db_storage_redo_page_set_image_v1(storage, page.page_id, record.lsn, page.after_image, wal_end_lsn)?
+        let applied: Boolean = yaza_db_storage_redo_page_set_image_core_v1(storage, page.page_id, record.lsn, page.after_image, wal_end_lsn, not page.has_before_image)?
         set index = index + 1
     return ok(true)
 
@@ -218,7 +245,7 @@ fn yaza_db_storage_redo_node_split_compensation_v1(storage: YazaDbStorageHandleV
         set index = index + 1
     return ok(true)
 
-fn yaza_db_storage_append_node_split_v1(storage: YazaDbStorageHandleV1, wal: YazaDbWalLogV1, txn_id: Number, prev_lsn: Number, pages: List[YazaDbWalNodeSplitPageV1]) -> Result[YazaDbWalAppendV1, Text]:
+fn yaza_db_storage_append_node_split_with_overlay_v1(storage: YazaDbStorageHandleV1, wal: YazaDbWalLogV1, txn_id: Number, prev_lsn: Number, pages: List[YazaDbWalNodeSplitPageV1], overlay_page_ids: List[Number], overlay_pages: List[Bytes], sync_wal: Boolean) -> Result[YazaDbWalAppendV1, Text]:
     if txn_id < 1 or prev_lsn < 0 or storage.root != wal.root or not bytes_equal(storage.header.db_uuid, wal.db_uuid): return err("YDBv1 NODE_SPLIT writer requires a valid matching transaction and database")
     let page_count: Number = list_count(pages)
     if page_count < 2 or page_count > yaza_db_wal_node_split_max_pages_v1(): return err("YDBv1 NODE_SPLIT writer page count is outside its recovery bound")
@@ -226,22 +253,43 @@ fn yaza_db_storage_append_node_split_v1(storage: YazaDbStorageHandleV1, wal: Yaz
     let record_length: Number = yaza_db_wal_header_size_v1() + payload_size
     let record_lsn: Number = yaza_db_wal_record_lsn_for_append_v1(wal, record_length)?
     let payload: Bytes = yaza_db_wal_node_split_payload_encode_v1(record_lsn, pages)?
+    let after_types_res: Result[List[Number], Text] = list_try_new()
+    let after_levels_res: Result[List[Number], Text] = list_try_new()
+    if not result_is_ok(after_types_res) or not result_is_ok(after_levels_res): return err("YDBv1 NODE_SPLIT could not allocate page metadata cache")
+    let after_types: List[Number] = result_unwrap(after_types_res)
+    let after_levels: List[Number] = result_unwrap(after_levels_res)
+    let _rt: Boolean = list_try_reserve(after_types, page_count)
+    let _rl: Boolean = list_try_reserve(after_levels, page_count)
     var max_level: Number = 0
     var index: Number = 0
     while index < page_count:
         let page: YazaDbWalNodeSplitPageV1 = list_get(pages, index)
-        let ignored_allocated: Boolean = yaza_db_storage_validate_index_page_allocated_v1(storage, page.page_id)?
+        let ignored_allocated: Boolean = yaza_db_storage_validate_index_page_allocated_with_overlay_v1(storage, page.page_id, overlay_page_ids, overlay_pages)?
         if page.has_before_image:
-            let current: Bytes = yaza_db_storage_read_page_v1(storage.file, storage.header, page.page_id)?
+            var current: Bytes = bytes_empty()
+            let cur_ov_idx: Number = yaza_db_storage_find_overlay_v1(overlay_page_ids, page.page_id)
+            if cur_ov_idx >= 0:
+                set current = list_get(overlay_pages, cur_ov_idx)
+            else:
+                set current = yaza_db_storage_read_page_v1(storage.file, storage.header, page.page_id)?
             if not bytes_equal(current, page.before_image): return err("YDBv1 NODE_SPLIT before-image does not match the current durable page")
         let after_header: YazaDbPageHeaderV1 = yaza_db_page_header_decode_v1(page.after_image, page.page_id)?
         if after_header.page_type != 4 and after_header.level > max_level: set max_level = after_header.level
+        if not list_try_push(after_types, after_header.page_type) or not list_try_push(after_levels, after_header.level):
+            return err("YDBv1 NODE_SPLIT could not cache split page metadata")
         set index = index + 1
     let input_record: YazaDbWalRecordV1 = YazaDbWalRecordV1(0, prev_lsn, txn_id, yaza_db_wal_type_node_split_v1(), 0, payload)
-    let appended: YazaDbWalAppendV1 = yaza_db_wal_log_append_v1(wal, input_record)?
+    var appended_res: Result[YazaDbWalAppendV1, Text] = err("YDBv1 NODE_SPLIT WAL append path not selected")
+    if sync_wal:
+        set appended_res = yaza_db_wal_log_append_trusted_node_split_v1(wal, input_record)
+    else:
+        set appended_res = yaza_db_wal_log_append_trusted_node_split_unflushed_v1(wal, input_record)
+    let appended: YazaDbWalAppendV1 = appended_res?
     if appended.record.lsn != record_lsn:
         let ignored_close: Result[Boolean, Text] = yaza_db_wal_log_close_v1(appended.log)
         return err("YDBv1 NODE_SPLIT WAL assigned an unexpected record LSN; reopen before reuse")
+    if not sync_wal:
+        return ok(appended)
     var level: Number = 0
     while level <= max_level:
         var image_phase: Number = 0
@@ -249,12 +297,13 @@ fn yaza_db_storage_append_node_split_v1(storage: YazaDbStorageHandleV1, wal: Yaz
             set index = 0
             while index < page_count:
                 let page: YazaDbWalNodeSplitPageV1 = list_get(pages, index)
-                let after_header: YazaDbPageHeaderV1 = yaza_db_page_header_decode_v1(page.after_image, page.page_id)?
-                var should_write: Boolean = after_header.page_type != 4 and after_header.level == level
+                let after_type: Number = list_get(after_types, index)
+                let after_level: Number = list_get(after_levels, index)
+                var should_write: Boolean = after_type != 4 and after_level == level
                 if image_phase == 0 and page.has_before_image: set should_write = false
                 if image_phase == 1 and not page.has_before_image: set should_write = false
                 if should_write:
-                    let written: Result[Number, Text] = yaza_db_storage_write_page_sync_v1(storage.file, storage.header, page.after_image)
+                    let written: Result[Number, Text] = yaza_db_storage_write_validated_page_v1(storage.file, storage.header, page.page_id, page.after_image)
                     if not result_is_ok(written) or result_unwrap(written) != yaza_db_page_size_v1():
                         let ignored_close: Result[Boolean, Text] = yaza_db_wal_log_close_v1(appended.log)
                         return err("YDBv1 NODE_SPLIT WAL is durable but a B+Tree page write failed; reopen to replay the page set")
@@ -264,14 +313,17 @@ fn yaza_db_storage_append_node_split_v1(storage: YazaDbStorageHandleV1, wal: Yaz
     set index = 0
     while index < page_count:
         let page: YazaDbWalNodeSplitPageV1 = list_get(pages, index)
-        let after_header: YazaDbPageHeaderV1 = yaza_db_page_header_decode_v1(page.after_image, page.page_id)?
-        if after_header.page_type == 4:
-            let written: Result[Number, Text] = yaza_db_storage_write_page_sync_v1(storage.file, storage.header, page.after_image)
+        let after_type: Number = list_get(after_types, index)
+        if after_type == 4:
+            let written: Result[Number, Text] = yaza_db_storage_write_validated_page_v1(storage.file, storage.header, page.page_id, page.after_image)
             if not result_is_ok(written) or result_unwrap(written) != yaza_db_page_size_v1():
                 let ignored_close: Result[Boolean, Text] = yaza_db_wal_log_close_v1(appended.log)
                 return err("YDBv1 NODE_SPLIT WAL is durable but the META root publication failed; reopen to replay the page set")
         set index = index + 1
     return ok(appended)
+
+fn yaza_db_storage_append_node_split_v1(storage: YazaDbStorageHandleV1, wal: YazaDbWalLogV1, txn_id: Number, prev_lsn: Number, pages: List[YazaDbWalNodeSplitPageV1]) -> Result[YazaDbWalAppendV1, Text]:
+    return yaza_db_storage_append_node_split_with_overlay_v1(storage, wal, txn_id, prev_lsn, pages, List[Number](), List[Bytes](), true)
 
 fn yaza_db_storage_redo_leaf_image_v1(storage: YazaDbStorageHandleV1, page_id: Number, record_lsn: Number, image: Bytes, wal_end_lsn: Number) -> Result[Boolean, Text]:
     if record_lsn < 1 or record_lsn >= wal_end_lsn: return err("YDBv1 leaf redo LSN is outside the recovered WAL range")
