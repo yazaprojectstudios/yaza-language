@@ -246,14 +246,7 @@ fn yaza_db_write_int_le_v1(output: Bytes, offset: Number, value: Number, width: 
     return remainder == 0
 
 fn yaza_db_write_bytes_v1(output: Bytes, offset: Number, source: Bytes) -> Boolean:
-    let source_length: Number = bytes_length(source)
-    let output_length: Number = bytes_length(output)
-    if offset < 0 or output_length < source_length or offset > output_length - source_length: return false
-    var index: Number = 0
-    while index < source_length:
-        if not bytes_try_set(output, offset + index, bytes_get(source, index)): return false
-        set index = index + 1
-    return true
+    return bytes_try_copy(output, offset, source)
 
 fn yaza_db_read_file_header_v1(input: Bytes) -> Result[YazaDbFileHeaderV1, Text]:
     if bytes_length(input) != yaza_db_page_size_v1(): return err("YDBv1 file-header copy must occupy one 16 KiB page")
@@ -609,15 +602,15 @@ fn yaza_db_page_insert_sorted_slots_bulk_v1(page: Bytes, full_keys: List[Bytes],
             let record_size: Number = suffix_len + payload_len
             let new_data_start: Number = cur_data_start - record_size
             if new_data_start < slot_offset + slot_size: return err("YDBv1 page has insufficient free space")
-            var si: Number = 0
-            while si < suffix_len:
-                if not bytes_try_set(appended_page, new_data_start + si, bytes_get(full_key, prefix_len + si)): return err("YDBv1 slot key suffix could not be written")
-                set si = si + 1
+            if prefix_len == 0:
+                if not bytes_try_copy(appended_page, new_data_start, full_key): return err("YDBv1 slot key suffix could not be written")
+            else:
+                var si: Number = 0
+                while si < suffix_len:
+                    if not bytes_try_set(appended_page, new_data_start + si, bytes_get(full_key, prefix_len + si)): return err("YDBv1 slot key suffix could not be written")
+                    set si = si + 1
             let payload_dst: Number = new_data_start + suffix_len
-            var pyi: Number = 0
-            while pyi < payload_len:
-                if not bytes_try_set(appended_page, payload_dst + pyi, bytes_get(payload, pyi)): return err("YDBv1 slot payload could not be written")
-                set pyi = pyi + 1
+            if not bytes_try_copy(appended_page, payload_dst, payload): return err("YDBv1 slot payload could not be written")
             var b0: Number = 0
             var b1: Number = 0
             var b2: Number = 0
@@ -850,52 +843,106 @@ fn yaza_db_page_rebuild_leaf_range_v1(source: Bytes, page_id: Number, page_lsn: 
     let source_header: YazaDbPageHeaderV1 = yaza_db_page_header_decode_v1(source, -1)?
     if source_header.page_type != 1: return err("YDBv1 leaf range rebuild requires a LEAF page")
     if page_id < 2 or page_lsn < source_header.page_lsn or start_index < 0 or end_index > source_header.count or start_index >= end_index: return err("YDBv1 leaf rebuild range, page ID, or LSN is invalid")
-    let page: Bytes = yaza_db_page_new_v1(page_id, page_lsn, 1, 0)?
-    var prefix: Bytes = bytes_from_text("")
-    if source_header.prefix_len > 0:
-        set prefix = bytes_try_slice(source, yaza_db_page_size_v1() - source_header.prefix_len, source_header.prefix_len)?
-        let ignored_prefix: Number = yaza_db_page_set_prefix_v1(page, prefix)?
+    var low_length: Number = 0
+    var high_length: Number = 0
+    if has_low_fence:
+        set low_length = bytes_length(low_fence)
+        if low_length < 1 or low_length > 2048: return err("YDBv1 low fence length is outside the key limit")
+    if has_high_fence:
+        set high_length = bytes_length(high_fence)
+        if high_length < 1 or high_length > 2048: return err("YDBv1 high fence length is outside the key limit")
+    if has_low_fence and has_high_fence and yaza_db_compare_bytes_v1(low_fence, high_fence) > 0: return err("YDBv1 low fence sorts after the high fence")
+    let page_size: Number = yaza_db_page_size_v1()
+    let hdr_size: Number = yaza_db_page_header_size_v1()
+    let slot_size: Number = yaza_db_page_slot_size_v1()
+    let page: Bytes = bytes_try_new_zeroed(page_size)?
+    if not yaza_db_write_uint_le_v1(page, 0, page_lsn, 8): return err("YDBv1 page LSN could not be written")
+    if not bytes_try_set(page, 12, 1) or not bytes_try_set(page, 13, 0): return err("YDBv1 page type or level could not be written")
+    if not yaza_db_write_uint_le_v1(page, 40, page_id, 8): return err("YDBv1 page ID could not be written")
+    var cur_data_start: Number = page_size
+    let prefix_len: Number = source_header.prefix_len
+    if prefix_len > 0:
+        set cur_data_start = page_size - prefix_len
+        if cur_data_start < hdr_size: return err("YDBv1 shared prefix overlaps the page header")
+        let prefix: Bytes = bytes_try_slice(source, cur_data_start, prefix_len)?
+        if not bytes_try_copy(page, cur_data_start, prefix): return err("YDBv1 shared prefix could not be copied")
+        if not yaza_db_write_uint_le_v1(page, 20, prefix_len, 2): return err("YDBv1 shared-prefix length could not be written")
+    let out_count: Number = end_index - start_index
+    if out_count > 1361: return err("YDBv1 slot array is full")
     var index: Number = start_index
+    var out_index: Number = 0
     while index < end_index:
-        let descriptor: Number = yaza_db_page_header_size_v1() + index * yaza_db_page_slot_size_v1()
-        let slot_offset: Number = yaza_db_read_uint_le_v1(source, descriptor, 2)?
-        let key_length: Number = yaza_db_read_uint_le_v1(source, descriptor + 2, 2)?
-        let payload_length: Number = yaza_db_read_uint_le_v1(source, descriptor + 4, 2)?
-        let suffix: Bytes = bytes_try_slice(source, slot_offset, key_length)?
-        let payload: Bytes = bytes_try_slice(source, slot_offset + key_length, payload_length)?
-        var full_key: Bytes = suffix
-        if source_header.prefix_len > 0: set full_key = bytes_try_concat(prefix, suffix)?
-        let ignored_added_slot: Number = yaza_db_page_add_slot_v1(page, full_key, payload)?
+        let src_desc: Number = hdr_size + index * slot_size
+        let src_off: Number = yaza_db_read_uint_le_v1(source, src_desc, 2)?
+        let key_length: Number = yaza_db_read_uint_le_v1(source, src_desc + 2, 2)?
+        let payload_length: Number = yaza_db_read_uint_le_v1(source, src_desc + 4, 2)?
+        let rec_len: Number = key_length + payload_length
+        if key_length + prefix_len < 1 or key_length + prefix_len > 2048 or payload_length > 4096: return err("YDBv1 slot key or payload exceeds its page limit")
+        if src_off < hdr_size or rec_len > page_size - src_off: return err("YDBv1 source leaf slot range is invalid")
+        let new_data_start: Number = cur_data_start - rec_len
+        let dst_desc: Number = hdr_size + out_index * slot_size
+        if new_data_start < dst_desc + slot_size: return err("YDBv1 page has insufficient free space")
+        if rec_len > 0:
+            let rec_slice: Bytes = bytes_try_slice(source, src_off, rec_len)?
+            if not bytes_try_copy(page, new_data_start, rec_slice): return err("YDBv1 slot record could not be copied")
+        if not (bytes_try_set(page, dst_desc, new_data_start % 256) and bytes_try_set(page, dst_desc + 1, new_data_start / 256) and bytes_try_set(page, dst_desc + 2, key_length % 256) and bytes_try_set(page, dst_desc + 3, key_length / 256) and bytes_try_set(page, dst_desc + 4, payload_length % 256) and bytes_try_set(page, dst_desc + 5, payload_length / 256) and bytes_try_set(page, dst_desc + 6, bytes_get(source, src_desc + 6)) and bytes_try_set(page, dst_desc + 7, bytes_get(source, src_desc + 7)) and bytes_try_set(page, dst_desc + 8, bytes_get(source, src_desc + 8)) and bytes_try_set(page, dst_desc + 9, bytes_get(source, src_desc + 9))):
+            return err("YDBv1 slot descriptor could not be written")
+        set cur_data_start = new_data_start
+        set out_index = out_index + 1
         set index = index + 1
-    let finalized: Bytes = yaza_db_page_finalize_v1(page)?
-    return yaza_db_page_set_fences_v1(finalized, has_low_fence, low_fence, has_high_fence, high_fence)
+    let descriptor_end: Number = hdr_size + out_count * slot_size
+    let fence_start: Number = cur_data_start - low_length - high_length
+    if fence_start < descriptor_end: return err("YDBv1 page has insufficient room for its fences")
+    if has_low_fence and not bytes_try_copy(page, fence_start, low_fence): return err("YDBv1 low fence could not be written")
+    if has_high_fence and not bytes_try_copy(page, fence_start + low_length, high_fence): return err("YDBv1 high fence could not be written")
+    var low_offset: Number = 0
+    var high_offset: Number = 0
+    if has_low_fence: set low_offset = fence_start
+    if has_high_fence: set high_offset = fence_start + low_length
+    if not yaza_db_write_uint_le_v1(page, 14, out_count, 2): return err("YDBv1 slot count could not be written")
+    let space_used: Number = out_count * slot_size + page_size - fence_start
+    if not yaza_db_write_uint_le_v1(page, 16, space_used, 2): return err("YDBv1 fenced page space counter could not be written")
+    if not yaza_db_write_uint_le_v1(page, 18, fence_start, 2): return err("YDBv1 fenced page data start could not be written")
+    if not yaza_db_write_uint_le_v1(page, 24, low_offset, 2) or not yaza_db_write_uint_le_v1(page, 26, low_length, 2): return err("YDBv1 low-fence descriptor could not be written")
+    if not yaza_db_write_uint_le_v1(page, 28, high_offset, 2) or not yaza_db_write_uint_le_v1(page, 30, high_length, 2): return err("YDBv1 high-fence descriptor could not be written")
+    return yaza_db_page_finalize_v1(page)
 
-fn yaza_db_page_split_leaf_v1(page: Bytes, right_page_id: Number, split_lsn: Number) -> Result[YazaDbLeafSplitV1, Text]:
-    let header: YazaDbPageHeaderV1 = yaza_db_page_header_decode_v1(page, -1)?
+fn yaza_db_page_split_leaf_index_with_policy_v1(page: Bytes, header: YazaDbPageHeaderV1, validate_slots: Boolean, right_append: Boolean) -> Result[Number, Text]:
     if header.page_type != 1: return err("YDBv1 leaf split requires a LEAF page")
     if header.count < 2: return err("YDBv1 leaf split requires at least two slots")
-    if right_page_id < 2 or right_page_id > 4611686018427387903 or right_page_id == header.page_id: return err("YDBv1 leaf split right page ID is invalid")
-    if split_lsn <= header.page_lsn: return err("YDBv1 leaf split LSN must advance the source page")
     var prefix: Bytes = bytes_from_text("")
-    if header.prefix_len > 0: set prefix = bytes_try_slice(page, yaza_db_page_size_v1() - header.prefix_len, header.prefix_len)?
+    if validate_slots and header.prefix_len > 0: set prefix = bytes_try_slice(page, yaza_db_page_size_v1() - header.prefix_len, header.prefix_len)?
     var old_low: Bytes = bytes_from_text("")
     var old_high: Bytes = bytes_from_text("")
-    if header.low_fence_len > 0: set old_low = bytes_try_slice(page, header.low_fence_offset, header.low_fence_len)?
-    if header.high_fence_len > 0: set old_high = bytes_try_slice(page, header.high_fence_offset, header.high_fence_len)?
+    if validate_slots and header.low_fence_len > 0: set old_low = bytes_try_slice(page, header.low_fence_offset, header.low_fence_len)?
+    if validate_slots and header.high_fence_len > 0: set old_high = bytes_try_slice(page, header.high_fence_offset, header.high_fence_len)?
     var total_weight: Number = 0
+    var last_weight: Number = 0
+    var last_key_len: Number = 0
     var slot_index: Number = 0
     while slot_index < header.count:
         let descriptor: Number = yaza_db_page_header_size_v1() + slot_index * yaza_db_page_slot_size_v1()
-        let slot_offset: Number = yaza_db_read_uint_le_v1(page, descriptor, 2)?
         let key_length: Number = yaza_db_read_uint_le_v1(page, descriptor + 2, 2)?
         let payload_length: Number = yaza_db_read_uint_le_v1(page, descriptor + 4, 2)?
-        let suffix: Bytes = bytes_try_slice(page, slot_offset, key_length)?
-        var full_key: Bytes = suffix
-        if header.prefix_len > 0: set full_key = bytes_try_concat(prefix, suffix)?
-        if header.low_fence_len > 0 and yaza_db_compare_bytes_v1(full_key, old_low) < 0: return err("YDBv1 leaf contains a key below its low fence")
-        if header.high_fence_len > 0 and yaza_db_compare_bytes_v1(full_key, old_high) >= 0: return err("YDBv1 leaf contains a key at or above its high fence")
-        set total_weight = total_weight + yaza_db_page_slot_size_v1() + key_length + payload_length
+        if validate_slots:
+            let slot_offset: Number = yaza_db_read_uint_le_v1(page, descriptor, 2)?
+            let suffix: Bytes = bytes_try_slice(page, slot_offset, key_length)?
+            var full_key: Bytes = suffix
+            if header.prefix_len > 0: set full_key = bytes_try_concat(prefix, suffix)?
+            if header.low_fence_len > 0 and yaza_db_compare_bytes_v1(full_key, old_low) < 0: return err("YDBv1 leaf contains a key below its low fence")
+            if header.high_fence_len > 0 and yaza_db_compare_bytes_v1(full_key, old_high) >= 0: return err("YDBv1 leaf contains a key at or above its high fence")
+        let weight: Number = yaza_db_page_slot_size_v1() + key_length + payload_length
+        set total_weight = total_weight + weight
+        set last_weight = weight
+        set last_key_len = key_length + header.prefix_len
         set slot_index = slot_index + 1
+    let capacity: Number = yaza_db_page_size_v1() - yaza_db_page_header_size_v1()
+    if right_append and header.high_fence_len == 0 and header.count >= 4:
+        let right_left_weight: Number = total_weight - last_weight
+        let right_left_used: Number = right_left_weight + header.prefix_len + header.low_fence_len + last_key_len
+        let right_right_used: Number = last_weight + header.prefix_len + header.high_fence_len + last_key_len
+        if right_left_used <= capacity and right_right_used <= capacity:
+            return ok(header.count - 1)
     var left_weight: Number = 0
     var best_difference: Number = 9223372036854775807
     var split_index: Number = 0
@@ -909,7 +956,7 @@ fn yaza_db_page_split_leaf_v1(page: Bytes, right_page_id: Number, split_lsn: Num
         let right_weight: Number = total_weight - left_weight
         let left_used: Number = left_weight + header.prefix_len + header.low_fence_len + split_key_length
         let right_used: Number = right_weight + header.prefix_len + header.high_fence_len + split_key_length
-        if left_used <= yaza_db_page_size_v1() - yaza_db_page_header_size_v1() and right_used <= yaza_db_page_size_v1() - yaza_db_page_header_size_v1():
+        if left_used <= capacity and right_used <= capacity:
             var difference: Number = left_used - right_used
             if difference < 0: set difference = -difference
             if difference < best_difference:
@@ -917,6 +964,28 @@ fn yaza_db_page_split_leaf_v1(page: Bytes, right_page_id: Number, split_lsn: Num
                 set split_index = slot_index + 1
         set slot_index = slot_index + 1
     if split_index <= 0: return err("YDBv1 leaf cannot be split while preserving both fence ranges")
+    return ok(split_index)
+
+fn yaza_db_page_split_leaf_separator_with_policy_v1(page: Bytes, right_append: Boolean) -> Result[Bytes, Text]:
+    let header: YazaDbPageHeaderV1 = yaza_db_page_header_decode_v1(page, -1)?
+    let split_index: Number = yaza_db_page_split_leaf_index_with_policy_v1(page, header, false, right_append)?
+    let separator_slot: YazaDbPageSlotV1 = yaza_db_page_slot_from_validated_header_v1(page, header, split_index)?
+    return yaza_db_page_slot_key_from_validated_header_v1(page, header, separator_slot)
+
+fn yaza_db_page_split_leaf_separator_v1(page: Bytes) -> Result[Bytes, Text]:
+    return yaza_db_page_split_leaf_separator_with_policy_v1(page, false)
+
+fn yaza_db_page_split_leaf_with_policy_v1(page: Bytes, right_page_id: Number, split_lsn: Number, right_append: Boolean) -> Result[YazaDbLeafSplitV1, Text]:
+    let header: YazaDbPageHeaderV1 = yaza_db_page_header_decode_v1(page, -1)?
+    if header.page_type != 1: return err("YDBv1 leaf split requires a LEAF page")
+    if header.count < 2: return err("YDBv1 leaf split requires at least two slots")
+    if right_page_id < 2 or right_page_id > 4611686018427387903 or right_page_id == header.page_id: return err("YDBv1 leaf split right page ID is invalid")
+    if split_lsn <= header.page_lsn: return err("YDBv1 leaf split LSN must advance the source page")
+    var old_low: Bytes = bytes_from_text("")
+    var old_high: Bytes = bytes_from_text("")
+    if header.low_fence_len > 0: set old_low = bytes_try_slice(page, header.low_fence_offset, header.low_fence_len)?
+    if header.high_fence_len > 0: set old_high = bytes_try_slice(page, header.high_fence_offset, header.high_fence_len)?
+    let split_index: Number = yaza_db_page_split_leaf_index_with_policy_v1(page, header, true, right_append)?
     let separator_slot: YazaDbPageSlotV1 = yaza_db_page_slot_from_validated_header_v1(page, header, split_index)?
     let separator: Bytes = yaza_db_page_slot_key_from_validated_header_v1(page, header, separator_slot)?
     let left_page: Bytes = yaza_db_page_rebuild_leaf_range_v1(page, header.page_id, split_lsn, 0, split_index, header.low_fence_len > 0, old_low, true, separator)?
@@ -925,6 +994,9 @@ fn yaza_db_page_split_leaf_v1(page: Bytes, right_page_id: Number, split_lsn: Num
     let right_header: YazaDbPageHeaderV1 = yaza_db_page_header_decode_v1(right_page, right_page_id)?
     if left_header.count != split_index or right_header.count != header.count - split_index: return err("YDBv1 leaf split slot counts failed validation")
     return ok(YazaDbLeafSplitV1(left_page, right_page, separator, split_index, left_header.count, right_header.count))
+
+fn yaza_db_page_split_leaf_v1(page: Bytes, right_page_id: Number, split_lsn: Number) -> Result[YazaDbLeafSplitV1, Text]:
+    return yaza_db_page_split_leaf_with_policy_v1(page, right_page_id, split_lsn, false)
 
 fn yaza_db_page_inner_child_page_id_v1(payload: Bytes) -> Result[Number, Text]:
     if bytes_length(payload) != 8: return err("YDBv1 inner split child payload must be one 8-byte disk pointer")
@@ -1083,6 +1155,16 @@ fn yaza_db_page_grow_leaf_root_v1(source: Bytes, left_child_page_id: Number, rig
     if left_header.count != split.split_index or right_header.count != source_header.count - split.split_index: return err("YDBv1 leaf-grown root children did not preserve every source slot")
     return ok(YazaDbLeafRootGrowthV1(root_page, left_page, split.right_page, split.separator, split.split_index))
 
+fn yaza_db_page_max_slots_v1() -> Number:
+    return (yaza_db_page_size_v1() - yaza_db_page_header_size_v1()) / yaza_db_page_slot_size_v1()
+
+fn yaza_db_page_parent_has_room_for_split_v1(parent_header: YazaDbPageHeaderV1, separator_len: Number) -> Boolean:
+    if parent_header.page_type != 2 or parent_header.level < 1 or parent_header.prefix_len != 0: return false
+    if separator_len < 1 or separator_len > 2048: return false
+    if parent_header.count >= yaza_db_page_max_slots_v1() - 1: return false
+    let needed_end: Number = yaza_db_page_header_size_v1() + (parent_header.count + 1) * yaza_db_page_slot_size_v1() + separator_len + 8
+    return needed_end <= parent_header.data_start
+
 fn yaza_db_page_insert_leaf_split_into_parent_v1(parent: Bytes, page_lsn: Number, child_page_id: Number, separator: Bytes, right_page_id: Number) -> Result[Bytes, Text]:
     let header: YazaDbPageHeaderV1 = yaza_db_page_header_decode_v1(parent, -1)?
     if header.page_type != 2 or header.level < 1: return err("YDBv1 leaf-split parent update requires an INNER page")
@@ -1182,6 +1264,82 @@ fn yaza_db_page_insert_leaf_split_into_parent_v1(parent: Bytes, page_lsn: Number
         let left_slot: YazaDbPageSlotV1 = yaza_db_page_slot_from_validated_header_v1(fenced, verified, new_index)?
         let routed_left_page_id: Number = yaza_db_page_inner_child_page_id_v1(left_slot.payload)?
         if routed_left_page_id != child_page_id or verified.upper != right_page_id * 2: return err("YDBv1 rebuilt split parent routes its upper child ranges incorrectly")
+    return ok(fenced)
+
+fn yaza_db_page_remove_leaf_split_from_parent_v1(parent: Bytes, page_lsn: Number, child_page_id: Number, separator: Bytes, right_page_id: Number) -> Result[Bytes, Text]:
+    let header: YazaDbPageHeaderV1 = yaza_db_page_header_decode_v1(parent, -1)?
+    if header.page_type != 2 or header.level < 1: return err("YDBv1 leaf-split parent undo requires an INNER page")
+    if page_lsn <= header.page_lsn: return err("YDBv1 leaf-split parent undo LSN must advance the parent")
+    if header.count < 1: return err("YDBv1 leaf-split parent undo requires at least one slot")
+    if child_page_id < 2 or right_page_id < 2 or child_page_id == right_page_id or child_page_id == header.page_id or right_page_id == header.page_id:
+        return err("YDBv1 leaf-split parent undo child IDs are invalid")
+    let upper_child_id: Number = header.upper / 2
+    let split_upper_child: Boolean = upper_child_id == right_page_id
+    var new_upper_child: Number = upper_child_id
+    var target_index: Number = -1
+    var old_high: Bytes = bytes_empty()
+    if split_upper_child:
+        let last_slot_idx: Number = header.count - 1
+        let last_slot: YazaDbPageSlotV1 = yaza_db_page_slot_from_validated_header_v1(parent, header, last_slot_idx)?
+        let last_key: Bytes = yaza_db_page_slot_key_from_validated_header_v1(parent, header, last_slot)?
+        let last_child: Number = yaza_db_page_inner_child_page_id_v1(last_slot.payload)?
+        if last_child != child_page_id or yaza_db_compare_bytes_v1(last_key, separator) != 0:
+            return err("YDBv1 leaf-split parent undo upper child slot mismatch")
+        set new_upper_child = child_page_id
+    else:
+        if header.count < 2: return err("YDBv1 leaf-split parent undo requires two adjacent slots for non-upper split")
+        var slot_index: Number = 0
+        while slot_index + 1 < header.count:
+            let cur_slot: YazaDbPageSlotV1 = yaza_db_page_slot_from_validated_header_v1(parent, header, slot_index)?
+            let cur_child: Number = yaza_db_page_inner_child_page_id_v1(cur_slot.payload)?
+            if cur_child == child_page_id:
+                if target_index >= 0: return err("YDBv1 leaf-split parent undo found duplicate child pointer")
+                let cur_key: Bytes = yaza_db_page_slot_key_from_validated_header_v1(parent, header, cur_slot)?
+                if yaza_db_compare_bytes_v1(cur_key, separator) != 0:
+                    return err("YDBv1 leaf-split parent undo separator mismatch")
+                let next_slot: YazaDbPageSlotV1 = yaza_db_page_slot_from_validated_header_v1(parent, header, slot_index + 1)?
+                let next_child: Number = yaza_db_page_inner_child_page_id_v1(next_slot.payload)?
+                if next_child != right_page_id:
+                    return err("YDBv1 leaf-split parent undo right child pointer mismatch")
+                set target_index = slot_index
+                set old_high = yaza_db_page_slot_key_from_validated_header_v1(parent, header, next_slot)?
+            set slot_index = slot_index + 1
+        if target_index < 0: return err("YDBv1 leaf-split parent undo could not locate split slots")
+    let rebuilt: Bytes = yaza_db_page_new_v1(header.page_id, page_lsn, 2, header.level)?
+    if not yaza_db_page_set_upper_v1(rebuilt, new_upper_child):
+        return err("YDBv1 leaf-split parent undo upper child could not be set")
+    if header.prefix_len > 0:
+        let prefix: Bytes = bytes_try_slice(parent, yaza_db_page_size_v1() - header.prefix_len, header.prefix_len)?
+        let ignored_prefix: Number = yaza_db_page_set_prefix_v1(rebuilt, prefix)?
+    var copy_idx: Number = 0
+    while copy_idx < header.count:
+        if split_upper_child:
+            if copy_idx < header.count - 1:
+                let old_slot: YazaDbPageSlotV1 = yaza_db_page_slot_from_validated_header_v1(parent, header, copy_idx)?
+                let old_key: Bytes = yaza_db_page_slot_key_from_validated_header_v1(parent, header, old_slot)?
+                let ignored_slot: Number = yaza_db_page_add_slot_v1(rebuilt, old_key, old_slot.payload)?
+        else:
+            if copy_idx == target_index:
+                let merged_ptr: Bytes = bytes_try_new_zeroed(8)?
+                if not yaza_db_write_uint_le_v1(merged_ptr, 0, child_page_id * 2, 8):
+                    return err("YDBv1 leaf-split parent undo child pointer could not be encoded")
+                let ignored_merged: Number = yaza_db_page_add_slot_v1(rebuilt, old_high, merged_ptr)?
+            elif copy_idx != target_index + 1:
+                let old_slot: YazaDbPageSlotV1 = yaza_db_page_slot_from_validated_header_v1(parent, header, copy_idx)?
+                let old_key: Bytes = yaza_db_page_slot_key_from_validated_header_v1(parent, header, old_slot)?
+                let ignored_slot: Number = yaza_db_page_add_slot_v1(rebuilt, old_key, old_slot.payload)?
+        set copy_idx = copy_idx + 1
+    let packed: Bytes = yaza_db_page_finalize_v1(rebuilt)?
+    var fenced: Bytes = packed
+    if header.low_fence_len > 0 or header.high_fence_len > 0:
+        var low_fence: Bytes = bytes_empty()
+        var high_fence: Bytes = bytes_empty()
+        if header.low_fence_len > 0: set low_fence = bytes_try_slice(parent, header.low_fence_offset, header.low_fence_len)?
+        if header.high_fence_len > 0: set high_fence = bytes_try_slice(parent, header.high_fence_offset, header.high_fence_len)?
+        set fenced = yaza_db_page_set_fences_v1(packed, header.low_fence_len > 0, low_fence, header.high_fence_len > 0, high_fence)?
+    let verified: YazaDbPageHeaderV1 = yaza_db_page_header_decode_v1(fenced, header.page_id)?
+    if verified.page_type != 2 or verified.level != header.level or verified.page_lsn != page_lsn or verified.count != header.count - 1 or verified.upper != new_upper_child * 2 or verified.prefix_len != header.prefix_len or verified.low_fence_len != header.low_fence_len or verified.high_fence_len != header.high_fence_len:
+        return err("YDBv1 leaf-split parent undo failed metadata verification")
     return ok(fenced)
 
 fn yaza_db_page_header_decode_v1(page: Bytes, expected_page_id: Number) -> Result[YazaDbPageHeaderV1, Text]:

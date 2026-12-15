@@ -283,7 +283,7 @@ fn yaza_api_execute_sql_with_params(session: YazaDbSessionV1, root_path: Text, d
     let err_msg: Text = exec_res.error_message
     if exec_res.session.is_open:
         return YazaApiSqlOutcomeV1(exec_res.session, none, err_msg)
-    var recovered: YazaDbSessionV1 = YazaDbSessionV1(-1, exec_res.session.storage, exec_res.session.wal, none, none, none, none, false, none)
+    var recovered: YazaDbSessionV1 = YazaDbSessionV1(-1, exec_res.session.storage, exec_res.session.wal, none, none, none, none, false, none, none)
     if root_path != "":
         let rec_root_result: Result[Number, Text] = root_open(root_path)
         if result_is_ok(rec_root_result):
@@ -851,6 +851,95 @@ fn yaza_api_handle_connection_ex(session: YazaDbSessionV1, root_path: Text, db_n
 fn yaza_api_handle_connection(session: YazaDbSessionV1, db_name: Text, conn: Number, auth_secret: Text) -> Result[YazaDbSessionV1, Text]:
     return yaza_api_handle_connection_ex(session, "", db_name, conn, auth_secret, monotonic_ms(), 0)
 
+fn yaza_api_text_list_contains_v1(items: TextList, target: Text) -> Boolean:
+    var i: Number = 0
+    while i < list_count(items):
+        if list_get(items, i) == target:
+            return true
+        set i = i + 1
+    return false
+
+fn yaza_api_path_is_stateless_v1(method: Text, path: Text) -> Boolean:
+    if method == "OPTIONS":
+        return true
+    if path == "/readyz" or path == "/healthz" or path == "/livez":
+        return true
+    if path == "/config" or path == "/api/v1/config":
+        return true
+    if path == "/metrics" or path == "/api/v1/metrics":
+        return true
+    if path == "/api/v1/auth/token" or path == "/api/v1/protected":
+        return true
+    if path != "/api/v1/sql" and path != "/api/v1/sql/group-commit" and path != "/api/v1/tables" and not text_starts_with(path, "/api/v1/tables/"):
+        return true
+    return false
+
+fn yaza_api_session_can_scoped_read_v1(session: YazaDbSessionV1) -> Boolean:
+    return session.is_open and not yaza_db_session_has_dirty_overlay_v1(session) and option_is_some(session.plan_cache) and option_is_some(session.catalog_cache) and option_is_some(session.index_rows_cache) and not option_is_some(session.explicit_tx)
+
+fn yaza_api_extract_sql_from_request_v1(request: HttpRequest) -> Text:
+    if text_starts_with(request.body_text, "{"):
+        let sql_opt: Option[Text] = json_extract_string(request.body_text, "sql")
+        if option_is_some(sql_opt):
+            return option_unwrap(sql_opt)
+        return request.body_text
+    return text_trim(request.body_text)
+
+fn yaza_api_try_scoped_http_request_v1(req_id_num: Number, session: YazaDbSessionV1, root_path: Text, db_name: Text, auth_secret: Text, state: YazaApiServerStateV1, node_role: Text, cors_origin: Text, warm_sqls: TextList) -> Number:
+    # Returns 1 when handled completely inside a bounded child arena (0 bytes retained),
+    # or 0 when the outer loop must execute it to update session caches or writes.
+    var handled: Number = 0
+    arena_scope 16777216:
+        let req_id: Text = "req-" + number_text(monotonic_ms()) + "-" + number_text(state.req_count)
+        let raw_res: Result[Bytes, Text] = server_req_raw(req_id_num)
+        if not result_is_ok(raw_res):
+            let err_r: HttpResponse = http_response_bad_request(result_unwrap_error(raw_res), true)
+            let _wr: Result[Boolean, Text] = server_req_respond(req_id_num, http_format_response_with_cors(err_r, req_id, false, cors_origin), true)
+            set handled = 1
+        else:
+            let raw_bytes: Bytes = result_unwrap(raw_res)
+            let wants_close: Boolean = http_request_wants_close(raw_bytes)
+            let parsed_res: Result[HttpRequest, Text] = http_parse_request(raw_bytes)
+            if not result_is_ok(parsed_res):
+                let err_r2: HttpResponse = http_response_bad_request(result_unwrap_error(parsed_res), true)
+                let _wr2: Result[Boolean, Text] = server_req_respond(req_id_num, http_format_response_with_cors(err_r2, req_id, false, cors_origin), true)
+                set handled = 1
+            else:
+                let req: HttpRequest = result_unwrap(parsed_res)
+                var effective_req_id: Text = req.x_request_id
+                if effective_req_id == "":
+                    set effective_req_id = req_id
+                if not yaza_api_accept_matches_allowed(req.accept, state.config.allowed_response_formats):
+                    let err_r3: HttpResponse = http_response_not_acceptable("requested format in Accept header is not supported by API policy", true)
+                    let _wr3: Result[Boolean, Text] = server_req_respond(req_id_num, http_format_response_with_cors(err_r3, effective_req_id, not wants_close, cors_origin), wants_close)
+                    set handled = 1
+                else:
+                    var can_scope: Boolean = yaza_api_path_is_stateless_v1(req.method, req.path)
+                    if not can_scope and yaza_api_session_can_scoped_read_v1(session):
+                        if req.method == "GET" and (req.path == "/api/v1/tables" or text_starts_with(req.path, "/api/v1/tables/")):
+                            set can_scope = true
+                        elif req.path == "/api/v1/sql" and req.method == "POST":
+                            let sql: Text = yaza_api_extract_sql_from_request_v1(req)
+                            if text_length(sql) > 0 and yaza_api_text_list_contains_v1(warm_sqls, sql):
+                                set can_scope = true
+                    if can_scope:
+                        let routed_res: Result[YazaApiSessionResponseV1, Text] = yaza_api_route_request_state_with_role_v1(session, root_path, db_name, req, auth_secret, state, node_role)
+                        var out_resp: HttpResponse = http_response_internal_error("internal error", true)
+                        var keep_in_scope: Boolean = true
+                        if result_is_ok(routed_res):
+                            let routed: YazaApiSessionResponseV1 = result_unwrap(routed_res)
+                            if not routed.session.is_open and session.is_open:
+                                set keep_in_scope = false
+                            else:
+                                set out_resp = routed.response
+                        else:
+                            set out_resp = http_response_internal_error(result_unwrap_error(routed_res), true)
+                        if keep_in_scope:
+                            let wire: Bytes = http_format_response_with_cors(out_resp, effective_req_id, not wants_close, cors_origin)
+                            let _wr4: Result[Boolean, Text] = server_req_respond(req_id_num, wire, wants_close)
+                            set handled = 1
+    return handled
+
 # Multi-reactor HTTP/1.1 serve loop returning the live updated database session.
 fn yaza_api_serve_loop_config_session(session: YazaDbSessionV1, root_path: Text, db_name: Text, config: ApiServiceConfig, max_requests: Number, auth_secret: Text, node_role: Text) -> Result[YazaApiServeResultV1, Text]:
     let h: Text = text_trim(config.bind_host)
@@ -860,6 +949,7 @@ fn yaza_api_serve_loop_config_session(session: YazaDbSessionV1, root_path: Text,
     var current_session: YazaDbSessionV1 = session
     var current_state: YazaApiServerStateV1 = yaza_api_server_state_with_config(config)
     let cors_origin: Text = env_get("YAZABASE_CORS_ORIGIN")
+    var warm_sqls: TextList = text_list()
     while (max_requests <= 0 or current_state.req_count < max_requests) and not async_shutdown_requested():
         let next_res: Result[Number, Text] = server_next_request(srv, 100)
         if not result_is_ok(next_res):
@@ -870,25 +960,30 @@ fn yaza_api_serve_loop_config_session(session: YazaDbSessionV1, root_path: Text,
         if req_id_num == 0:
             continue
         set current_state.req_count = current_state.req_count + 1
+        if yaza_api_try_scoped_http_request_v1(req_id_num, current_session, root_path, db_name, auth_secret, current_state, node_role, cors_origin, warm_sqls) == 1:
+            continue
         let req_id: Text = "req-" + number_text(monotonic_ms()) + "-" + number_text(current_state.req_count)
         let raw_res: Result[Bytes, Text] = server_req_raw(req_id_num)
         if not result_is_ok(raw_res):
-            let err_r: HttpResponse = http_response_bad_request(result_unwrap_error(raw_res), true)
-            let _wr: Result[Boolean, Text] = server_req_respond(req_id_num, http_format_response_with_cors(err_r, req_id, false, cors_origin), true)
+            arena_scope 4194304:
+                let err_r: HttpResponse = http_response_bad_request(result_unwrap_error(raw_res), true)
+                let _wr: Result[Boolean, Text] = server_req_respond(req_id_num, http_format_response_with_cors(err_r, req_id, false, cors_origin), true)
             continue
         let raw_bytes: Bytes = result_unwrap(raw_res)
         let wants_close: Boolean = http_request_wants_close(raw_bytes)
         let parsed_res: Result[HttpRequest, Text] = http_parse_request(raw_bytes)
         if not result_is_ok(parsed_res):
-            let err_r2: HttpResponse = http_response_bad_request(result_unwrap_error(parsed_res), true)
-            let _wr2: Result[Boolean, Text] = server_req_respond(req_id_num, http_format_response_with_cors(err_r2, req_id, false, cors_origin), true)
+            arena_scope 4194304:
+                let err_r2: HttpResponse = http_response_bad_request(result_unwrap_error(parsed_res), true)
+                let _wr2: Result[Boolean, Text] = server_req_respond(req_id_num, http_format_response_with_cors(err_r2, req_id, false, cors_origin), true)
             continue
         let req: HttpRequest = result_unwrap(parsed_res)
         var effective_req_id: Text = req.x_request_id
         if effective_req_id == "": set effective_req_id = req_id
         if not yaza_api_accept_matches_allowed(req.accept, current_state.config.allowed_response_formats):
-            let err_r3: HttpResponse = http_response_not_acceptable("requested format in Accept header is not supported by API policy", true)
-            let _wr3: Result[Boolean, Text] = server_req_respond(req_id_num, http_format_response_with_cors(err_r3, effective_req_id, not wants_close, cors_origin), wants_close)
+            arena_scope 4194304:
+                let err_r3: HttpResponse = http_response_not_acceptable("requested format in Accept header is not supported by API policy", true)
+                let _wr3: Result[Boolean, Text] = server_req_respond(req_id_num, http_format_response_with_cors(err_r3, effective_req_id, not wants_close, cors_origin), wants_close)
             continue
         let routed_res: Result[YazaApiSessionResponseV1, Text] = yaza_api_route_request_state_with_role_v1(current_session, root_path, db_name, req, auth_secret, current_state, node_role)
         var out_resp: HttpResponse = http_response_internal_error("internal error", true)
@@ -896,10 +991,20 @@ fn yaza_api_serve_loop_config_session(session: YazaDbSessionV1, root_path: Text,
             let routed: YazaApiSessionResponseV1 = result_unwrap(routed_res)
             set current_session = routed.session
             set out_resp = routed.response
+            if req.path == "/api/v1/sql" and req.method == "POST":
+                let sql: Text = yaza_api_extract_sql_from_request_v1(req)
+                if not yaza_db_server_sql_is_write_v1(sql) and out_resp.status_code == 200 and text_length(sql) > 0:
+                    if list_count(warm_sqls) < 64 and not yaza_api_text_list_contains_v1(warm_sqls, sql):
+                        list_push(warm_sqls, sql)
+                else:
+                    set warm_sqls = text_list()
+            elif req.method != "GET":
+                set warm_sqls = text_list()
         else:
             set out_resp = http_response_internal_error(result_unwrap_error(routed_res), true)
-        let wire: Bytes = http_format_response_with_cors(out_resp, effective_req_id, not wants_close, cors_origin)
-        let _wr4: Result[Boolean, Text] = server_req_respond(req_id_num, wire, wants_close)
+        arena_scope 4194304:
+            let wire: Bytes = http_format_response_with_cors(out_resp, effective_req_id, not wants_close, cors_origin)
+            let _wr4: Result[Boolean, Text] = server_req_respond(req_id_num, wire, wants_close)
         let ckpt_res: Result[YazaDbSessionV1, Text] = yaza_db_server_maybe_checkpoint_v1(current_session, 33554432)
         if result_is_ok(ckpt_res):
             set current_session = result_unwrap(ckpt_res)

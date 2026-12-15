@@ -298,6 +298,13 @@ static int64_t yaza_rt_v1_user_arg_count = 0;
 static YazaTextV1 *yaza_rt_v1_arguments = NULL;
 static _Atomic int yaza_rt_v1_exit_registered = 0;
 static _Atomic uint64_t yaza_rt_v1_process_reserved = 0;
+/* Stdout buffer: with the default small stdio buffer every few log lines cost one blocking
+   write on the shared stdout lock, which throttles all server worker threads that log. */
+#define YAZA_RT_V1_STDOUT_BUFFER_BYTES (64u * 1024u)
+#define YAZA_RT_V1_STDOUT_FLUSH_INTERVAL_MS 100
+static char yaza_rt_v1_stdout_buffer[YAZA_RT_V1_STDOUT_BUFFER_BYTES];
+static _Atomic int64_t yaza_rt_v1_stdout_last_flush_ms = 0;
+static _Atomic int yaza_rt_v1_stdout_buffered = 0;
 static _Atomic uint64_t yaza_rt_v1_process_peak_reserved = 0;
 static _Atomic uint64_t yaza_rt_v1_process_scope_count = 0;
 #if defined(YAZA_RT_V1_BENCH_GLOBAL_PROCESS_LIVE_METRICS)
@@ -849,6 +856,35 @@ static int yaza_rt_v1_load_environment_config(void) {
     return 1;
 }
 
+static void yaza_rt_v1_configure_stdout(void) {
+    if (stdout == NULL) return;
+    const int fd = fileno(stdout);
+    if (fd < 0) return;
+#if defined(_WIN32)
+    if (_isatty(fd)) return;
+#else
+    if (isatty(fd)) return;
+#endif
+    if (setvbuf(stdout, yaza_rt_v1_stdout_buffer, _IOFBF, sizeof(yaza_rt_v1_stdout_buffer)) == 0) {
+        atomic_store_explicit(&yaza_rt_v1_stdout_last_flush_ms, yaza_rt_v1_monotonic_ms(), memory_order_relaxed);
+        atomic_store_explicit(&yaza_rt_v1_stdout_buffered, 1, memory_order_release);
+    }
+}
+
+/* Keep buffered log delay bounded: flush at most once per interval, so a sparse log line
+   appears within 100 ms while a busy log still flushes with the 64 KiB buffer. */
+static void yaza_rt_v1_flush_stdout_if_due(void) {
+    if (!atomic_load_explicit(&yaza_rt_v1_stdout_buffered, memory_order_acquire)) return;
+    const int64_t now = yaza_rt_v1_monotonic_ms();
+    int64_t last = atomic_load_explicit(&yaza_rt_v1_stdout_last_flush_ms, memory_order_relaxed);
+    if (now - last < YAZA_RT_V1_STDOUT_FLUSH_INTERVAL_MS) return;
+    if (!atomic_compare_exchange_strong_explicit(&yaza_rt_v1_stdout_last_flush_ms, &last, now,
+            memory_order_relaxed, memory_order_relaxed)) {
+        return;
+    }
+    (void)fflush(stdout);
+}
+
 void yaza_rt_v1_init(void) {
     if (!atomic_load_explicit(&yaza_rt_v1_initialized, memory_order_acquire)) {
         while (atomic_flag_test_and_set_explicit(&yaza_rt_v1_init_lock, memory_order_acquire)) {
@@ -859,6 +895,7 @@ void yaza_rt_v1_init(void) {
                 abort();
             }
             yaza_rt_v1_program_arena.root = &yaza_rt_v1_program_arena;
+            yaza_rt_v1_configure_stdout();
             atomic_store_explicit(&yaza_rt_v1_initialized, 1, memory_order_release);
 #if defined(SIGPIPE)
             (void)signal(SIGPIPE, SIG_IGN);
@@ -2345,6 +2382,7 @@ int32_t yaza_rt_v1_say_text(const YazaTextV1 *text) {
     const size_t length = (size_t)text->length;
     const size_t written = length == 0 ? 0 : fwrite(text->data, 1, length, stdout);
     if (written != length || fputc('\n', stdout) == EOF) return -1;
+    yaza_rt_v1_flush_stdout_if_due();
     return text->length >= INT32_MAX ? INT32_MAX : (int32_t)text->length + 1;
 }
 
@@ -3893,6 +3931,224 @@ uint64_t yaza_bytes_v1_ydbv1_checksum_zeroed_range(const unsigned char *data, ui
     return yaza_bytes_v1_ydbv1_checksum_impl(data, length, (uint64_t)zero_offset, (uint64_t)zero_length);
 }
 
+static inline uint16_t yaza_ydbv1_read_u16_le(const unsigned char *p) {
+    return (uint16_t)p[0] | ((uint16_t)p[1] << 8);
+}
+
+static inline int yaza_ydbv1_read_signed_le(const unsigned char *page, uint64_t off, uint64_t page_len, uint64_t width, int64_t *out) {
+    if (width != 2 && width != 4 && width != 8) return 0;
+    if (off > page_len || width > page_len - off) return 0;
+    const unsigned char *p = page + off;
+    if (width == 2) {
+        uint16_t u = (uint16_t)p[0] | ((uint16_t)p[1] << 8);
+        int16_t s;
+        memcpy(&s, &u, sizeof(s));
+        *out = (int64_t)s;
+        return 1;
+    }
+    if (width == 4) {
+        uint32_t u = (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+        int32_t s;
+        memcpy(&s, &u, sizeof(s));
+        *out = (int64_t)s;
+        return 1;
+    }
+    uint64_t u = (uint64_t)p[0] | ((uint64_t)p[1] << 8) | ((uint64_t)p[2] << 16) | ((uint64_t)p[3] << 24) |
+                 ((uint64_t)p[4] << 32) | ((uint64_t)p[5] << 40) | ((uint64_t)p[6] << 48) | ((uint64_t)p[7] << 56);
+    int64_t s;
+    memcpy(&s, &u, sizeof(s));
+    *out = s;
+    return 1;
+}
+
+static inline int yaza_ydbv1_cmp_op(int64_t lhs, int op, int64_t rhs) {
+    if (op == 1) return lhs == rhs;
+    if (op == 2) return lhs != rhs;
+    if (op == 3) return lhs < rhs;
+    if (op == 4) return lhs <= rhs;
+    if (op == 5) return lhs > rhs;
+    return lhs >= rhs;
+}
+
+int64_t yaza_bytes_v1_ydbv1_leaf_direct_agg(const unsigned char *page, uint64_t page_len, unsigned char *state, uint64_t state_len) {
+    if (page == NULL || state == NULL || page_len < 48 || page_len > YAZA_RT_V1_BYTES_MAX_BYTES || state_len < 176) {
+        return -1;
+    }
+    int64_t in[22];
+    memcpy(in, state, sizeof(in));
+    const int64_t direct_mode = in[0];
+    const int64_t slot_count = in[1];
+    const int64_t column_count = in[2];
+    const int64_t expected_fixed_len = in[3];
+    const int64_t expected_schema_tag = in[4];
+    const int64_t visible_ts = in[5];
+    const int64_t var_table_start = in[6];
+    const int64_t var_data_start = in[7];
+    const int64_t variable_count = in[8];
+    const uint64_t flags = (uint64_t)in[9];
+    const uint64_t fpack = (uint64_t)in[10];
+    const uint64_t tpack = (uint64_t)in[11];
+    const int64_t rhs1 = in[12];
+    const int64_t rhs2 = in[13];
+    const int64_t max_text_val_bytes = in[14];
+    const int64_t remaining_text_budget = in[15];
+
+    if ((direct_mode < 1 || direct_mode > 3) || slot_count < 0 || var_data_start < 24 ||
+        48 + (uint64_t)slot_count * 12 > page_len) {
+        return -1;
+    }
+
+    const int has_unused_null_bits = (flags & 1ULL) != 0;
+    const int has_filter = (flags & 2ULL) != 0;
+    const int leaf_all_pk_match = (flags & 4ULL) != 0;
+    const int is_pk_filter = (flags & 8ULL) != 0;
+    const int is_double = (flags & 16ULL) != 0;
+    const uint64_t allowed_null_mask = (flags >> 8) & 0xffULL;
+    const uint64_t last_null_byte_off = (flags >> 16) & 0xffffULL;
+    const int pred_kind = (int)((flags >> 32) & 0xfULL);
+    const int op1 = (int)((flags >> 36) & 0xfULL);
+    const int op2 = (int)((flags >> 40) & 0xfULL);
+    const int extreme_kind = (int)((flags >> 44) & 0xfULL);
+
+    const uint64_t pk_offset = fpack & 0xffffULL;
+    const uint64_t pk_width = (fpack >> 16) & 0xffULL;
+    const uint64_t pk_null_byte_off = (fpack >> 24) & 0xffffULL;
+    const uint8_t pk_null_mask = (uint8_t)((fpack >> 40) & 0xffULL);
+
+    const uint64_t target_offset = tpack & 0xffffULL;
+    const uint64_t target_width = (tpack >> 16) & 0xffULL;
+    const uint64_t target_null_byte_off = (tpack >> 24) & 0xffffULL;
+    const uint8_t target_null_mask = (uint8_t)((tpack >> 40) & 0xffULL);
+
+    int64_t matched_count = 0;
+    int64_t total_inline_text = 0;
+    int64_t agg_int = in[18];
+    double agg_double = 0.0;
+    memcpy(&agg_double, &in[19], sizeof(agg_double));
+    int64_t agg_has_value = in[20];
+
+    for (int64_t slot = 0; slot < slot_count; ++slot) {
+        const uint64_t desc = 48 + (uint64_t)slot * 12;
+        const uint64_t s_off = yaza_ydbv1_read_u16_le(page + desc);
+        const uint64_t k_len = yaza_ydbv1_read_u16_le(page + desc + 2);
+        const uint64_t pay_len = yaza_ydbv1_read_u16_le(page + desc + 4);
+        const uint64_t pay_off = s_off + k_len;
+        if (pay_len < (uint64_t)var_data_start || pay_off > page_len || pay_len > page_len - pay_off) {
+            return -1;
+        }
+        const unsigned char *pay = page + pay_off;
+        const uint64_t infomask = yaza_ydbv1_read_u16_le(pay + 16);
+        const int64_t stored_count = (int64_t)yaza_ydbv1_read_u16_le(pay + 18);
+        const int64_t stored_fixed_len = (int64_t)yaza_ydbv1_read_u16_le(pay + 20);
+        const int64_t schema_tag = (int64_t)yaza_ydbv1_read_u16_le(pay + 22);
+        if ((infomask != 0 && infomask != 4) || stored_count != column_count ||
+            stored_fixed_len != expected_fixed_len || schema_tag != expected_schema_tag || pay[7] >= 128) {
+            return -1;
+        }
+        int64_t ver_ts = 0;
+        if (!yaza_ydbv1_read_signed_le(pay, 0, pay_len, 8, &ver_ts) || ver_ts < 0 || ver_ts > visible_ts) {
+            return -1;
+        }
+        if (infomask == 4 && has_unused_null_bits) {
+            if (last_null_byte_off >= pay_len || pay[last_null_byte_off] > allowed_null_mask) {
+                return -1;
+            }
+        }
+        if (variable_count > 0 && pay_len >= (uint64_t)var_data_start + 28) {
+            for (int64_t vi = 0; vi < variable_count; ++vi) {
+                const uint64_t ve_off = (uint64_t)var_table_start + (uint64_t)vi * 2;
+                if (ve_off + 2 > pay_len) return -1;
+                const uint64_t vs_off = yaza_ydbv1_read_u16_le(pay + ve_off);
+                if (vs_off > 0) {
+                    if (vs_off > pay_len - 4) return -1;
+                    if (pay[vs_off] == 255 && pay[vs_off + 1] == 255 && pay[vs_off + 2] == 255 && pay[vs_off + 3] == 255) {
+                        return -1;
+                    }
+                }
+            }
+        }
+        if (has_filter && variable_count > 0) {
+            const int64_t row_inline_text = (int64_t)pay_len - var_data_start;
+            if (row_inline_text > max_text_val_bytes || row_inline_text > remaining_text_budget - total_inline_text) {
+                return -1;
+            }
+            total_inline_text += row_inline_text;
+        }
+        int pred_match = 1;
+        if (has_filter && !leaf_all_pk_match && pred_kind != 0) {
+            const int pk_is_null = (infomask == 4) && (pk_null_byte_off < pay_len) && ((pay[pk_null_byte_off] & pk_null_mask) != 0);
+            if (pk_is_null) {
+                if (is_pk_filter) return -1;
+                pred_match = 0;
+            } else if (pred_kind == 3) {
+                pred_match = 0;
+            } else {
+                int64_t pk_val = 0;
+                if (!yaza_ydbv1_read_signed_le(pay, pk_offset, pay_len, pk_width, &pk_val)) {
+                    return -1;
+                }
+                if (pred_kind == 1) {
+                    pred_match = yaza_ydbv1_cmp_op(pk_val, op1, rhs1);
+                } else {
+                    pred_match = yaza_ydbv1_cmp_op(pk_val, op1, rhs1) && yaza_ydbv1_cmp_op(pk_val, op2, rhs2);
+                }
+            }
+        }
+        if (pred_match) {
+            matched_count += 1;
+            if (direct_mode == 2) {
+                const int col_is_null = (infomask == 4) && (target_null_byte_off < pay_len) && ((pay[target_null_byte_off] & target_null_mask) != 0);
+                if (!col_is_null) {
+                    if (is_double) {
+                        int64_t fbits = 0;
+                        if (!yaza_ydbv1_read_signed_le(pay, target_offset, pay_len, 8, &fbits)) return -1;
+                        double fv = 0.0;
+                        memcpy(&fv, &fbits, sizeof(fv));
+                        agg_double += fv;
+                        agg_has_value = 1;
+                    } else {
+                        int64_t iv = 0;
+                        if (!yaza_ydbv1_read_signed_le(pay, target_offset, pay_len, target_width, &iv)) return -1;
+                        if (iv > 0 && agg_int > INT64_MAX - iv) return -2;
+                        if (iv < 0 && agg_int < INT64_MIN - iv) return -3;
+                        agg_int += iv;
+                        agg_has_value = 1;
+                    }
+                }
+            } else if (direct_mode == 3) {
+                const int col_is_null = (infomask == 4) && (target_null_byte_off < pay_len) && ((pay[target_null_byte_off] & target_null_mask) != 0);
+                if (!col_is_null) {
+                    if (is_double) {
+                        int64_t fbits = 0;
+                        if (!yaza_ydbv1_read_signed_le(pay, target_offset, pay_len, 8, &fbits)) return -1;
+                        double fv = 0.0;
+                        memcpy(&fv, &fbits, sizeof(fv));
+                        if (!agg_has_value || (extreme_kind == 3 && fv < agg_double) || (extreme_kind == 4 && fv > agg_double)) {
+                            agg_double = fv;
+                            agg_has_value = 1;
+                        }
+                    } else {
+                        int64_t iv = 0;
+                        if (!yaza_ydbv1_read_signed_le(pay, target_offset, pay_len, target_width, &iv)) return -1;
+                        if (!agg_has_value || (extreme_kind == 3 && iv < agg_int) || (extreme_kind == 4 && iv > agg_int)) {
+                            agg_int = iv;
+                            agg_has_value = 1;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    in[16] = matched_count;
+    in[17] = total_inline_text;
+    in[18] = agg_int;
+    memcpy(&in[19], &agg_double, sizeof(agg_double));
+    in[20] = agg_has_value;
+    memcpy(state + 128, &in[16], 40);
+    return slot_count;
+}
+
 int32_t yaza_bytes_v1_from_text_bounded(const YazaTextV1 *text, int64_t maximum_bytes, YazaBytesV1 *out_bytes, char **out_error) {
     if (text == NULL || out_bytes == NULL || out_error == NULL) {
         yaza_bytes_v1_fail("bytes_from_text_bounded received a null pointer");
@@ -5275,6 +5531,20 @@ int32_t yaza_bytes_v1_join(void *typed_bytes_list, YazaBytesV1 *out_bytes, char 
     return 1;
 }
 
+int32_t yaza_bytes_v1_try_copy(unsigned char *dst_data, uint64_t dst_length, int64_t offset, const unsigned char *src_data, uint64_t src_length) {
+    if (offset < 0 || (uint64_t)offset > dst_length || src_length > dst_length - (uint64_t)offset) {
+        return 0;
+    }
+    if (src_length == 0) {
+        return 1;
+    }
+    if (dst_data == NULL || src_data == NULL) {
+        return 0;
+    }
+    memmove(dst_data + (size_t)offset, src_data, (size_t)src_length);
+    return 1;
+}
+
 static int yaza_rt_v1_path_text(const YazaTextV1 *path, const char *operation) {
     if (path == NULL || path->data == NULL || path->length == 0 || path->length > 4096 ||
         memchr(path->data, '\0', (size_t)path->length) != NULL) {
@@ -6233,7 +6503,14 @@ typedef off_t yaza_vfs_off_t;
 #define yaza_vfs_v1_fstat_os fstat
 static int yaza_vfs_v1_fsync_os(int descriptor) {
 #if defined(__APPLE__) && defined(F_FULLFSYNC)
-    if (fcntl(descriptor, F_FULLFSYNC) == 0) {
+    static _Atomic int fullfsync_mode = 0;
+    int mode = atomic_load_explicit(&fullfsync_mode, memory_order_relaxed);
+    if (mode == 0) {
+        const char *env = getenv("YAZABASE_FULLFSYNC");
+        mode = (env != NULL && env[0] == '1' && env[1] == '\0') ? 2 : 1;
+        atomic_store_explicit(&fullfsync_mode, mode, memory_order_relaxed);
+    }
+    if (mode == 2 && fcntl(descriptor, F_FULLFSYNC) == 0) {
         return 0;
     }
 #endif

@@ -424,6 +424,10 @@ fn yaza_db_checkpoint_read_undo_record_v1(root: Number, db_uuid: Bytes, record_l
             let decoded: Result[YazaDbWalNodeSplitV1, Text] = yaza_db_wal_node_split_payload_decode_v1(record)
             if not result_is_ok(decoded): return output
             set operation = yaza_db_wal_type_node_split_v1()
+        elif record.rec_type == yaza_db_wal_type_leaf_split_delta_v1():
+            let decoded: Result[YazaDbWalLeafSplitDeltaV1, Text] = yaza_db_wal_leaf_split_delta_decode_v1(record)
+            if not result_is_ok(decoded): return output
+            set operation = yaza_db_wal_type_node_split_v1()
         set output = YazaDbCheckpointUndoRecordV1(record.lsn, record.prev_lsn, record.txn_id, record.rec_type, operation, page_id, bitmap_page_id, bit_index, undo_next_lsn, compensated_lsn)
     return output
 
@@ -449,7 +453,31 @@ fn yaza_db_checkpoint_transaction_page_state_before_v1(root: Number, db_uuid: By
         set steps = steps + 1
     return 2
 
-fn yaza_db_checkpoint_validate_node_split_allocations_v1(storage: YazaDbStorageHandleV1, record: YazaDbWalRecordV1, segment_count: Number, log_end_lsn: Number) -> Result[Boolean, Text]:
+fn yaza_db_checkpoint_wal_alloc_lookup_v1(alloc_page_ids: List[Number], alloc_states: List[Number], page_id: Number) -> Number:
+    var i: Number = 0
+    while i < list_count(alloc_page_ids):
+        if list_get(alloc_page_ids, i) == page_id:
+            return list_get(alloc_states, i)
+        set i = i + 1
+    return -1
+
+fn yaza_db_checkpoint_wal_alloc_set_v1(alloc_page_ids: List[Number], alloc_states: List[Number], page_id: Number, state: Number) -> Boolean:
+    var i: Number = 0
+    while i < list_count(alloc_page_ids):
+        if list_get(alloc_page_ids, i) == page_id:
+            return list_try_set(alloc_states, i, state)
+        set i = i + 1
+    if not list_try_push(alloc_page_ids, page_id):
+        return false
+    return list_try_push(alloc_states, state)
+
+fn yaza_db_checkpoint_page_allocated_in_analysis_v1(storage: YazaDbStorageHandleV1, page_id: Number, alloc_page_ids: List[Number], alloc_states: List[Number]) -> Result[Boolean, Text]:
+    let wal_state: Number = yaza_db_checkpoint_wal_alloc_lookup_v1(alloc_page_ids, alloc_states, page_id)
+    if wal_state >= 0:
+        return ok(wal_state == 1)
+    return yaza_db_storage_validate_leaf_page_allocated_v1(storage, page_id)
+
+fn yaza_db_checkpoint_validate_node_split_allocations_v1(storage: YazaDbStorageHandleV1, record: YazaDbWalRecordV1, segment_count: Number, log_end_lsn: Number, alloc_page_ids: List[Number], alloc_states: List[Number]) -> Result[Boolean, Text]:
     let split: YazaDbWalNodeSplitV1 = yaza_db_wal_node_split_payload_decode_v1(record)?
     var index: Number = 0
     while index < list_count(split.pages):
@@ -464,10 +492,31 @@ fn yaza_db_checkpoint_validate_node_split_allocations_v1(storage: YazaDbStorageH
         elif txn_page_state == 0:
             return err("YDBv1 NODE_SPLIT targets a page freed earlier in the transaction")
         elif txn_page_state == 2:
-            let bitmap: Bytes = yaza_db_storage_read_page_v1(storage.file, storage.header, address.bitmap_page_id)?
-            let allocated: Boolean = yaza_db_bitmap_page_bit_v1(bitmap, address.bit_index, address.bitmap_page_id)?
+            let allocated: Boolean = yaza_db_checkpoint_page_allocated_in_analysis_v1(storage, page.page_id, alloc_page_ids, alloc_states)?
             if not allocated: return err("YDBv1 NODE_SPLIT existing page is not allocated")
         set index = index + 1
+    return ok(true)
+
+fn yaza_db_checkpoint_validate_leaf_split_delta_page_alloc_v1(storage: YazaDbStorageHandleV1, record: YazaDbWalRecordV1, page_id: Number, is_new_page: Boolean, segment_count: Number, log_end_lsn: Number, alloc_page_ids: List[Number], alloc_states: List[Number]) -> Result[Boolean, Text]:
+    if page_id >= storage.header.page_count: return err("YDBv1 LEAF_SPLIT_DELTA references a page outside the published allocation")
+    let address: YazaDbBitmapAddressV1 = yaza_db_bitmap_address_v1(page_id)?
+    if address.is_bitmap_page or address.bitmap_page_id >= storage.header.page_count: return err("YDBv1 LEAF_SPLIT_DELTA references a BITMAP or unmapped page")
+    let txn_page_state: Number = yaza_db_checkpoint_transaction_page_state_before_v1(storage.root, storage.header.db_uuid, record.txn_id, record.prev_lsn, page_id, segment_count, log_end_lsn)
+    if txn_page_state < 0: return err("YDBv1 LEAF_SPLIT_DELTA allocation history is malformed or exceeds its bound")
+    if is_new_page:
+        if txn_page_state != 1: return err("YDBv1 LEAF_SPLIT_DELTA new right page lacks a preceding PAGE_ALLOC in its transaction")
+    elif txn_page_state == 0:
+        return err("YDBv1 LEAF_SPLIT_DELTA targets a page freed earlier in the transaction")
+    elif txn_page_state == 2:
+        let allocated: Boolean = yaza_db_checkpoint_page_allocated_in_analysis_v1(storage, page_id, alloc_page_ids, alloc_states)?
+        if not allocated: return err("YDBv1 LEAF_SPLIT_DELTA existing page is not allocated")
+    return ok(true)
+
+fn yaza_db_checkpoint_validate_leaf_split_delta_allocations_v1(storage: YazaDbStorageHandleV1, record: YazaDbWalRecordV1, segment_count: Number, log_end_lsn: Number, alloc_page_ids: List[Number], alloc_states: List[Number]) -> Result[Boolean, Text]:
+    let delta: YazaDbWalLeafSplitDeltaV1 = yaza_db_wal_leaf_split_delta_decode_v1(record)?
+    let _v1: Boolean = yaza_db_checkpoint_validate_leaf_split_delta_page_alloc_v1(storage, record, delta.leaf_page_id, false, segment_count, log_end_lsn, alloc_page_ids, alloc_states)?
+    let _v2: Boolean = yaza_db_checkpoint_validate_leaf_split_delta_page_alloc_v1(storage, record, delta.parent_page_id, false, segment_count, log_end_lsn, alloc_page_ids, alloc_states)?
+    let _v3: Boolean = yaza_db_checkpoint_validate_leaf_split_delta_page_alloc_v1(storage, record, delta.right_page_id, true, segment_count, log_end_lsn, alloc_page_ids, alloc_states)?
     return ok(true)
 
 fn yaza_db_checkpoint_validate_compensation_v1(root: Number, db_uuid: Bytes, compensation_lsn: Number, compensation_prev_lsn: Number, txn_id: Number, segment_count: Number, log_end_lsn: Number) -> Number:
@@ -548,6 +597,18 @@ fn yaza_db_checkpoint_validate_compensation_v1(root: Number, db_uuid: Bytes, com
                 if not result_is_ok(finalized_image) or not bytes_equal(result_unwrap(finalized_image), clr_page.image): return 3
                 set clr_index = clr_index + 1
             set split_index = split_index + 1
+    elif original.rec_type == yaza_db_wal_type_leaf_split_delta_v1():
+        if compensation.operation != yaza_db_wal_type_node_split_v1(): return 2
+        let original_step_result: Result[YazaDbCheckpointWalStepV1, Text] = yaza_db_checkpoint_read_wal_step_v1(root, db_uuid, original.lsn, segment_count, log_end_lsn)
+        let compensation_step_result: Result[YazaDbCheckpointWalStepV1, Text] = yaza_db_checkpoint_read_wal_step_v1(root, db_uuid, compensation.lsn, segment_count, log_end_lsn)
+        if not result_is_ok(original_step_result) or not result_is_ok(compensation_step_result): return 3
+        let original_step: YazaDbCheckpointWalStepV1 = result_unwrap(original_step_result)
+        let compensation_step: YazaDbCheckpointWalStepV1 = result_unwrap(compensation_step_result)
+        if not original_step.has_record or not compensation_step.has_record: return 3
+        let delta_result: Result[YazaDbWalLeafSplitDeltaV1, Text] = yaza_db_wal_leaf_split_delta_decode_v1(original_step.record)
+        let node_clr_result: Result[YazaDbWalNodeSplitCompensationV1, Text] = yaza_db_wal_node_split_compensation_payload_decode_v1(compensation_step.record)
+        if not result_is_ok(delta_result) or not result_is_ok(node_clr_result): return 3
+        if not yaza_db_delta_wal_validate_leaf_split_clr_v1(result_unwrap(delta_result), result_unwrap(node_clr_result)): return 3
     else:
         return 2
     var cursor_lsn: Number = compensation.prev_lsn
@@ -714,6 +775,11 @@ fn yaza_db_checkpoint_find_txn_slot_v1(keys: List[Number], txn_id: Number) -> Nu
     return -2 * capacity - 1
 
 fn yaza_db_checkpoint_scan_transaction_tail_v1(storage: YazaDbStorageHandleV1, wal: YazaDbWalLogV1, scan_lsn: Number, segment_count: Number, keys: List[Number], last_lsns: List[Number], states: List[Number]) -> Number:
+    let alloc_ids_res: Result[List[Number], Text] = list_try_new()
+    let alloc_states_res: Result[List[Number], Text] = list_try_new()
+    if not result_is_ok(alloc_ids_res) or not result_is_ok(alloc_states_res): return 20
+    let alloc_page_ids: List[Number] = result_unwrap(alloc_ids_res)
+    let alloc_states: List[Number] = result_unwrap(alloc_states_res)
     var seen_count: Number = 0
     var next_commit_ts: Number = storage.header.next_commit_ts
     var cursor_lsn: Number = scan_lsn
@@ -740,12 +806,8 @@ fn yaza_db_checkpoint_scan_transaction_tail_v1(storage: YazaDbStorageHandleV1, w
                                     let address: YazaDbBitmapAddressV1 = result_unwrap(address_result)
                                     if image.page_id >= storage.header.page_count or address.is_bitmap_page or address.bitmap_page_id >= storage.header.page_count: set step_code = 16
                                     else:
-                                        let bitmap_result: Result[Bytes, Text] = yaza_db_storage_read_page_v1(storage.file, storage.header, address.bitmap_page_id)
-                                        if not result_is_ok(bitmap_result): set step_code = 16
-                                        else:
-                                            let bitmap: Bytes = result_unwrap(bitmap_result)
-                                            let allocated_result: Result[Boolean, Text] = yaza_db_bitmap_page_bit_v1(bitmap, address.bit_index, address.bitmap_page_id)
-                                            if not result_is_ok(allocated_result) or not result_unwrap(allocated_result): set step_code = 16
+                                        let allocated_result: Result[Boolean, Text] = yaza_db_checkpoint_page_allocated_in_analysis_v1(storage, image.page_id, alloc_page_ids, alloc_states)
+                                        if not result_is_ok(allocated_result) or not result_unwrap(allocated_result): set step_code = 16
                         elif record.rec_type != yaza_db_wal_type_checkpoint_begin_v1() and record.rec_type != yaza_db_wal_type_checkpoint_end_v1() and record.rec_type != yaza_db_wal_type_skip_v1():
                             if record.txn_id < storage.header.next_txn_id: set step_code = 3
                             else:
@@ -782,6 +844,10 @@ fn yaza_db_checkpoint_scan_transaction_tail_v1(storage: YazaDbStorageHandleV1, w
                                         else:
                                             let payload: YazaDbPageSpaceRecordV1 = result_unwrap(payload_result)
                                             if payload.page_id >= storage.header.page_count or payload.bitmap_page_id >= storage.header.page_count: set step_code = 16
+                                            else:
+                                                var wal_state: Number = 0
+                                                if payload.operation == 1: set wal_state = 1
+                                                if not yaza_db_checkpoint_wal_alloc_set_v1(alloc_page_ids, alloc_states, payload.page_id, wal_state): set step_code = 8
                                     elif step_code == 0 and (record.rec_type == yaza_db_wal_type_leaf_insert_v1() or record.rec_type == yaza_db_wal_type_leaf_update_v1() or record.rec_type == yaza_db_wal_type_leaf_delete_v1()):
                                         let payload_result: Result[YazaDbWalLeafMutationV1, Text] = yaza_db_wal_leaf_mutation_payload_decode_v1(record)
                                         if not result_is_ok(payload_result): set step_code = 13
@@ -793,7 +859,7 @@ fn yaza_db_checkpoint_scan_transaction_tail_v1(storage: YazaDbStorageHandleV1, w
                                                 let address: YazaDbBitmapAddressV1 = result_unwrap(address_result)
                                                 if payload.page_id >= storage.header.page_count or address.is_bitmap_page or address.bitmap_page_id >= storage.header.page_count: set step_code = 16
                                                 else:
-                                                    let allocated_result: Result[Boolean, Text] = yaza_db_storage_validate_leaf_page_allocated_v1(storage, payload.page_id)
+                                                    let allocated_result: Result[Boolean, Text] = yaza_db_checkpoint_page_allocated_in_analysis_v1(storage, payload.page_id, alloc_page_ids, alloc_states)
                                                     if not result_is_ok(allocated_result) or not result_unwrap(allocated_result): set step_code = 16
                                     elif step_code == 0 and record.rec_type == yaza_db_wal_type_leaf_slot_delta_v1():
                                         let delta_res: Result[YazaDbWalLeafSlotDeltaV1, Text] = yaza_db_wal_leaf_slot_delta_decode_v1(record)
@@ -806,10 +872,13 @@ fn yaza_db_checkpoint_scan_transaction_tail_v1(storage: YazaDbStorageHandleV1, w
                                                 let address: YazaDbBitmapAddressV1 = result_unwrap(address_result)
                                                 if delta.page_id >= storage.header.page_count or address.is_bitmap_page or address.bitmap_page_id >= storage.header.page_count: set step_code = 16
                                                 else:
-                                                    let allocated_result: Result[Boolean, Text] = yaza_db_storage_validate_leaf_page_allocated_v1(storage, delta.page_id)
+                                                    let allocated_result: Result[Boolean, Text] = yaza_db_checkpoint_page_allocated_in_analysis_v1(storage, delta.page_id, alloc_page_ids, alloc_states)
                                                     if not result_is_ok(allocated_result) or not result_unwrap(allocated_result): set step_code = 16
                                     elif step_code == 0 and record.rec_type == yaza_db_wal_type_node_split_v1():
-                                        let split_result: Result[Boolean, Text] = yaza_db_checkpoint_validate_node_split_allocations_v1(storage, record, segment_count, wal.next_lsn)
+                                        let split_result: Result[Boolean, Text] = yaza_db_checkpoint_validate_node_split_allocations_v1(storage, record, segment_count, wal.next_lsn, alloc_page_ids, alloc_states)
+                                        if not result_is_ok(split_result): set step_code = 13
+                                    elif step_code == 0 and record.rec_type == yaza_db_wal_type_leaf_split_delta_v1():
+                                        let split_result: Result[Boolean, Text] = yaza_db_checkpoint_validate_leaf_split_delta_allocations_v1(storage, record, segment_count, wal.next_lsn, alloc_page_ids, alloc_states)
                                         if not result_is_ok(split_result): set step_code = 13
                                     elif step_code == 0 and record.rec_type == yaza_db_wal_type_compensation_v1():
                                         let version_result: Result[Number, Text] = yaza_db_read_uint_le_v1(record.payload, 0, 2)
@@ -821,6 +890,10 @@ fn yaza_db_checkpoint_scan_transaction_tail_v1(storage: YazaDbStorageHandleV1, w
                                                 let compensation: YazaDbCompensationPayloadV1 = result_unwrap(compensation_result)
                                                 if compensation.page_id >= storage.header.page_count or compensation.bitmap_page_id >= storage.header.page_count: set step_code = 16
                                                 elif yaza_db_checkpoint_validate_compensation_v1(storage.root, storage.header.db_uuid, record.lsn, record.prev_lsn, record.txn_id, segment_count, wal.next_lsn) != 0: set step_code = 14
+                                                else:
+                                                    var clr_state: Number = 0
+                                                    if compensation.operation == 1: set clr_state = 1
+                                                    if not yaza_db_checkpoint_wal_alloc_set_v1(alloc_page_ids, alloc_states, compensation.page_id, clr_state): set step_code = 8
                                         elif result_unwrap(version_result) == 2:
                                             let compensation_result: Result[YazaDbWalLeafCompensationV1, Text] = yaza_db_wal_leaf_compensation_payload_decode_v1(record)
                                             if not result_is_ok(compensation_result): set step_code = 13
@@ -832,7 +905,7 @@ fn yaza_db_checkpoint_scan_transaction_tail_v1(storage: YazaDbStorageHandleV1, w
                                                     let address: YazaDbBitmapAddressV1 = result_unwrap(address_result)
                                                     if compensation.page_id >= storage.header.page_count or address.is_bitmap_page or address.bitmap_page_id >= storage.header.page_count: set step_code = 16
                                                     else:
-                                                        let allocated_result: Result[Boolean, Text] = yaza_db_storage_validate_leaf_page_allocated_v1(storage, compensation.page_id)
+                                                        let allocated_result: Result[Boolean, Text] = yaza_db_checkpoint_page_allocated_in_analysis_v1(storage, compensation.page_id, alloc_page_ids, alloc_states)
                                                         if not result_is_ok(allocated_result) or not result_unwrap(allocated_result): set step_code = 16
                                                         elif yaza_db_checkpoint_validate_compensation_v1(storage.root, storage.header.db_uuid, record.lsn, record.prev_lsn, record.txn_id, segment_count, wal.next_lsn) != 0: set step_code = 14
                                         elif result_unwrap(version_result) == 3:
@@ -906,6 +979,9 @@ fn yaza_db_checkpoint_redo_transaction_tail_v1(storage: YazaDbStorageHandleV1, w
                         elif record.rec_type == yaza_db_wal_type_node_split_v1():
                             let applied: Result[Boolean, Text] = yaza_db_storage_redo_node_split_v1(storage, record, original_log_end)
                             if not result_is_ok(applied): set step_code = 8
+                        elif record.rec_type == yaza_db_wal_type_leaf_split_delta_v1():
+                            let applied: Result[Boolean, Text] = yaza_db_storage_redo_leaf_split_delta_v1(storage, record, original_log_end)
+                            if not result_is_ok(applied): set step_code = 8
                         elif record.rec_type == yaza_db_wal_type_full_page_image_v1():
                             let applied: Result[Boolean, Text] = yaza_db_storage_redo_page_image_v1(storage, record, original_log_end)
                             if not result_is_ok(applied): set step_code = 6
@@ -924,7 +1000,7 @@ fn yaza_db_checkpoint_validate_aborted_chain_v1(root: Number, db_uuid: Bytes, tx
         if steps >= 65536: return 2
         let record: YazaDbCheckpointUndoRecordV1 = yaza_db_checkpoint_read_undo_record_v1(root, db_uuid, cursor_lsn, segment_count, log_end_lsn)
         if record.lsn != cursor_lsn or record.txn_id != txn_id: return 1
-        if record.rec_type == yaza_db_wal_type_page_alloc_v1() or record.rec_type == yaza_db_wal_type_page_free_v1() or record.rec_type == yaza_db_wal_type_leaf_insert_v1() or record.rec_type == yaza_db_wal_type_leaf_update_v1() or record.rec_type == yaza_db_wal_type_leaf_delete_v1() or record.rec_type == yaza_db_wal_type_leaf_slot_delta_v1() or record.rec_type == yaza_db_wal_type_node_split_v1(): return 3
+        if record.rec_type == yaza_db_wal_type_page_alloc_v1() or record.rec_type == yaza_db_wal_type_page_free_v1() or record.rec_type == yaza_db_wal_type_leaf_insert_v1() or record.rec_type == yaza_db_wal_type_leaf_update_v1() or record.rec_type == yaza_db_wal_type_leaf_delete_v1() or record.rec_type == yaza_db_wal_type_leaf_slot_delta_v1() or record.rec_type == yaza_db_wal_type_node_split_v1() or record.rec_type == yaza_db_wal_type_leaf_split_delta_v1(): return 3
         elif record.rec_type == yaza_db_wal_type_compensation_v1(): set cursor_lsn = record.undo_next_lsn
         elif record.rec_type == yaza_db_wal_type_mtr_end_v1(): set cursor_lsn = record.prev_lsn
         else: return 4
@@ -1003,26 +1079,37 @@ fn yaza_db_checkpoint_append_node_split_undo_clr_v1(storage: YazaDbStorageHandle
     let step: YazaDbCheckpointWalStepV1 = yaza_db_checkpoint_read_wal_step_v1(storage.root, storage.header.db_uuid, original_lsn, segment_count, wal.next_lsn)?
     if not step.has_record or step.record.lsn != original_lsn or step.record.txn_id != txn_id: return err("YDBv1 NODE_SPLIT undo could not read its original transaction record")
     let original: YazaDbWalRecordV1 = step.record
-    let split: YazaDbWalNodeSplitV1 = yaza_db_wal_node_split_payload_decode_v1(original)?
-    var page_count: Number = 0
-    var index: Number = 0
-    while index < list_count(split.pages):
-        if list_get(split.pages, index).has_before_image: set page_count = page_count + 1
-        set index = index + 1
-    if page_count < 1: return err("YDBv1 NODE_SPLIT undo has no pre-existing page image to restore")
-    let clr_length: Number = yaza_db_wal_header_size_v1() + yaza_db_wal_node_split_compensation_payload_size_v1(page_count)
-    let clr_lsn: Number = yaza_db_wal_record_lsn_for_append_v1(wal, clr_length)?
-    var clr_pages: List[YazaDbWalPageSetImageV1] = List[YazaDbWalPageSetImageV1]()
-    set index = 0
-    while index < list_count(split.pages):
-        let split_page: YazaDbWalNodeSplitPageV1 = list_get(split.pages, index)
-        if split_page.has_before_image:
-            let image: Bytes = bytes_try_slice(split_page.before_image, 0, yaza_db_page_size_v1())?
-            if not yaza_db_write_uint_le_v1(image, 0, clr_lsn, 8): return err("YDBv1 NODE_SPLIT undo image LSN could not be stamped")
-            let stamped_image: Bytes = yaza_db_page_finalize_v1(image)?
-            if not list_try_push(clr_pages, YazaDbWalPageSetImageV1(split_page.page_id, stamped_image)): return err("YDBv1 NODE_SPLIT undo page list allocation failed")
-        set index = index + 1
-    let payload: Bytes = yaza_db_wal_node_split_compensation_payload_encode_v1(original.prev_lsn, original.lsn, clr_lsn, transaction_head_lsn, clr_pages)?
+    var clr_lsn: Number = 0
+    var payload: Bytes = bytes_empty()
+    if original.rec_type == yaza_db_wal_type_leaf_split_delta_v1():
+        let delta: YazaDbWalLeafSplitDeltaV1 = yaza_db_wal_leaf_split_delta_decode_v1(original)?
+        let clr_length: Number = yaza_db_wal_header_size_v1() + yaza_db_wal_node_split_compensation_payload_size_v1(2)
+        set clr_lsn = yaza_db_wal_record_lsn_for_append_v1(wal, clr_length)?
+        let delta_clr_pages: List[YazaDbWalPageSetImageV1] = yaza_db_delta_wal_build_leaf_split_undo_pages_v1(storage, clr_lsn, delta)?
+        set payload = yaza_db_wal_node_split_compensation_payload_encode_v1(original.prev_lsn, original.lsn, clr_lsn, transaction_head_lsn, delta_clr_pages)?
+    else:
+        let split: YazaDbWalNodeSplitV1 = yaza_db_wal_node_split_payload_decode_v1(original)?
+        var page_count: Number = 0
+        var index: Number = 0
+        while index < list_count(split.pages):
+            if list_get(split.pages, index).has_before_image: set page_count = page_count + 1
+            set index = index + 1
+        if page_count < 1: return err("YDBv1 NODE_SPLIT undo has no pre-existing page image to restore")
+        let clr_length: Number = yaza_db_wal_header_size_v1() + yaza_db_wal_node_split_compensation_payload_size_v1(page_count)
+        set clr_lsn = yaza_db_wal_record_lsn_for_append_v1(wal, clr_length)?
+        let split_clr_pages_res: Result[List[YazaDbWalPageSetImageV1], Text] = list_try_new()
+        if not result_is_ok(split_clr_pages_res): return err("YDBv1 NODE_SPLIT undo page list allocation failed")
+        let split_clr_pages: List[YazaDbWalPageSetImageV1] = result_unwrap(split_clr_pages_res)
+        set index = 0
+        while index < list_count(split.pages):
+            let split_page: YazaDbWalNodeSplitPageV1 = list_get(split.pages, index)
+            if split_page.has_before_image:
+                let image: Bytes = bytes_try_slice(split_page.before_image, 0, yaza_db_page_size_v1())?
+                if not yaza_db_write_uint_le_v1(image, 0, clr_lsn, 8): return err("YDBv1 NODE_SPLIT undo image LSN could not be stamped")
+                let stamped_image: Bytes = yaza_db_page_finalize_v1(image)?
+                if not list_try_push(split_clr_pages, YazaDbWalPageSetImageV1(split_page.page_id, stamped_image)): return err("YDBv1 NODE_SPLIT undo page list allocation failed")
+            set index = index + 1
+        set payload = yaza_db_wal_node_split_compensation_payload_encode_v1(original.prev_lsn, original.lsn, clr_lsn, transaction_head_lsn, split_clr_pages)?
     let input_record: YazaDbWalRecordV1 = YazaDbWalRecordV1(0, transaction_head_lsn, txn_id, yaza_db_wal_type_compensation_v1(), 0, payload)
     let appended: YazaDbWalAppendV1 = yaza_db_wal_log_append_v1(wal, input_record)?
     if appended.record.lsn != clr_lsn:
@@ -1116,7 +1203,7 @@ fn yaza_db_checkpoint_undo_losers_v1(storage: YazaDbStorageHandleV1, initial_wal
                     if not list_try_set(transaction_heads, selected_slot, appended.record.lsn) or not list_try_set(cursors, selected_slot, record.prev_lsn):
                         let ignored_close: Result[Boolean, Text] = yaza_db_wal_log_close_v1(current_wal)
                         return err("YDBv1 loser leaf undo could not advance its transaction cursor")
-                elif record.rec_type == yaza_db_wal_type_node_split_v1():
+                elif record.rec_type == yaza_db_wal_type_node_split_v1() or record.rec_type == yaza_db_wal_type_leaf_split_delta_v1():
                     let appended_result: Result[YazaDbWalAppendV1, Text] = yaza_db_checkpoint_append_node_split_undo_clr_v1(storage, current_wal, txn_id, transaction_head_lsn, record.lsn, segment_count)
                     if not result_is_ok(appended_result):
                         let ignored_close: Result[Boolean, Text] = yaza_db_wal_log_close_v1(current_wal)
@@ -1262,7 +1349,7 @@ fn yaza_db_checkpoint_recover_transaction_tail_v1(storage: YazaDbStorageHandleV1
     if has_published_state:
         let published_header: YazaDbFileHeaderV1 = YazaDbFileHeaderV1(storage.header.db_uuid, published_checkpoint_lsn, published_next_txn_id, published_next_commit_ts, published_catalog_root, published_page_count, published_flags)
         set updated_storage = YazaDbStorageHandleV1(storage.root, published_storage_file, storage.lock, storage.identity_lock, published_header)
-        set updated_wal = YazaDbWalLogV1(wal.root, wal.db_uuid, published_wal_file, published_wal_segment_index, published_wal_segment_base_lsn, published_wal_next_lsn)
+        set updated_wal = yaza_db_wal_log_plain_v1(wal.root, wal.db_uuid, published_wal_file, published_wal_segment_index, published_wal_segment_base_lsn, published_wal_next_lsn)
     if analysis_code == 1: return err("YDBv1 transaction recovery could not decode the WAL tail")
     if analysis_code == 2: return err("YDBv1 transaction recovery WAL scan made no forward progress")
     if analysis_code == 3: return err("YDBv1 WAL transaction ID predates the published checkpoint counter")
@@ -1294,9 +1381,11 @@ fn yaza_db_checkpoint_recover_transaction_tail_v1(storage: YazaDbStorageHandleV1
     if redo_code == 5: return err("YDBv1 redo encountered an unsupported transaction operation")
     if redo_code == 6: return err("YDBv1 FULL_PAGE_IMAGE redo failed")
     if redo_code == 7: return err("YDBv1 transactional LEAF page redo failed")
+    if redo_code == 8: return err("YDBv1 structural NODE_SPLIT or LEAF_SPLIT_DELTA redo failed")
     if undo_code != 0: return err("YDBv1 loser transaction undo failed; reopen to resume recovery")
     if publish_code == 1: return err("YDBv1 recovered commit counter exceeds the signed timestamp range")
     if publish_code == 2: return err("YDBv1 recovery replay and undo completed but checkpoint publication failed; reopen to reconcile")
+    if publish_code == 3: return err("YDBv1 recovery replay and undo completed but catalog-root resolution failed")
     return yaza_db_checkpoint_recovery_result_v1(updated_storage, updated_wal, result_checkpoint_count)
 
 fn yaza_db_open_recovered_v1(root: Number, name: Text) -> Result[YazaDbCheckpointRecoveryV1, Text]:

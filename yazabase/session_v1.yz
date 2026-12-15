@@ -31,6 +31,7 @@ shape YazaDbSessionV1:
     explicit_tx: Option[YazaDbExplicitTxV1]
     is_open: Boolean
     plan_cache: Option[YazaDbSelectPlanCacheV1]
+    dirty_overlay: Option[YazaDbDirtyPageOverlayV1]
 
 shape YazaDbSessionStatementV1:
     session: YazaDbSessionV1
@@ -73,7 +74,12 @@ fn yaza_db_session_open_with_pool_v1(root: Number, database_name: Text, pool_cap
             let ignored_root_close: Result[Boolean, Text] = close(root)
             return err(result_unwrap_error(pc_res))
         set plan_cache_opt = some(result_unwrap(pc_res))
-    return ok(YazaDbSessionV1(root, recovered.storage, recovered.wal, none, none, pool_opt, none, true, plan_cache_opt))
+    var overlay_opt: Option[YazaDbDirtyPageOverlayV1] = none
+    if arena_live_scopes() == 0:
+        let ov_res: Result[YazaDbDirtyPageOverlayV1, Text] = yaza_db_dirty_overlay_new_v1()
+        if result_is_ok(ov_res):
+            set overlay_opt = some(result_unwrap(ov_res))
+    return ok(YazaDbSessionV1(root, recovered.storage, recovered.wal, none, none, pool_opt, none, true, plan_cache_opt, overlay_opt))
 
 fn yaza_db_session_open_v1(root: Number, database_name: Text) -> Result[YazaDbSessionV1, Text]:
     return yaza_db_session_open_with_pool_v1(root, database_name, yaza_db_buffer_pool_default_capacity_v1())
@@ -133,14 +139,40 @@ fn yaza_db_session_close_after_statement_error_v1(session: YazaDbSessionV1) -> T
         set cleanup_error = cleanup_error + "root close returned false"
     return cleanup_error
 
+fn yaza_db_session_has_dirty_overlay_v1(session: YazaDbSessionV1) -> Boolean:
+    if not option_is_some(session.dirty_overlay):
+        return false
+    return list_count(option_unwrap(session.dirty_overlay).page_ids) > 0
+
+fn yaza_db_session_with_dirty_overlay_v1(session: YazaDbSessionV1, dirty_overlay: Option[YazaDbDirtyPageOverlayV1]) -> YazaDbSessionV1:
+    return YazaDbSessionV1(session.root, session.storage, session.wal, session.catalog_cache, session.index_rows_cache, session.buffer_pool, session.explicit_tx, session.is_open, session.plan_cache, dirty_overlay)
+
+fn yaza_db_session_flush_overlay_v1(session: YazaDbSessionV1) -> Result[YazaDbSessionV1, Text]:
+    if not yaza_db_session_has_dirty_overlay_v1(session):
+        return ok(session)
+    let ov: YazaDbDirtyPageOverlayV1 = option_unwrap(session.dirty_overlay)
+    let flushed: YazaDbOverlayFlushResultV1 = yaza_db_dirty_overlay_flush_after_wal_sync_v1(ov, session.storage, session.wal)?
+    if option_is_some(session.buffer_pool):
+        let _cleared: Boolean = yaza_db_buffer_pool_clear_v1(option_unwrap(session.buffer_pool))
+    return ok(yaza_db_session_with_dirty_overlay_v1(session, some(flushed.overlay)))
+
+fn yaza_db_session_flush_overlay_after_commit_v1(session: YazaDbSessionV1) -> Result[YazaDbSessionV1, Text]:
+    if not yaza_db_session_has_dirty_overlay_v1(session):
+        return ok(session)
+    let ov: YazaDbDirtyPageOverlayV1 = option_unwrap(session.dirty_overlay)
+    let flushed: YazaDbOverlayFlushResultV1 = yaza_db_dirty_overlay_flush_after_durable_wal_v1(ov, session.storage)?
+    if option_is_some(session.buffer_pool):
+        let _cleared: Boolean = yaza_db_buffer_pool_clear_v1(option_unwrap(session.buffer_pool))
+    return ok(yaza_db_session_with_dirty_overlay_v1(session, some(flushed.overlay)))
+
 fn yaza_db_session_mark_tx_failed_or_closed_v1(session: YazaDbSessionV1, error_message: Text) -> YazaDbSessionExecutionV1:
     if yaza_db_error_closed_handles_v1(error_message):
         let ignored_root_close: Result[Boolean, Text] = close(session.root)
-        let closed_session: YazaDbSessionV1 = YazaDbSessionV1(session.root, session.storage, session.wal, none, none, none, none, false, none)
+        let closed_session: YazaDbSessionV1 = YazaDbSessionV1(session.root, session.storage, session.wal, none, none, none, none, false, none, none)
         return YazaDbSessionExecutionV1(closed_session, false, none, error_message)
     if option_is_some(session.explicit_tx):
         let failed_tx: YazaDbExplicitTxV1 = yaza_db_explicit_tx_mark_failed_v1(option_unwrap(session.explicit_tx))
-        let failed_session: YazaDbSessionV1 = YazaDbSessionV1(session.root, session.storage, session.wal, session.catalog_cache, session.index_rows_cache, session.buffer_pool, some(failed_tx), true, session.plan_cache)
+        let failed_session: YazaDbSessionV1 = YazaDbSessionV1(session.root, session.storage, session.wal, session.catalog_cache, session.index_rows_cache, session.buffer_pool, some(failed_tx), true, session.plan_cache, session.dirty_overlay)
         return YazaDbSessionExecutionV1(failed_session, false, none, error_message)
     return YazaDbSessionExecutionV1(session, false, none, error_message)
 
@@ -148,20 +180,27 @@ fn yaza_db_session_catalog_at_header_v1(cached: YazaDbCatalogSnapshotWithRootsV1
     let snapshot: YazaSqlCatalogSnapshotV1 = YazaSqlCatalogSnapshotV1(header.next_commit_ts - 1, cached.sql_snapshot.tables, cached.sql_snapshot.column_defaults)
     return YazaDbCatalogSnapshotWithRootsV1(cached.catalog, snapshot, cached.root_page_ids, cached.table_schema_versions, cached.views)
 
-fn yaza_db_session_finish_statement_with_plan_cache_v1(session: YazaDbSessionV1, statement: YazaDbSqlStatementResultV1, next_catalog_cache: Option[YazaDbCatalogSnapshotWithRootsV1], next_index_rows_cache: Option[List[YazaDbRowV1]], next_buffer_pool: Option[YazaDbBufferPoolV1], next_plan_cache: Option[YazaDbSelectPlanCacheV1], next_explicit_tx: Option[YazaDbExplicitTxV1]) -> YazaDbSessionExecutionV1:
+fn yaza_db_session_finish_statement_with_overlay_v1(session: YazaDbSessionV1, statement: YazaDbSqlStatementResultV1, next_catalog_cache: Option[YazaDbCatalogSnapshotWithRootsV1], next_index_rows_cache: Option[List[YazaDbRowV1]], next_buffer_pool: Option[YazaDbBufferPoolV1], next_plan_cache: Option[YazaDbSelectPlanCacheV1], next_explicit_tx: Option[YazaDbExplicitTxV1], next_dirty_overlay: Option[YazaDbDirtyPageOverlayV1]) -> YazaDbSessionExecutionV1:
     if statement.storage.root != session.root or statement.wal.root != session.root or not bytes_equal(statement.storage.header.db_uuid, statement.wal.db_uuid):
         let ignored_wal_close: Result[Boolean, Text] = yaza_db_wal_log_close_v1(statement.wal)
         let ignored_storage_close: Result[Boolean, Text] = yaza_db_storage_close_v1(statement.storage)
         let ignored_root_close: Result[Boolean, Text] = close(session.root)
-        let closed_session: YazaDbSessionV1 = YazaDbSessionV1(session.root, session.storage, session.wal, none, none, none, none, false, none)
+        let closed_session: YazaDbSessionV1 = YazaDbSessionV1(session.root, session.storage, session.wal, none, none, none, none, false, none, none)
         return YazaDbSessionExecutionV1(closed_session, false, none, "YDBv1 SQL statement returned handles for a different session database")
     var out_catalog_cache: Option[YazaDbCatalogSnapshotWithRootsV1] = next_catalog_cache
     var out_index_rows_cache: Option[List[YazaDbRowV1]] = next_index_rows_cache
     var out_plan_cache: Option[YazaDbSelectPlanCacheV1] = next_plan_cache
+    var out_dirty_overlay: Option[YazaDbDirtyPageOverlayV1] = next_dirty_overlay
     if statement.statement_kind != yaza_db_sql_statement_kind_select_v1() and statement.statement_kind != yaza_db_sql_statement_kind_explain_v1():
         if statement.wal.next_lsn != session.wal.next_lsn or statement.storage.file != session.storage.file or statement.storage.header.page_count != session.storage.header.page_count or yaza_db_session_invalidates_catalog_v1(statement.statement_kind):
             if option_is_some(next_buffer_pool):
                 let _cleared: Boolean = yaza_db_buffer_pool_clear_v1(option_unwrap(next_buffer_pool))
+    if statement.storage.header.checkpoint_lsn != session.storage.header.checkpoint_lsn and arena_live_scopes() == 0 and option_is_some(out_dirty_overlay):
+        let reset_ov: Result[YazaDbDirtyPageOverlayV1, Text] = yaza_db_dirty_overlay_new_v1()
+        if result_is_ok(reset_ov):
+            set out_dirty_overlay = some(result_unwrap(reset_ov))
+        else:
+            set out_dirty_overlay = none
     if yaza_db_session_invalidates_catalog_v1(statement.statement_kind) or statement.storage.header.catalog_root != session.storage.header.catalog_root:
         set out_catalog_cache = none
         set out_index_rows_cache = none
@@ -170,9 +209,12 @@ fn yaza_db_session_finish_statement_with_plan_cache_v1(session: YazaDbSessionV1,
         set out_catalog_cache = some(yaza_db_session_catalog_at_current_version_v1(option_unwrap(out_catalog_cache), statement.storage))
     let preserved_header: YazaDbFileHeaderV1 = YazaDbFileHeaderV1(session.storage.header.db_uuid, statement.storage.header.checkpoint_lsn, statement.storage.header.next_txn_id, statement.storage.header.next_commit_ts, statement.storage.header.catalog_root, statement.storage.header.page_count, statement.storage.header.flags)
     let preserved_storage: YazaDbStorageHandleV1 = YazaDbStorageHandleV1(statement.storage.root, statement.storage.file, statement.storage.lock, statement.storage.identity_lock, preserved_header)
-    let preserved_wal: YazaDbWalLogV1 = YazaDbWalLogV1(statement.wal.root, session.wal.db_uuid, statement.wal.file, statement.wal.segment_index, statement.wal.segment_base_lsn, statement.wal.next_lsn)
-    let next_session: YazaDbSessionV1 = YazaDbSessionV1(session.root, preserved_storage, preserved_wal, out_catalog_cache, out_index_rows_cache, next_buffer_pool, next_explicit_tx, true, out_plan_cache)
+    let preserved_wal: YazaDbWalLogV1 = YazaDbWalLogV1(statement.wal.root, session.wal.db_uuid, statement.wal.file, statement.wal.segment_index, statement.wal.segment_base_lsn, statement.wal.next_lsn, statement.wal.write_buffered, statement.wal.write_buf)
+    let next_session: YazaDbSessionV1 = YazaDbSessionV1(session.root, preserved_storage, preserved_wal, out_catalog_cache, out_index_rows_cache, next_buffer_pool, next_explicit_tx, true, out_plan_cache, out_dirty_overlay)
     return YazaDbSessionExecutionV1(next_session, true, some(statement), "")
+
+fn yaza_db_session_finish_statement_with_plan_cache_v1(session: YazaDbSessionV1, statement: YazaDbSqlStatementResultV1, next_catalog_cache: Option[YazaDbCatalogSnapshotWithRootsV1], next_index_rows_cache: Option[List[YazaDbRowV1]], next_buffer_pool: Option[YazaDbBufferPoolV1], next_plan_cache: Option[YazaDbSelectPlanCacheV1], next_explicit_tx: Option[YazaDbExplicitTxV1]) -> YazaDbSessionExecutionV1:
+    return yaza_db_session_finish_statement_with_overlay_v1(session, statement, next_catalog_cache, next_index_rows_cache, next_buffer_pool, next_plan_cache, next_explicit_tx, session.dirty_overlay)
 
 fn yaza_db_session_finish_statement_v1(session: YazaDbSessionV1, statement: YazaDbSqlStatementResultV1, next_catalog_cache: Option[YazaDbCatalogSnapshotWithRootsV1], next_index_rows_cache: Option[List[YazaDbRowV1]], next_buffer_pool: Option[YazaDbBufferPoolV1], next_explicit_tx: Option[YazaDbExplicitTxV1]) -> YazaDbSessionExecutionV1:
     return yaza_db_session_finish_statement_with_plan_cache_v1(session, statement, next_catalog_cache, next_index_rows_cache, next_buffer_pool, session.plan_cache, next_explicit_tx)
@@ -184,9 +226,20 @@ fn yaza_db_session_execute_tx_control_v1(session: YazaDbSessionV1, cmd: YazaDbTx
         let begun_res: Result[YazaDbExplicitTxV1, Text] = yaza_db_explicit_tx_begin_v1(session.storage, session.wal)
         if not result_is_ok(begun_res):
             return yaza_db_session_mark_tx_failed_or_closed_v1(session, result_unwrap_error(begun_res))
-        let begun_tx: YazaDbExplicitTxV1 = result_unwrap(begun_res)
+        let begun: YazaDbExplicitTxV1 = result_unwrap(begun_res)
+        var begin_overlay: Option[YazaDbDirtyPageOverlayV1] = session.dirty_overlay
+        if not option_is_some(begin_overlay) and arena_live_scopes() == 0:
+            let begin_ov_res: Result[YazaDbDirtyPageOverlayV1, Text] = yaza_db_dirty_overlay_new_v1()
+            if result_is_ok(begin_ov_res):
+                set begin_overlay = some(result_unwrap(begin_ov_res))
+        var begun_tx: YazaDbExplicitTxV1 = begun
+        if option_is_some(begin_overlay) and arena_live_scopes() == 0:
+            let wb_res: Result[YazaDbWalLogV1, Text] = yaza_db_wal_log_reuse_or_enable_write_buffer_v1(begun.wal_tx.wal)
+            if result_is_ok(wb_res):
+                set begun_tx = yaza_db_explicit_tx_replace_wal_v1(begun, result_unwrap(wb_res))
+        let begin_session: YazaDbSessionV1 = yaza_db_session_with_dirty_overlay_v1(session, begin_overlay)
         let stmt: YazaDbSqlStatementResultV1 = YazaDbSqlStatementResultV1(cmd.kind, none, none, none, begun_tx.wal_tx.storage, begun_tx.wal_tx.wal)
-        return yaza_db_session_finish_statement_v1(session, stmt, session.catalog_cache, session.index_rows_cache, session.buffer_pool, some(begun_tx))
+        return yaza_db_session_finish_statement_v1(begin_session, stmt, session.catalog_cache, session.index_rows_cache, session.buffer_pool, some(begun_tx))
     if not option_is_some(session.explicit_tx):
         return YazaDbSessionExecutionV1(session, false, none, "YDBv1 no explicit transaction is currently active")
     let cur_tx: YazaDbExplicitTxV1 = option_unwrap(session.explicit_tx)
@@ -199,28 +252,46 @@ fn yaza_db_session_execute_tx_control_v1(session: YazaDbSessionV1, cmd: YazaDbTx
             if option_is_some(session.buffer_pool):
                 let _cleared: Boolean = yaza_db_buffer_pool_clear_v1(option_unwrap(session.buffer_pool))
             let rolled_stmt: YazaDbSqlStatementResultV1 = YazaDbSqlStatementResultV1(yaza_db_sql_statement_kind_rollback_v1(), none, some(aborted), none, aborted.storage, aborted.wal)
-            let rolled_res: YazaDbSessionExecutionV1 = yaza_db_session_finish_statement_v1(session, rolled_stmt, session.catalog_cache, session.index_rows_cache, session.buffer_pool, none)
+            let rolled_base: YazaDbSessionV1 = yaza_db_session_with_dirty_overlay_v1(session, none)
+            let rolled_res: YazaDbSessionExecutionV1 = yaza_db_session_finish_statement_v1(rolled_base, rolled_stmt, session.catalog_cache, session.index_rows_cache, session.buffer_pool, none)
             return YazaDbSessionExecutionV1(rolled_res.session, false, none, "YDBv1 transaction was aborted due to a prior error; changes were rolled back")
         let committed_res: Result[YazaDbWriteCommitV1, Text] = yaza_db_explicit_tx_commit_v1(cur_tx)
         if not result_is_ok(committed_res):
             return yaza_db_session_mark_tx_failed_or_closed_v1(session, result_unwrap_error(committed_res))
         let committed: YazaDbWriteCommitV1 = result_unwrap(committed_res)
-        let stmt: YazaDbSqlStatementResultV1 = YazaDbSqlStatementResultV1(cmd.kind, none, some(committed), none, committed.storage, committed.wal)
-        return yaza_db_session_finish_statement_v1(session, stmt, session.catalog_cache, session.index_rows_cache, session.buffer_pool, none)
+        let committed_wal: YazaDbWalLogV1 = yaza_db_wal_log_disable_keep_write_buffer_v1(committed.wal)
+        let stmt: YazaDbSqlStatementResultV1 = YazaDbSqlStatementResultV1(cmd.kind, none, some(committed), none, committed.storage, committed_wal)
+        let committed_exec: YazaDbSessionExecutionV1 = yaza_db_session_finish_statement_v1(session, stmt, session.catalog_cache, session.index_rows_cache, session.buffer_pool, none)
+        if not committed_exec.ok:
+            return committed_exec
+        let committed_flush_res: Result[YazaDbSessionV1, Text] = yaza_db_session_flush_overlay_after_commit_v1(committed_exec.session)
+        if not result_is_ok(committed_flush_res):
+            return yaza_db_session_mark_tx_failed_or_closed_v1(committed_exec.session, result_unwrap_error(committed_flush_res))
+        return YazaDbSessionExecutionV1(result_unwrap(committed_flush_res), true, committed_exec.statement, "")
     if cmd.kind == yaza_db_sql_statement_kind_rollback_v1():
         let aborted_res: Result[YazaDbWriteCommitV1, Text] = yaza_db_explicit_tx_rollback_v1(cur_tx)
         if not result_is_ok(aborted_res):
             return yaza_db_session_mark_tx_failed_or_closed_v1(session, result_unwrap_error(aborted_res))
         let aborted: YazaDbWriteCommitV1 = result_unwrap(aborted_res)
         let stmt: YazaDbSqlStatementResultV1 = YazaDbSqlStatementResultV1(cmd.kind, none, some(aborted), none, aborted.storage, aborted.wal)
-        return yaza_db_session_finish_statement_v1(session, stmt, session.catalog_cache, session.index_rows_cache, session.buffer_pool, none)
+        let rolled_base: YazaDbSessionV1 = yaza_db_session_with_dirty_overlay_v1(session, none)
+        return yaza_db_session_finish_statement_v1(rolled_base, stmt, session.catalog_cache, session.index_rows_cache, session.buffer_pool, none)
     if cmd.kind == yaza_db_sql_statement_kind_savepoint_v1():
         let sp_res: Result[YazaDbExplicitTxV1, Text] = yaza_db_explicit_tx_savepoint_v1(cur_tx, cmd.savepoint_name)
         if not result_is_ok(sp_res):
             return yaza_db_session_mark_tx_failed_or_closed_v1(session, result_unwrap_error(sp_res))
-        let next_tx: YazaDbExplicitTxV1 = result_unwrap(sp_res)
+        let sp_raw: YazaDbExplicitTxV1 = result_unwrap(sp_res)
+        # Savepoints need page images on disk, so flush the overlay and stop using it for this transaction.
+        var sp_session: YazaDbSessionV1 = session
+        if yaza_db_session_has_dirty_overlay_v1(sp_session):
+            let sp_flush_res: Result[YazaDbSessionV1, Text] = yaza_db_session_flush_overlay_v1(sp_session)
+            if not result_is_ok(sp_flush_res):
+                return yaza_db_session_mark_tx_failed_or_closed_v1(sp_session, result_unwrap_error(sp_flush_res))
+            set sp_session = result_unwrap(sp_flush_res)
+        let next_tx: YazaDbExplicitTxV1 = yaza_db_explicit_tx_replace_wal_v1(sp_raw, yaza_db_wal_log_without_write_buffer_v1(sp_raw.wal_tx.wal))
+        let sp_cleared: YazaDbSessionV1 = yaza_db_session_with_dirty_overlay_v1(sp_session, none)
         let stmt: YazaDbSqlStatementResultV1 = YazaDbSqlStatementResultV1(cmd.kind, none, none, none, next_tx.wal_tx.storage, next_tx.wal_tx.wal)
-        return yaza_db_session_finish_statement_v1(session, stmt, session.catalog_cache, session.index_rows_cache, session.buffer_pool, some(next_tx))
+        return yaza_db_session_finish_statement_v1(sp_cleared, stmt, sp_session.catalog_cache, sp_session.index_rows_cache, sp_session.buffer_pool, some(next_tx))
     if cmd.kind == yaza_db_sql_statement_kind_rollback_to_v1():
         let rb_res: Result[YazaDbExplicitTxV1, Text] = yaza_db_explicit_tx_rollback_to_v1(cur_tx, cmd.savepoint_name)
         if not result_is_ok(rb_res):
@@ -242,6 +313,13 @@ fn yaza_db_session_execute_inside_tx_v1(session: YazaDbSessionV1, cur_tx: YazaDb
         return YazaDbSessionExecutionV1(session, false, none, "YDBv1 current transaction is aborted, commands ignored until end of transaction block")
     if yaza_db_statement_is_ddl_keyword_v1(source, tokens):
         return yaza_db_session_mark_tx_failed_or_closed_v1(session, "YDBv1 DDL statements are not supported inside an explicit transaction")
+    var tx_session: YazaDbSessionV1 = session
+    let is_insert: Boolean = yaza_sql_v2_is_keyword(source, tokens, 0, "INSERT")
+    if not is_insert and yaza_db_session_has_dirty_overlay_v1(tx_session):
+        let tx_flush_res: Result[YazaDbSessionV1, Text] = yaza_db_session_flush_overlay_v1(tx_session)
+        if not result_is_ok(tx_flush_res):
+            return yaza_db_session_mark_tx_failed_or_closed_v1(tx_session, result_unwrap_error(tx_flush_res))
+        set tx_session = result_unwrap(tx_flush_res)
     let visible_header: YazaDbFileHeaderV1 = yaza_db_explicit_tx_visible_header_v1(cur_tx)
     let visible_storage: YazaDbStorageHandleV1 = YazaDbStorageHandleV1(cur_tx.wal_tx.storage.root, cur_tx.wal_tx.storage.file, cur_tx.wal_tx.storage.lock, cur_tx.wal_tx.storage.identity_lock, visible_header)
     if yaza_sql_v2_is_keyword(source, tokens, 0, "SELECT") or yaza_sql_v2_is_keyword(source, tokens, 0, "WITH") or yaza_sql_v2_is_keyword(source, tokens, 0, "EXPLAIN"):
@@ -250,7 +328,7 @@ fn yaza_db_session_execute_inside_tx_v1(session: YazaDbSessionV1, cur_tx: YazaDb
             return yaza_db_session_mark_tx_failed_or_closed_v1(session, result_unwrap_error(exec_res))
         let vis_stmt: YazaDbSqlStatementResultV1 = result_unwrap(exec_res)
         let real_stmt: YazaDbSqlStatementResultV1 = YazaDbSqlStatementResultV1(vis_stmt.statement_kind, vis_stmt.query_result, vis_stmt.write_commit, vis_stmt.explain_text, cur_tx.wal_tx.storage, cur_tx.wal_tx.wal)
-        return yaza_db_session_finish_statement_v1(session, real_stmt, session.catalog_cache, session.index_rows_cache, session.buffer_pool, some(cur_tx))
+        return yaza_db_session_finish_statement_v1(tx_session, real_stmt, tx_session.catalog_cache, tx_session.index_rows_cache, tx_session.buffer_pool, some(cur_tx))
     var active_cat: Option[YazaDbCatalogSnapshotWithRootsV1] = none
     var active_idx: Option[List[YazaDbRowV1]] = none
     var next_cat_cache: Option[YazaDbCatalogSnapshotWithRootsV1] = session.catalog_cache
@@ -280,14 +358,49 @@ fn yaza_db_session_execute_inside_tx_v1(session: YazaDbSessionV1, cur_tx: YazaDb
     var stmt_kind: Number = yaza_db_sql_statement_kind_insert_v1()
     if yaza_sql_v2_is_keyword(source, tokens, 0, "UPDATE"): set stmt_kind = yaza_db_sql_statement_kind_update_v1()
     elif yaza_sql_v2_is_keyword(source, tokens, 0, "DELETE"): set stmt_kind = yaza_db_sql_statement_kind_delete_v1()
-    let dml_res: Result[YazaDbTxDmlResultV1, Text] = yaza_db_execute_dml_in_tx_v1(cur_tx.wal_tx, source, parameters, active_cat, active_idx)
-    if not result_is_ok(dml_res):
-        return yaza_db_session_mark_tx_failed_or_closed_v1(session, result_unwrap_error(dml_res))
-    let dml: YazaDbTxDmlResultV1 = result_unwrap(dml_res)
-    let next_tx: YazaDbExplicitTxV1 = yaza_db_explicit_tx_advance_dml_v1(cur_tx, dml.transaction)
-    let write_commit: YazaDbWriteCommitV1 = YazaDbWriteCommitV1(next_tx.wal_tx.storage, next_tx.wal_tx.wal, next_tx.wal_tx.txn_id, next_tx.wal_tx.commit_ts, dml.affected_rows)
+    var next_overlay: Option[YazaDbDirtyPageOverlayV1] = tx_session.dirty_overlay
+    var next_tx_plan_cache: Option[YazaDbSelectPlanCacheV1] = tx_session.plan_cache
+    var dml_transaction: YazaDbWriteTransactionV1 = cur_tx.wal_tx
+    var dml_affected_rows: Number = 0
+    var overlay_handled: Boolean = false
+    if is_insert and arena_live_scopes() == 0 and option_is_some(next_overlay):
+        var tx_cached_entry: Option[YazaDbWritePlanCacheEntryV1] = none
+        if option_is_some(next_tx_plan_cache) and cur_tx.wal_tx.storage.header.catalog_root > 0:
+            set tx_cached_entry = yaza_db_write_plan_cache_peek_v1(option_unwrap(next_tx_plan_cache), source, cur_tx.wal_tx.storage.header.catalog_root)
+        let ov_res: Result[YazaDbTxOverlayCachedDmlResultV1, Text] = yaza_db_execute_insert_in_tx_with_overlay_cached_v1(cur_tx.wal_tx, source, parameters, active_cat, active_idx, option_unwrap(next_overlay), tx_cached_entry)
+        if not result_is_ok(ov_res):
+            return yaza_db_session_mark_tx_failed_or_closed_v1(tx_session, result_unwrap_error(ov_res))
+        let ov_cached: YazaDbTxOverlayCachedDmlResultV1 = result_unwrap(ov_res)
+        if option_is_some(ov_cached.cache_entry) and option_is_some(next_tx_plan_cache):
+            let w_miss: YazaDbWritePlanLookupV1 = yaza_db_write_plan_cache_lookup_v1(option_unwrap(next_tx_plan_cache), source, cur_tx.wal_tx.storage.header.catalog_root)
+            set next_tx_plan_cache = some(yaza_db_write_plan_cache_put_v1(w_miss.cache, option_unwrap(ov_cached.cache_entry)))
+        let ov_dml: YazaDbTxOverlayDmlResultV1 = ov_cached.dml
+        if ov_dml.handled:
+            set dml_transaction = ov_dml.transaction
+            set next_overlay = some(ov_dml.overlay)
+            set dml_affected_rows = ov_dml.affected_rows
+            set overlay_handled = true
+    if not overlay_handled:
+        if yaza_db_session_has_dirty_overlay_v1(tx_session):
+            let fallback_flush_res: Result[YazaDbSessionV1, Text] = yaza_db_session_flush_overlay_v1(tx_session)
+            if not result_is_ok(fallback_flush_res):
+                return yaza_db_session_mark_tx_failed_or_closed_v1(tx_session, result_unwrap_error(fallback_flush_res))
+            set tx_session = result_unwrap(fallback_flush_res)
+            set next_overlay = tx_session.dirty_overlay
+        let fallback_buffer_flush: Result[Boolean, Text] = yaza_db_wal_log_flush_write_buffer_v1(cur_tx.wal_tx.wal)
+        if not result_is_ok(fallback_buffer_flush):
+            return yaza_db_session_mark_tx_failed_or_closed_v1(tx_session, result_unwrap_error(fallback_buffer_flush))
+        let plain_dml_tx: YazaDbWriteTransactionV1 = yaza_db_write_transaction_replace_wal_v1(cur_tx.wal_tx, yaza_db_wal_log_without_write_buffer_v1(cur_tx.wal_tx.wal))
+        let dml_res: Result[YazaDbTxDmlResultV1, Text] = yaza_db_execute_dml_in_tx_v1(plain_dml_tx, source, parameters, active_cat, active_idx)
+        if not result_is_ok(dml_res):
+            return yaza_db_session_mark_tx_failed_or_closed_v1(tx_session, result_unwrap_error(dml_res))
+        let dml: YazaDbTxDmlResultV1 = result_unwrap(dml_res)
+        set dml_transaction = dml.transaction
+        set dml_affected_rows = dml.affected_rows
+    let next_tx: YazaDbExplicitTxV1 = yaza_db_explicit_tx_advance_dml_v1(cur_tx, dml_transaction)
+    let write_commit: YazaDbWriteCommitV1 = YazaDbWriteCommitV1(next_tx.wal_tx.storage, next_tx.wal_tx.wal, next_tx.wal_tx.txn_id, next_tx.wal_tx.commit_ts, dml_affected_rows)
     let stmt: YazaDbSqlStatementResultV1 = YazaDbSqlStatementResultV1(stmt_kind, none, some(write_commit), none, next_tx.wal_tx.storage, next_tx.wal_tx.wal)
-    return yaza_db_session_finish_statement_v1(session, stmt, next_cat_cache, next_idx_cache, session.buffer_pool, some(next_tx))
+    return yaza_db_session_finish_statement_with_overlay_v1(tx_session, stmt, next_cat_cache, next_idx_cache, tx_session.buffer_pool, next_tx_plan_cache, some(next_tx), next_overlay)
 
 fn yaza_db_session_execute_with_state_profiled_v1(session: YazaDbSessionV1, source: Text, parameters: List[YazaSqlValueV1], profile_ns: List[Number]) -> YazaDbSessionExecutionV1:
     if not session.is_open: return YazaDbSessionExecutionV1(session, false, none, "YDBv1 SQL session is closed")
@@ -300,21 +413,25 @@ fn yaza_db_session_execute_with_state_profiled_v1(session: YazaDbSessionV1, sour
     if not option_is_some(session.explicit_tx) and option_is_some(next_plan_cache) and option_is_some(session.catalog_cache) and option_is_some(session.index_rows_cache):
         let pc_lookup: YazaDbSelectPlanLookupV1 = yaza_db_select_plan_cache_lookup_v1(option_unwrap(next_plan_cache), source, session.storage.header.catalog_root)
         if pc_lookup.hit:
+            let flushed_sel_res: Result[YazaDbSessionV1, Text] = yaza_db_session_flush_overlay_v1(session)
+            if not result_is_ok(flushed_sel_res):
+                return yaza_db_session_mark_tx_failed_or_closed_v1(session, result_unwrap_error(flushed_sel_res))
+            let cur_sess: YazaDbSessionV1 = result_unwrap(flushed_sel_res)
             let cached_entry: YazaDbSelectPlanCacheEntryV1 = option_unwrap(pc_lookup.entry)
-            let snapshot: YazaDbCatalogSnapshotWithRootsV1 = yaza_db_session_catalog_at_current_version_v1(option_unwrap(session.catalog_cache), session.storage)
-            let idx_rows: List[YazaDbRowV1] = option_unwrap(session.index_rows_cache)
+            let snapshot: YazaDbCatalogSnapshotWithRootsV1 = yaza_db_session_catalog_at_current_version_v1(option_unwrap(cur_sess.catalog_cache), cur_sess.storage)
+            let idx_rows: List[YazaDbRowV1] = option_unwrap(cur_sess.index_rows_cache)
             if cached_entry.table_index >= 0 and cached_entry.table_index < list_count(snapshot.sql_snapshot.tables) and cached_entry.table_index < list_count(snapshot.root_page_ids) and cached_entry.table_index < list_count(snapshot.table_schema_versions) and list_get(snapshot.sql_snapshot.tables, cached_entry.table_index).table_id == cached_entry.table_id and list_get(snapshot.root_page_ids, cached_entry.table_index) == cached_entry.table_root_page_id and list_get(snapshot.table_schema_versions, cached_entry.table_index) == cached_entry.table_schema_version:
-                let hit_res: Result[YazaDbQueryPooledSelectResultV1, Text] = yaza_db_execute_cached_select_plan_pooled_profiled_v1(session.storage.file, session.storage.header, parameters, snapshot, some(idx_rows), cached_entry, session.buffer_pool, profile_ns)
+                let hit_res: Result[YazaDbQueryPooledSelectResultV1, Text] = yaza_db_execute_cached_select_plan_pooled_profiled_v1(cur_sess.storage.file, cur_sess.storage.header, parameters, snapshot, some(idx_rows), cached_entry, cur_sess.buffer_pool, profile_ns)
                 if not result_is_ok(hit_res):
-                    return yaza_db_session_mark_tx_failed_or_closed_v1(session, result_unwrap_error(hit_res))
+                    return yaza_db_session_mark_tx_failed_or_closed_v1(cur_sess, result_unwrap_error(hit_res))
                 let pooled_hit: YazaDbQueryPooledSelectResultV1 = result_unwrap(hit_res)
                 if arena_live_scopes() == 0:
                     set next_plan_cache = some(pc_lookup.cache)
                     set next_catalog_cache = some(snapshot)
                     if option_is_some(next_buffer_pool) and list_count(pooled_hit.missed_pages) > 0:
-                        set next_buffer_pool = some(yaza_db_buffer_pool_fork_with_misses_v1(option_unwrap(next_buffer_pool), session.storage.file, session.storage.header.db_uuid, pooled_hit.missed_pages))
-                let hit_stmt: YazaDbSqlStatementResultV1 = YazaDbSqlStatementResultV1(yaza_db_sql_statement_kind_select_v1(), some(pooled_hit.query_result), none, none, session.storage, session.wal)
-                return yaza_db_session_finish_statement_with_plan_cache_v1(session, hit_stmt, next_catalog_cache, next_index_rows_cache, next_buffer_pool, next_plan_cache, none)
+                        set next_buffer_pool = some(yaza_db_buffer_pool_fork_with_misses_v1(option_unwrap(next_buffer_pool), cur_sess.storage.file, cur_sess.storage.header.db_uuid, pooled_hit.missed_pages))
+                let hit_stmt: YazaDbSqlStatementResultV1 = YazaDbSqlStatementResultV1(yaza_db_sql_statement_kind_select_v1(), some(pooled_hit.query_result), none, none, cur_sess.storage, cur_sess.wal)
+                return yaza_db_session_finish_statement_with_overlay_v1(cur_sess, hit_stmt, next_catalog_cache, next_index_rows_cache, next_buffer_pool, next_plan_cache, none, cur_sess.dirty_overlay)
             elif arena_live_scopes() == 0:
                 set next_plan_cache = some(yaza_db_select_plan_cache_invalidate_v1(option_unwrap(next_plan_cache)))
     if not option_is_some(session.explicit_tx) and option_is_some(next_plan_cache) and option_is_some(session.catalog_cache) and option_is_some(session.index_rows_cache) and session.storage.header.catalog_root > 0:
@@ -330,31 +447,62 @@ fn yaza_db_session_execute_with_state_profiled_v1(session: YazaDbSessionV1, sour
                 if not result_unwrap(write_ok_res):
                     return yaza_db_session_mark_tx_failed_or_closed_v1(session, "YDBv1 writes are fenced while a secondary index build is incomplete")
                 let wp_lookup: YazaDbWritePlanLookupV1 = yaza_db_write_plan_cache_lookup_v1(option_unwrap(next_plan_cache), source, session.storage.header.catalog_root)
+                var cur_sess: YazaDbSessionV1 = session
                 var hit_commit_res: Result[YazaDbWriteCommitV1, Text] = err("YDBv1 cached write plan kind is unsupported")
                 var hit_stmt_kind: Number = yaza_db_sql_statement_kind_insert_v1()
+                var next_ov_opt: Option[YazaDbDirtyPageOverlayV1] = cur_sess.dirty_overlay
                 if ce.stmt_kind == 1:
                     set hit_stmt_kind = yaza_db_sql_statement_kind_insert_v1()
-                    let r: Result[YazaDbSqlInsertCachedCommitV1, Text] = yaza_db_execute_insert_with_plan_cache_v1(session.storage, session.wal, source, parameters, true, true, some(snapshot), some(idx_rows), some(ce))
-                    if result_is_ok(r): set hit_commit_res = ok(result_unwrap(r).commit)
-                    else: set hit_commit_res = err(result_unwrap_error(r))
-                elif ce.stmt_kind == 2:
-                    set hit_stmt_kind = yaza_db_sql_statement_kind_update_v1()
-                    let r: Result[YazaDbSqlUpdateCachedCommitV1, Text] = yaza_db_execute_update_with_overlay_and_cache_v1(session.storage, session.wal, source, parameters, true, true, some(snapshot), some(idx_rows), some(ce), none)
-                    if result_is_ok(r): set hit_commit_res = ok(result_unwrap(r).commit)
-                    else: set hit_commit_res = err(result_unwrap_error(r))
-                elif ce.stmt_kind == 3:
-                    set hit_stmt_kind = yaza_db_sql_statement_kind_delete_v1()
-                    let r: Result[YazaDbSqlDeleteCachedCommitV1, Text] = yaza_db_execute_delete_with_overlay_and_cache_profiled_v1(session.storage, session.wal, source, parameters, true, true, some(snapshot), some(idx_rows), some(ce), none, profile_ns)
-                    if result_is_ok(r): set hit_commit_res = ok(result_unwrap(r).commit)
-                    else: set hit_commit_res = err(result_unwrap_error(r))
+                    var handled_overlay: Boolean = false
+                    var fallback_bound: Option[YazaDbSqlInsertBoundQueryV1] = none
+                    if arena_live_scopes() == 0 and option_is_some(cur_sess.dirty_overlay):
+                        let ov_res: Result[YazaDbSqlInsertSessionOverlayAttemptV1, Text] = yaza_db_execute_insert_session_with_overlay_v1(cur_sess.storage, cur_sess.wal, source, parameters, some(snapshot), some(idx_rows), option_unwrap(cur_sess.dirty_overlay), some(ce), true)
+                        if not result_is_ok(ov_res):
+                            set hit_commit_res = err(result_unwrap_error(ov_res))
+                            set handled_overlay = true
+                        else:
+                            let ov_c: YazaDbSqlInsertSessionOverlayAttemptV1 = result_unwrap(ov_res)
+                            set next_ov_opt = some(ov_c.attempt.overlay)
+                            set fallback_bound = ov_c.bound
+                            if ov_c.attempt.handled:
+                                set hit_commit_res = ok(option_unwrap(ov_c.attempt.commit))
+                                set handled_overlay = true
+                    if not handled_overlay:
+                        let flushed_ins_res: Result[YazaDbSessionV1, Text] = yaza_db_session_flush_overlay_v1(cur_sess)
+                        if not result_is_ok(flushed_ins_res):
+                            return yaza_db_session_mark_tx_failed_or_closed_v1(cur_sess, result_unwrap_error(flushed_ins_res))
+                        set cur_sess = result_unwrap(flushed_ins_res)
+                        set next_ov_opt = cur_sess.dirty_overlay
+                        if option_is_some(fallback_bound):
+                            set hit_commit_res = yaza_db_execute_insert_bound_with_sync_policy_v1(cur_sess.storage, cur_sess.wal, option_unwrap(fallback_bound), true, true)
+                        else:
+                            let r: Result[YazaDbSqlInsertCachedCommitV1, Text] = yaza_db_execute_insert_with_plan_cache_v1(cur_sess.storage, cur_sess.wal, source, parameters, true, true, some(snapshot), some(idx_rows), some(ce))
+                            if result_is_ok(r): set hit_commit_res = ok(result_unwrap(r).commit)
+                            else: set hit_commit_res = err(result_unwrap_error(r))
+                else:
+                    let flushed_w_res: Result[YazaDbSessionV1, Text] = yaza_db_session_flush_overlay_v1(cur_sess)
+                    if not result_is_ok(flushed_w_res):
+                        return yaza_db_session_mark_tx_failed_or_closed_v1(cur_sess, result_unwrap_error(flushed_w_res))
+                    set cur_sess = result_unwrap(flushed_w_res)
+                    set next_ov_opt = cur_sess.dirty_overlay
+                    if ce.stmt_kind == 2:
+                        set hit_stmt_kind = yaza_db_sql_statement_kind_update_v1()
+                        let r: Result[YazaDbSqlUpdateCachedCommitV1, Text] = yaza_db_execute_update_with_overlay_and_cache_v1(cur_sess.storage, cur_sess.wal, source, parameters, true, true, some(snapshot), some(idx_rows), some(ce), none)
+                        if result_is_ok(r): set hit_commit_res = ok(result_unwrap(r).commit)
+                        else: set hit_commit_res = err(result_unwrap_error(r))
+                    elif ce.stmt_kind == 3:
+                        set hit_stmt_kind = yaza_db_sql_statement_kind_delete_v1()
+                        let r: Result[YazaDbSqlDeleteCachedCommitV1, Text] = yaza_db_execute_delete_with_overlay_and_cache_profiled_v1(cur_sess.storage, cur_sess.wal, source, parameters, true, true, some(snapshot), some(idx_rows), some(ce), none, profile_ns)
+                        if result_is_ok(r): set hit_commit_res = ok(result_unwrap(r).commit)
+                        else: set hit_commit_res = err(result_unwrap_error(r))
                 if not result_is_ok(hit_commit_res):
-                    return yaza_db_session_mark_tx_failed_or_closed_v1(session, result_unwrap_error(hit_commit_res))
+                    return yaza_db_session_mark_tx_failed_or_closed_v1(cur_sess, result_unwrap_error(hit_commit_res))
                 let w_commit: YazaDbWriteCommitV1 = result_unwrap(hit_commit_res)
                 if arena_live_scopes() == 0:
                     set next_plan_cache = some(wp_lookup.cache)
                     set next_catalog_cache = some(snapshot)
                 let hit_stmt: YazaDbSqlStatementResultV1 = YazaDbSqlStatementResultV1(hit_stmt_kind, none, some(w_commit), none, w_commit.storage, w_commit.wal)
-                return yaza_db_session_finish_statement_with_plan_cache_v1(session, hit_stmt, next_catalog_cache, next_index_rows_cache, next_buffer_pool, next_plan_cache, none)
+                return yaza_db_session_finish_statement_with_overlay_v1(cur_sess, hit_stmt, next_catalog_cache, next_index_rows_cache, cur_sess.buffer_pool, next_plan_cache, none, next_ov_opt)
             elif arena_live_scopes() == 0:
                 set next_plan_cache = some(yaza_db_select_plan_cache_invalidate_v1(option_unwrap(next_plan_cache)))
     var lex_started_ns: Number = 0
@@ -372,11 +520,34 @@ fn yaza_db_session_execute_with_state_profiled_v1(session: YazaDbSessionV1, sour
     if option_is_some(tx_ctrl):
         if list_count(parameters) != 0:
             return yaza_db_session_mark_tx_failed_or_closed_v1(session, "YDBv1 transaction control statements do not accept bind parameters")
-        return yaza_db_session_execute_tx_control_v1(session, option_unwrap(tx_ctrl))
+        let ctrl_cmd: YazaDbTxControlCommandV1 = option_unwrap(tx_ctrl)
+        var should_flush_before_control: Boolean = true
+        if ctrl_cmd.kind == yaza_db_sql_statement_kind_commit_v1() and option_is_some(session.explicit_tx):
+            let active_tx: YazaDbExplicitTxV1 = option_unwrap(session.explicit_tx)
+            if not active_tx.failed:
+                let tail_bytes: Number = active_tx.wal_tx.wal.next_lsn - active_tx.wal_tx.storage.header.checkpoint_lsn
+                # Leave large tails on the old pre-flush path so a checkpoint inside commit never publishes ahead of overlay pages.
+                if tail_bytes + 65536 < 33554432:
+                    set should_flush_before_control = false
+        var control_session: YazaDbSessionV1 = session
+        if should_flush_before_control:
+            let flushed_txc_res: Result[YazaDbSessionV1, Text] = yaza_db_session_flush_overlay_v1(session)
+            if not result_is_ok(flushed_txc_res):
+                return yaza_db_session_mark_tx_failed_or_closed_v1(session, result_unwrap_error(flushed_txc_res))
+            set control_session = result_unwrap(flushed_txc_res)
+        return yaza_db_session_execute_tx_control_v1(control_session, ctrl_cmd)
     if option_is_some(session.explicit_tx):
         return yaza_db_session_execute_inside_tx_v1(session, option_unwrap(session.explicit_tx), source, tokens, parameters, profile_ns)
+    var cur_session: YazaDbSessionV1 = session
+    var next_dirty_overlay: Option[YazaDbDirtyPageOverlayV1] = cur_session.dirty_overlay
     var executed: Result[YazaDbSqlStatementResultV1, Text] = err("YDBv1 session statement did not execute")
     if yaza_db_session_cacheable_select_v1(source, tokens):
+        let flushed_csel_res: Result[YazaDbSessionV1, Text] = yaza_db_session_flush_overlay_v1(cur_session)
+        if not result_is_ok(flushed_csel_res):
+            return yaza_db_session_mark_tx_failed_or_closed_v1(cur_session, result_unwrap_error(flushed_csel_res))
+        set cur_session = result_unwrap(flushed_csel_res)
+        set next_dirty_overlay = cur_session.dirty_overlay
+        set next_buffer_pool = cur_session.buffer_pool
         var catalog_started_ns: Number = 0
         if list_count(profile_ns) >= 4: set catalog_started_ns = monotonic_ns()
         var snapshot_result: Result[YazaDbCatalogSnapshotWithRootsV1, Text] = err("YDBv1 session catalog cache was not loaded")
@@ -463,16 +634,49 @@ fn yaza_db_session_execute_with_state_profiled_v1(session: YazaDbSessionV1, sour
                     var produced_entry: Option[YazaDbWritePlanCacheEntryV1] = none
                     if yaza_sql_v2_is_keyword(source, tokens, 0, "INSERT"):
                         set dml_kind = yaza_db_sql_statement_kind_insert_v1()
-                        let r: Result[YazaDbSqlInsertCachedCommitV1, Text] = yaza_db_execute_insert_with_plan_cache_v1(session.storage, session.wal, source, parameters, true, true, active_catalog_cache, active_index_rows_cache, none)
-                        if result_is_ok(r):
-                            let ic: YazaDbSqlInsertCachedCommitV1 = result_unwrap(r)
-                            set dml_commit_res = ok(ic.commit)
-                            set produced_entry = ic.cache_entry
-                        else:
-                            set dml_commit_res = err(result_unwrap_error(r))
+                        var handled_overlay: Boolean = false
+                        var fallback_bound: Option[YazaDbSqlInsertBoundQueryV1] = none
+                        if arena_live_scopes() == 0 and option_is_some(cur_session.dirty_overlay) and option_is_some(active_catalog_cache):
+                            let ov_res: Result[YazaDbSqlInsertSessionOverlayAttemptV1, Text] = yaza_db_execute_insert_session_with_overlay_v1(cur_session.storage, cur_session.wal, source, parameters, active_catalog_cache, active_index_rows_cache, option_unwrap(cur_session.dirty_overlay), none, true)
+                            if not result_is_ok(ov_res):
+                                set dml_commit_res = err(result_unwrap_error(ov_res))
+                                set handled_overlay = true
+                            else:
+                                let ov_c: YazaDbSqlInsertSessionOverlayAttemptV1 = result_unwrap(ov_res)
+                                set next_dirty_overlay = some(ov_c.attempt.overlay)
+                                set fallback_bound = ov_c.bound
+                                if option_is_some(ov_c.cache_entry):
+                                    set produced_entry = ov_c.cache_entry
+                                if ov_c.attempt.handled:
+                                    set dml_commit_res = ok(option_unwrap(ov_c.attempt.commit))
+                                    set handled_overlay = true
+                        if not handled_overlay:
+                            let flushed_ins2_res: Result[YazaDbSessionV1, Text] = yaza_db_session_flush_overlay_v1(cur_session)
+                            if not result_is_ok(flushed_ins2_res):
+                                return yaza_db_session_mark_tx_failed_or_closed_v1(cur_session, result_unwrap_error(flushed_ins2_res))
+                            set cur_session = result_unwrap(flushed_ins2_res)
+                            set next_dirty_overlay = cur_session.dirty_overlay
+                            set next_buffer_pool = cur_session.buffer_pool
+                            if option_is_some(fallback_bound):
+                                set dml_commit_res = yaza_db_execute_insert_bound_with_sync_policy_v1(cur_session.storage, cur_session.wal, option_unwrap(fallback_bound), true, true)
+                            else:
+                                let r: Result[YazaDbSqlInsertCachedCommitV1, Text] = yaza_db_execute_insert_with_plan_cache_v1(cur_session.storage, cur_session.wal, source, parameters, true, true, active_catalog_cache, active_index_rows_cache, produced_entry)
+                                if result_is_ok(r):
+                                    let ic: YazaDbSqlInsertCachedCommitV1 = result_unwrap(r)
+                                    set dml_commit_res = ok(ic.commit)
+                                    if not option_is_some(produced_entry):
+                                        set produced_entry = ic.cache_entry
+                                else:
+                                    set dml_commit_res = err(result_unwrap_error(r))
                     elif yaza_sql_v2_is_keyword(source, tokens, 0, "UPDATE"):
+                        let flushed_upd_res: Result[YazaDbSessionV1, Text] = yaza_db_session_flush_overlay_v1(cur_session)
+                        if not result_is_ok(flushed_upd_res):
+                            return yaza_db_session_mark_tx_failed_or_closed_v1(cur_session, result_unwrap_error(flushed_upd_res))
+                        set cur_session = result_unwrap(flushed_upd_res)
+                        set next_dirty_overlay = cur_session.dirty_overlay
+                        set next_buffer_pool = cur_session.buffer_pool
                         set dml_kind = yaza_db_sql_statement_kind_update_v1()
-                        let r: Result[YazaDbSqlUpdateCachedCommitV1, Text] = yaza_db_execute_update_with_overlay_and_cache_v1(session.storage, session.wal, source, parameters, true, true, active_catalog_cache, active_index_rows_cache, none, none)
+                        let r: Result[YazaDbSqlUpdateCachedCommitV1, Text] = yaza_db_execute_update_with_overlay_and_cache_v1(cur_session.storage, cur_session.wal, source, parameters, true, true, active_catalog_cache, active_index_rows_cache, none, none)
                         if result_is_ok(r):
                             let uc: YazaDbSqlUpdateCachedCommitV1 = result_unwrap(r)
                             set dml_commit_res = ok(uc.commit)
@@ -480,8 +684,14 @@ fn yaza_db_session_execute_with_state_profiled_v1(session: YazaDbSessionV1, sour
                         else:
                             set dml_commit_res = err(result_unwrap_error(r))
                     else:
+                        let flushed_del_res: Result[YazaDbSessionV1, Text] = yaza_db_session_flush_overlay_v1(cur_session)
+                        if not result_is_ok(flushed_del_res):
+                            return yaza_db_session_mark_tx_failed_or_closed_v1(cur_session, result_unwrap_error(flushed_del_res))
+                        set cur_session = result_unwrap(flushed_del_res)
+                        set next_dirty_overlay = cur_session.dirty_overlay
+                        set next_buffer_pool = cur_session.buffer_pool
                         set dml_kind = yaza_db_sql_statement_kind_delete_v1()
-                        let r: Result[YazaDbSqlDeleteCachedCommitV1, Text] = yaza_db_execute_delete_with_overlay_and_cache_profiled_v1(session.storage, session.wal, source, parameters, true, true, active_catalog_cache, active_index_rows_cache, none, none, profile_ns)
+                        let r: Result[YazaDbSqlDeleteCachedCommitV1, Text] = yaza_db_execute_delete_with_overlay_and_cache_profiled_v1(cur_session.storage, cur_session.wal, source, parameters, true, true, active_catalog_cache, active_index_rows_cache, none, none, profile_ns)
                         if result_is_ok(r):
                             let dc: YazaDbSqlDeleteCachedCommitV1 = result_unwrap(r)
                             set dml_commit_res = ok(dc.commit)
@@ -491,7 +701,7 @@ fn yaza_db_session_execute_with_state_profiled_v1(session: YazaDbSessionV1, sour
                     if result_is_ok(dml_commit_res):
                         let wc: YazaDbWriteCommitV1 = result_unwrap(dml_commit_res)
                         if arena_live_scopes() == 0 and option_is_some(next_plan_cache):
-                            let w_miss: YazaDbWritePlanLookupV1 = yaza_db_write_plan_cache_lookup_v1(option_unwrap(next_plan_cache), source, session.storage.header.catalog_root)
+                            let w_miss: YazaDbWritePlanLookupV1 = yaza_db_write_plan_cache_lookup_v1(option_unwrap(next_plan_cache), source, cur_session.storage.header.catalog_root)
                             var updated_pc: YazaDbSelectPlanCacheV1 = w_miss.cache
                             if option_is_some(produced_entry):
                                 set updated_pc = yaza_db_write_plan_cache_put_v1(updated_pc, option_unwrap(produced_entry))
@@ -500,10 +710,16 @@ fn yaza_db_session_execute_with_state_profiled_v1(session: YazaDbSessionV1, sour
                     else:
                         set executed = err(result_unwrap_error(dml_commit_res))
             else:
-                set executed = yaza_db_execute_session_statement_with_cache_profiled_v1(session.storage, session.wal, source, parameters, active_catalog_cache, active_index_rows_cache, profile_ns)
+                let flushed_oth_res: Result[YazaDbSessionV1, Text] = yaza_db_session_flush_overlay_v1(cur_session)
+                if not result_is_ok(flushed_oth_res):
+                    return yaza_db_session_mark_tx_failed_or_closed_v1(cur_session, result_unwrap_error(flushed_oth_res))
+                set cur_session = result_unwrap(flushed_oth_res)
+                set next_dirty_overlay = cur_session.dirty_overlay
+                set next_buffer_pool = cur_session.buffer_pool
+                set executed = yaza_db_execute_session_statement_with_cache_profiled_v1(cur_session.storage, cur_session.wal, source, parameters, active_catalog_cache, active_index_rows_cache, profile_ns)
     if not result_is_ok(executed):
-        return yaza_db_session_mark_tx_failed_or_closed_v1(session, result_unwrap_error(executed))
-    return yaza_db_session_finish_statement_with_plan_cache_v1(session, result_unwrap(executed), next_catalog_cache, next_index_rows_cache, next_buffer_pool, next_plan_cache, none)
+        return yaza_db_session_mark_tx_failed_or_closed_v1(cur_session, result_unwrap_error(executed))
+    return yaza_db_session_finish_statement_with_overlay_v1(cur_session, result_unwrap(executed), next_catalog_cache, next_index_rows_cache, next_buffer_pool, next_plan_cache, none, next_dirty_overlay)
 
 fn yaza_db_session_execute_with_state_v1(session: YazaDbSessionV1, source: Text, parameters: List[YazaSqlValueV1]) -> YazaDbSessionExecutionV1:
     return yaza_db_session_execute_with_state_profiled_v1(session, source, parameters, List[Number]())
@@ -522,25 +738,34 @@ fn yaza_db_session_execute_v1(session: YazaDbSessionV1, source: Text, parameters
 
 fn yaza_db_session_close_v1(session: YazaDbSessionV1) -> Result[Boolean, Text]:
     if not session.is_open: return err("YDBv1 SQL session is already closed")
-    var cur_storage: YazaDbStorageHandleV1 = session.storage
-    var cur_wal: YazaDbWalLogV1 = session.wal
-    if option_is_some(session.explicit_tx):
-        let rb_res: Result[YazaDbWriteCommitV1, Text] = yaza_db_explicit_tx_rollback_v1(option_unwrap(session.explicit_tx))
+    let flushed_res: Result[YazaDbSessionV1, Text] = yaza_db_session_flush_overlay_v1(session)
+    if not result_is_ok(flushed_res):
+        let msg: Text = result_unwrap_error(flushed_res)
+        if not yaza_db_error_closed_handles_v1(msg):
+            let ignored_wal_close: Result[Boolean, Text] = yaza_db_wal_log_close_v1(session.wal)
+            let ignored_storage_close: Result[Boolean, Text] = yaza_db_storage_close_v1(session.storage)
+        let ignored_root_close: Result[Boolean, Text] = close(session.root)
+        return err("YDBv1 SQL session close overlay flush failed: " + msg)
+    let cur_sess: YazaDbSessionV1 = result_unwrap(flushed_res)
+    var cur_storage: YazaDbStorageHandleV1 = cur_sess.storage
+    var cur_wal: YazaDbWalLogV1 = cur_sess.wal
+    if option_is_some(cur_sess.explicit_tx):
+        let rb_res: Result[YazaDbWriteCommitV1, Text] = yaza_db_explicit_tx_rollback_v1(option_unwrap(cur_sess.explicit_tx))
         if not result_is_ok(rb_res):
             let msg: Text = result_unwrap_error(rb_res)
             if not yaza_db_error_closed_handles_v1(msg):
                 let ignored_wal_close: Result[Boolean, Text] = yaza_db_wal_log_close_v1(cur_wal)
                 let ignored_storage_close: Result[Boolean, Text] = yaza_db_storage_close_v1(cur_storage)
-            let ignored_root_close: Result[Boolean, Text] = close(session.root)
+            let ignored_root_close: Result[Boolean, Text] = close(cur_sess.root)
             return err("YDBv1 SQL session close rollback failed: " + msg)
         let rb: YazaDbWriteCommitV1 = result_unwrap(rb_res)
         set cur_storage = rb.storage
         set cur_wal = rb.wal
     let checkpointed: Result[YazaDbCheckpointResultV1, Text] = yaza_db_checkpoint_clean_v1(cur_storage, cur_wal, 0)
     if not result_is_ok(checkpointed):
-        let ignored_wal_close: Result[Boolean, Text] = yaza_db_wal_log_close_v1(session.wal)
-        let ignored_storage_close: Result[Boolean, Text] = yaza_db_storage_close_v1(session.storage)
-        let ignored_root_close: Result[Boolean, Text] = close(session.root)
+        let ignored_wal_close: Result[Boolean, Text] = yaza_db_wal_log_close_v1(cur_wal)
+        let ignored_storage_close: Result[Boolean, Text] = yaza_db_storage_close_v1(cur_storage)
+        let ignored_root_close: Result[Boolean, Text] = close(cur_sess.root)
         return err("YDBv1 SQL session final checkpoint failed: " + result_unwrap_error(checkpointed))
     let final_state: YazaDbCheckpointResultV1 = result_unwrap(checkpointed)
     let wal_closed: Result[Boolean, Text] = yaza_db_wal_log_close_v1(final_state.wal)

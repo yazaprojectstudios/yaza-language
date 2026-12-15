@@ -483,8 +483,10 @@ uint64_t yaza_bytes_v1_crc32c(const unsigned char *data, uint64_t length);
 uint64_t yaza_bytes_v1_crc32c_zeroed_range(const unsigned char *data, uint64_t length, int64_t zero_offset, int64_t zero_length);
 uint64_t yaza_bytes_v1_ydbv1_checksum(const unsigned char *data, uint64_t length);
 uint64_t yaza_bytes_v1_ydbv1_checksum_zeroed_range(const unsigned char *data, uint64_t length, int64_t zero_offset, int64_t zero_length);
+int64_t yaza_bytes_v1_ydbv1_leaf_direct_agg(const unsigned char *page, uint64_t page_len, unsigned char *state, uint64_t state_len);
 int32_t yaza_bytes_v1_from_text_bounded(const YazaTextV1 *text, int64_t maximum_bytes, YazaBytesV1 *out_bytes, char **out_error);
 int32_t yaza_bytes_v1_join(void *typed_bytes_list, YazaBytesV1 *out_bytes, char **out_error);
+int32_t yaza_bytes_v1_try_copy(unsigned char *dst_data, uint64_t dst_length, int64_t offset, const unsigned char *src_data, uint64_t src_length);
 
 /*
  * Thread-safety and lifetime contract:
