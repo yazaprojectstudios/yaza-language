@@ -17,6 +17,20 @@ shape YazaDbWalLeafSlotDeltaV1:
     page_id: Number
     entries: List[YazaDbWalLeafSlotDeltaEntryV1]
 
+shape YazaDbWalLeafSplitSlotV1:
+    key: Bytes
+    payload: Bytes
+
+shape YazaDbWalLeafSplitDeltaV1:
+    leaf_page_id: Number
+    parent_page_id: Number
+    right_page_id: Number
+    split_index: Number
+    separator: Bytes
+    has_old_high_fence: Boolean
+    old_high_fence: Bytes
+    moved_entries: List[YazaDbWalLeafSplitSlotV1]
+
 fn yaza_db_wal_leaf_slot_delta_magic_v1() -> Number:
     return 827081817
 
@@ -334,3 +348,281 @@ fn yaza_db_delta_wal_find_slot_payload_v1(page: Bytes, header: YazaDbPageHeaderV
     if yaza_db_compare_bytes_v1(slot_key, key) != 0:
         return err("YDBv1 LEAF_SLOT_DELTA existing key mismatch")
     return ok(slot.payload)
+
+fn yaza_db_wal_leaf_split_delta_magic_v1() -> Number:
+    return 827540569
+
+fn yaza_db_wal_leaf_split_delta_header_size_v1() -> Number:
+    return 48
+
+fn yaza_db_wal_leaf_split_delta_encode_v1(leaf_page_id: Number, parent_page_id: Number, right_page_id: Number, split_index: Number, separator: Bytes, has_old_high_fence: Boolean, old_high_fence: Bytes, moved_entries: List[YazaDbWalLeafSplitSlotV1]) -> Result[Bytes, Text]:
+    if leaf_page_id < 2 or parent_page_id < 2 or right_page_id < 2:
+        return err("YDBv1 LEAF_SPLIT_DELTA page IDs must be at least 2")
+    if leaf_page_id == parent_page_id or leaf_page_id == right_page_id or parent_page_id == right_page_id:
+        return err("YDBv1 LEAF_SPLIT_DELTA page IDs must be distinct")
+    if split_index < 1:
+        return err("YDBv1 LEAF_SPLIT_DELTA split index must be positive")
+    let moved_count: Number = list_count(moved_entries)
+    if moved_count < 1 or moved_count > 900:
+        return err("YDBv1 LEAF_SPLIT_DELTA moved entry count is outside 1..900")
+    let sep_len: Number = bytes_length(separator)
+    let old_high_len: Number = bytes_length(old_high_fence)
+    if sep_len < 1 or sep_len > 2048:
+        return err("YDBv1 LEAF_SPLIT_DELTA separator length is outside 1..2048")
+    if has_old_high_fence and (old_high_len < 1 or old_high_len > 2048):
+        return err("YDBv1 LEAF_SPLIT_DELTA old high fence length is invalid")
+    if not has_old_high_fence and old_high_len != 0:
+        return err("YDBv1 LEAF_SPLIT_DELTA unexpected old high fence bytes")
+    var flags: Number = 0
+    if has_old_high_fence:
+        set flags = 1
+    let header: Bytes = bytes_try_new_zeroed(yaza_db_wal_leaf_split_delta_header_size_v1())?
+    if not yaza_db_write_uint_le_v1(header, 0, yaza_db_wal_leaf_split_delta_magic_v1(), 4):
+        return err("YDBv1 LEAF_SPLIT_DELTA magic encode failed")
+    if not yaza_db_write_uint_le_v1(header, 4, 1, 2) or not yaza_db_write_uint_le_v1(header, 6, flags, 2):
+        return err("YDBv1 LEAF_SPLIT_DELTA version or flags encode failed")
+    if not yaza_db_write_uint_le_v1(header, 8, leaf_page_id, 8) or not yaza_db_write_uint_le_v1(header, 16, parent_page_id, 8) or not yaza_db_write_uint_le_v1(header, 24, right_page_id, 8):
+        return err("YDBv1 LEAF_SPLIT_DELTA page IDs encode failed")
+    if not yaza_db_write_uint_le_v1(header, 32, split_index, 4) or not yaza_db_write_uint_le_v1(header, 36, moved_count, 4):
+        return err("YDBv1 LEAF_SPLIT_DELTA counts encode failed")
+    if not yaza_db_write_uint_le_v1(header, 40, sep_len, 4) or not yaza_db_write_uint_le_v1(header, 44, old_high_len, 4):
+        return err("YDBv1 LEAF_SPLIT_DELTA fence lengths encode failed")
+    let parts_res: Result[List[Bytes], Text] = list_try_new()
+    if not result_is_ok(parts_res):
+        return err("YDBv1 LEAF_SPLIT_DELTA parts could not be allocated")
+    let parts: List[Bytes] = result_unwrap(parts_res)
+    if not list_try_reserve(parts, 3 + moved_count * 3):
+        return err("YDBv1 LEAF_SPLIT_DELTA parts reserve failed")
+    if not list_try_push(parts, header) or not list_try_push(parts, separator):
+        return err("YDBv1 LEAF_SPLIT_DELTA header or separator stage failed")
+    if old_high_len > 0:
+        if not list_try_push(parts, old_high_fence):
+            return err("YDBv1 LEAF_SPLIT_DELTA old high fence stage failed")
+    var idx: Number = 0
+    var prior_key: Bytes = bytes_empty()
+    while idx < moved_count:
+        let slot: YazaDbWalLeafSplitSlotV1 = list_get(moved_entries, idx)
+        let klen: Number = bytes_length(slot.key)
+        let plen: Number = bytes_length(slot.payload)
+        if klen < 1 or klen > 2048 or plen < 1 or plen > 16384:
+            return err("YDBv1 LEAF_SPLIT_DELTA moved slot length is outside bounds")
+        if idx == 0 and yaza_db_compare_bytes_v1(slot.key, separator) != 0:
+            return err("YDBv1 LEAF_SPLIT_DELTA first moved key must equal separator")
+        if idx > 0 and yaza_db_compare_bytes_v1(prior_key, slot.key) >= 0:
+            return err("YDBv1 LEAF_SPLIT_DELTA moved keys must be strictly increasing")
+        let ehdr: Bytes = bytes_try_new_zeroed(6)?
+        if not yaza_db_write_uint_le_v1(ehdr, 0, klen, 2) or not yaza_db_write_uint_le_v1(ehdr, 2, plen, 4):
+            return err("YDBv1 LEAF_SPLIT_DELTA slot header encode failed")
+        if not list_try_push(parts, ehdr) or not list_try_push(parts, slot.key) or not list_try_push(parts, slot.payload):
+            return err("YDBv1 LEAF_SPLIT_DELTA slot stage failed")
+        set prior_key = slot.key
+        set idx = idx + 1
+    return bytes_join(parts)
+
+fn yaza_db_wal_leaf_split_delta_decode_v1(record: YazaDbWalRecordV1) -> Result[YazaDbWalLeafSplitDeltaV1, Text]:
+    if record.rec_type != yaza_db_wal_type_leaf_split_delta_v1():
+        return err("YDBv1 LEAF_SPLIT_DELTA decoder requires record type 18")
+    if record.txn_id < 1 or record.lsn < 1:
+        return err("YDBv1 LEAF_SPLIT_DELTA record requires valid transaction ID and LSN")
+    let payload: Bytes = record.payload
+    let total_len: Number = bytes_length(payload)
+    if total_len < yaza_db_wal_leaf_split_delta_header_size_v1():
+        return err("YDBv1 LEAF_SPLIT_DELTA payload is shorter than header")
+    let magic: Number = yaza_db_read_uint_le_v1(payload, 0, 4)?
+    let version: Number = yaza_db_read_uint_le_v1(payload, 4, 2)?
+    let flags: Number = yaza_db_read_uint_le_v1(payload, 6, 2)?
+    let leaf_page_id: Number = yaza_db_read_uint_le_v1(payload, 8, 8)?
+    let parent_page_id: Number = yaza_db_read_uint_le_v1(payload, 16, 8)?
+    let right_page_id: Number = yaza_db_read_uint_le_v1(payload, 24, 8)?
+    let split_index: Number = yaza_db_read_uint_le_v1(payload, 32, 4)?
+    let moved_count: Number = yaza_db_read_uint_le_v1(payload, 36, 4)?
+    let sep_len: Number = yaza_db_read_uint_le_v1(payload, 40, 4)?
+    let old_high_len: Number = yaza_db_read_uint_le_v1(payload, 44, 4)?
+    if magic != yaza_db_wal_leaf_split_delta_magic_v1() or version != 1 or (flags != 0 and flags != 1):
+        return err("YDBv1 LEAF_SPLIT_DELTA header magic, version, or flags invalid")
+    let has_old_high_fence: Boolean = flags == 1
+    if leaf_page_id < 2 or parent_page_id < 2 or right_page_id < 2 or leaf_page_id == parent_page_id or leaf_page_id == right_page_id or parent_page_id == right_page_id:
+        return err("YDBv1 LEAF_SPLIT_DELTA page IDs are invalid")
+    if split_index < 1 or moved_count < 1 or moved_count > 900 or sep_len < 1 or sep_len > 2048:
+        return err("YDBv1 LEAF_SPLIT_DELTA split index, moved count, or separator length invalid")
+    if has_old_high_fence and (old_high_len < 1 or old_high_len > 2048):
+        return err("YDBv1 LEAF_SPLIT_DELTA old high fence length invalid")
+    if not has_old_high_fence and old_high_len != 0:
+        return err("YDBv1 LEAF_SPLIT_DELTA unexpected old high fence length")
+    var cursor: Number = yaza_db_wal_leaf_split_delta_header_size_v1()
+    if cursor + sep_len + old_high_len > total_len:
+        return err("YDBv1 LEAF_SPLIT_DELTA fence data is truncated")
+    let separator: Bytes = bytes_try_slice(payload, cursor, sep_len)?
+    set cursor = cursor + sep_len
+    var old_high_fence: Bytes = bytes_empty()
+    if old_high_len > 0:
+        set old_high_fence = bytes_try_slice(payload, cursor, old_high_len)?
+        set cursor = cursor + old_high_len
+    let moved_res: Result[List[YazaDbWalLeafSplitSlotV1], Text] = list_try_new()
+    if not result_is_ok(moved_res):
+        return err("YDBv1 LEAF_SPLIT_DELTA moved list could not be allocated")
+    let moved_entries: List[YazaDbWalLeafSplitSlotV1] = result_unwrap(moved_res)
+    if not list_try_reserve(moved_entries, moved_count):
+        return err("YDBv1 LEAF_SPLIT_DELTA moved list reserve failed")
+    var idx: Number = 0
+    var prior_key: Bytes = bytes_empty()
+    while idx < moved_count:
+        if cursor + 6 > total_len:
+            return err("YDBv1 LEAF_SPLIT_DELTA moved slot header truncated")
+        let klen: Number = yaza_db_read_uint_le_v1(payload, cursor, 2)?
+        let plen: Number = yaza_db_read_uint_le_v1(payload, cursor + 2, 4)?
+        set cursor = cursor + 6
+        if klen < 1 or klen > 2048 or plen < 1 or plen > 16384 or cursor + klen + plen > total_len:
+            return err("YDBv1 LEAF_SPLIT_DELTA moved slot bounds invalid or truncated")
+        let key: Bytes = bytes_try_slice(payload, cursor, klen)?
+        set cursor = cursor + klen
+        let slot_payload: Bytes = bytes_try_slice(payload, cursor, plen)?
+        set cursor = cursor + plen
+        if idx == 0 and yaza_db_compare_bytes_v1(key, separator) != 0:
+            return err("YDBv1 LEAF_SPLIT_DELTA first moved key does not match separator")
+        if idx > 0 and yaza_db_compare_bytes_v1(prior_key, key) >= 0:
+            return err("YDBv1 LEAF_SPLIT_DELTA moved keys are not strictly increasing")
+        if not list_try_push(moved_entries, YazaDbWalLeafSplitSlotV1(key, slot_payload)):
+            return err("YDBv1 LEAF_SPLIT_DELTA moved slot push failed")
+        set prior_key = key
+        set idx = idx + 1
+    if cursor != total_len:
+        return err("YDBv1 LEAF_SPLIT_DELTA payload contains trailing bytes")
+    return ok(YazaDbWalLeafSplitDeltaV1(leaf_page_id, parent_page_id, right_page_id, split_index, separator, has_old_high_fence, old_high_fence, moved_entries))
+
+fn yaza_db_storage_redo_leaf_split_delta_v1(storage: YazaDbStorageHandleV1, record: YazaDbWalRecordV1, wal_end_lsn: Number) -> Result[Boolean, Text]:
+    if record.lsn < 1 or record.lsn > 9223372036854775807 - yaza_db_wal_header_size_v1() - bytes_length(record.payload):
+        return err("YDBv1 LEAF_SPLIT_DELTA WAL LSN overflows supported range")
+    let record_end: Number = record.lsn + yaza_db_wal_header_size_v1() + bytes_length(record.payload)
+    if record_end > wal_end_lsn:
+        return err("YDBv1 LEAF_SPLIT_DELTA extends beyond recovered WAL end")
+    let delta: YazaDbWalLeafSplitDeltaV1 = yaza_db_wal_leaf_split_delta_decode_v1(record)?
+    let _a1: Boolean = yaza_db_storage_validate_index_page_allocated_v1(storage, delta.leaf_page_id)?
+    let _a2: Boolean = yaza_db_storage_validate_index_page_allocated_v1(storage, delta.parent_page_id)?
+    let _a3: Boolean = yaza_db_storage_validate_index_page_allocated_v1(storage, delta.right_page_id)?
+    let moved_count: Number = list_count(delta.moved_entries)
+
+    let right_cur_res: Result[Bytes, Text] = yaza_db_storage_read_page_v1(storage.file, storage.header, delta.right_page_id)
+    var apply_right: Boolean = true
+    if result_is_ok(right_cur_res):
+        let right_cur_hdr_res: Result[YazaDbPageHeaderV1, Text] = yaza_db_page_header_decode_v1(result_unwrap(right_cur_res), delta.right_page_id)
+        if result_is_ok(right_cur_hdr_res) and result_unwrap(right_cur_hdr_res).page_lsn >= record.lsn:
+            set apply_right = false
+    else:
+        let raw_right: Bytes = yaza_db_storage_read_raw_page_v1(storage.file, storage.header, delta.right_page_id)?
+        if not yaza_db_wal_bytes_all_zero_v1(raw_right):
+            return err(result_unwrap_error(right_cur_res))
+    if apply_right:
+        let right_new: Bytes = yaza_db_page_new_v1(delta.right_page_id, record.lsn, 1, 0)?
+        var mi: Number = 0
+        while mi < moved_count:
+            let slot: YazaDbWalLeafSplitSlotV1 = list_get(delta.moved_entries, mi)
+            let _added: Number = yaza_db_page_add_slot_v1(right_new, slot.key, slot.payload)?
+            set mi = mi + 1
+        let right_packed: Bytes = yaza_db_page_finalize_v1(right_new)?
+        let right_fenced: Bytes = yaza_db_page_set_fences_v1(right_packed, true, delta.separator, delta.has_old_high_fence, delta.old_high_fence)?
+        let right_ver: YazaDbPageHeaderV1 = yaza_db_page_header_decode_v1(right_fenced, delta.right_page_id)?
+        if right_ver.count != moved_count or right_ver.page_lsn != record.lsn:
+            return err("YDBv1 LEAF_SPLIT_DELTA redo right page verification failed")
+        let written_r: Number = yaza_db_storage_write_page_sync_v1(storage.file, storage.header, right_fenced)?
+        if written_r != yaza_db_page_size_v1():
+            return err("YDBv1 LEAF_SPLIT_DELTA redo right page write was incomplete")
+
+    let leaf_cur: Bytes = yaza_db_storage_read_page_v1(storage.file, storage.header, delta.leaf_page_id)?
+    let leaf_hdr: YazaDbPageHeaderV1 = yaza_db_page_header_decode_v1(leaf_cur, delta.leaf_page_id)?
+    if leaf_hdr.page_lsn < record.lsn:
+        if leaf_hdr.page_type != 1 or leaf_hdr.level != 0 or leaf_hdr.prefix_len != 0 or leaf_hdr.count != delta.split_index + moved_count:
+            return err("YDBv1 LEAF_SPLIT_DELTA redo leaf page state mismatch")
+        var old_low: Bytes = bytes_empty()
+        if leaf_hdr.low_fence_len > 0:
+            set old_low = bytes_try_slice(leaf_cur, leaf_hdr.low_fence_offset, leaf_hdr.low_fence_len)?
+        let left_after: Bytes = yaza_db_page_rebuild_leaf_range_v1(leaf_cur, delta.leaf_page_id, record.lsn, 0, delta.split_index, leaf_hdr.low_fence_len > 0, old_low, true, delta.separator)?
+        let written_l: Number = yaza_db_storage_write_page_sync_v1(storage.file, storage.header, left_after)?
+        if written_l != yaza_db_page_size_v1():
+            return err("YDBv1 LEAF_SPLIT_DELTA redo left page write was incomplete")
+
+    let parent_cur: Bytes = yaza_db_storage_read_page_v1(storage.file, storage.header, delta.parent_page_id)?
+    let parent_hdr: YazaDbPageHeaderV1 = yaza_db_page_header_decode_v1(parent_cur, delta.parent_page_id)?
+    if parent_hdr.page_lsn < record.lsn:
+        let parent_after: Bytes = yaza_db_page_insert_leaf_split_into_parent_v1(parent_cur, record.lsn, delta.leaf_page_id, delta.separator, delta.right_page_id)?
+        let written_p: Number = yaza_db_storage_write_page_sync_v1(storage.file, storage.header, parent_after)?
+        if written_p != yaza_db_page_size_v1():
+            return err("YDBv1 LEAF_SPLIT_DELTA redo parent page write was incomplete")
+    return ok(true)
+
+fn yaza_db_delta_wal_build_leaf_split_undo_pages_v1(storage: YazaDbStorageHandleV1, clr_lsn: Number, delta: YazaDbWalLeafSplitDeltaV1) -> Result[List[YazaDbWalPageSetImageV1], Text]:
+    let cur_leaf: Bytes = yaza_db_storage_read_page_v1(storage.file, storage.header, delta.leaf_page_id)?
+    let cur_leaf_hdr: YazaDbPageHeaderV1 = yaza_db_page_header_decode_v1(cur_leaf, delta.leaf_page_id)?
+    if cur_leaf_hdr.page_type != 1 or cur_leaf_hdr.level != 0 or cur_leaf_hdr.prefix_len != 0 or cur_leaf_hdr.count != delta.split_index:
+        return err("YDBv1 LEAF_SPLIT_DELTA undo leaf state mismatch")
+    let restored_new: Bytes = yaza_db_page_new_v1(delta.leaf_page_id, clr_lsn, 1, 0)?
+    var li: Number = 0
+    while li < cur_leaf_hdr.count:
+        let slot: YazaDbPageSlotV1 = yaza_db_page_slot_from_validated_header_v1(cur_leaf, cur_leaf_hdr, li)?
+        let key: Bytes = yaza_db_page_slot_key_from_validated_header_v1(cur_leaf, cur_leaf_hdr, slot)?
+        let _al: Number = yaza_db_page_add_slot_v1(restored_new, key, slot.payload)?
+        set li = li + 1
+    var mi: Number = 0
+    let moved_count: Number = list_count(delta.moved_entries)
+    while mi < moved_count:
+        let mslot: YazaDbWalLeafSplitSlotV1 = list_get(delta.moved_entries, mi)
+        let _am: Number = yaza_db_page_add_slot_v1(restored_new, mslot.key, mslot.payload)?
+        set mi = mi + 1
+    let packed_leaf: Bytes = yaza_db_page_finalize_v1(restored_new)?
+    var cur_low: Bytes = bytes_empty()
+    if cur_leaf_hdr.low_fence_len > 0:
+        set cur_low = bytes_try_slice(cur_leaf, cur_leaf_hdr.low_fence_offset, cur_leaf_hdr.low_fence_len)?
+    let restored_leaf: Bytes = yaza_db_page_set_fences_v1(packed_leaf, cur_leaf_hdr.low_fence_len > 0, cur_low, delta.has_old_high_fence, delta.old_high_fence)?
+    let restored_leaf_hdr: YazaDbPageHeaderV1 = yaza_db_page_header_decode_v1(restored_leaf, delta.leaf_page_id)?
+    if restored_leaf_hdr.count != delta.split_index + moved_count or restored_leaf_hdr.page_lsn != clr_lsn:
+        return err("YDBv1 LEAF_SPLIT_DELTA undo leaf verification failed")
+
+    let cur_parent: Bytes = yaza_db_storage_read_page_v1(storage.file, storage.header, delta.parent_page_id)?
+    let restored_parent: Bytes = yaza_db_page_remove_leaf_split_from_parent_v1(cur_parent, clr_lsn, delta.leaf_page_id, delta.separator, delta.right_page_id)?
+
+    let pages_res: Result[List[YazaDbWalPageSetImageV1], Text] = list_try_new()
+    if not result_is_ok(pages_res):
+        return err("YDBv1 LEAF_SPLIT_DELTA undo pages list allocation failed")
+    let pages: List[YazaDbWalPageSetImageV1] = result_unwrap(pages_res)
+    if delta.leaf_page_id < delta.parent_page_id:
+        if not list_try_push(pages, YazaDbWalPageSetImageV1(delta.leaf_page_id, restored_leaf)) or not list_try_push(pages, YazaDbWalPageSetImageV1(delta.parent_page_id, restored_parent)):
+            return err("YDBv1 LEAF_SPLIT_DELTA undo pages push failed")
+    else:
+        if not list_try_push(pages, YazaDbWalPageSetImageV1(delta.parent_page_id, restored_parent)) or not list_try_push(pages, YazaDbWalPageSetImageV1(delta.leaf_page_id, restored_leaf)):
+            return err("YDBv1 LEAF_SPLIT_DELTA undo pages push failed")
+    return ok(pages)
+
+fn yaza_db_delta_wal_validate_leaf_split_clr_v1(delta: YazaDbWalLeafSplitDeltaV1, node_clr: YazaDbWalNodeSplitCompensationV1) -> Boolean:
+    if list_count(node_clr.pages) != 2:
+        return false
+    let p0: YazaDbWalPageSetImageV1 = list_get(node_clr.pages, 0)
+    let p1: YazaDbWalPageSetImageV1 = list_get(node_clr.pages, 1)
+    var leaf_img: Bytes = bytes_empty()
+    var parent_img: Bytes = bytes_empty()
+    if p0.page_id == delta.leaf_page_id and p1.page_id == delta.parent_page_id:
+        set leaf_img = p0.image
+        set parent_img = p1.image
+    elif p0.page_id == delta.parent_page_id and p1.page_id == delta.leaf_page_id:
+        set leaf_img = p1.image
+        set parent_img = p0.image
+    else:
+        return false
+    let lhdr_res: Result[YazaDbPageHeaderV1, Text] = yaza_db_page_header_decode_v1(leaf_img, delta.leaf_page_id)
+    let phdr_res: Result[YazaDbPageHeaderV1, Text] = yaza_db_page_header_decode_v1(parent_img, delta.parent_page_id)
+    if not result_is_ok(lhdr_res) or not result_is_ok(phdr_res):
+        return false
+    let lhdr: YazaDbPageHeaderV1 = result_unwrap(lhdr_res)
+    let phdr: YazaDbPageHeaderV1 = result_unwrap(phdr_res)
+    let moved_count: Number = list_count(delta.moved_entries)
+    if lhdr.page_type != 1 or lhdr.level != 0 or lhdr.count != delta.split_index + moved_count:
+        return false
+    if phdr.page_type != 2 or phdr.level < 1:
+        return false
+    var i: Number = 0
+    while i < moved_count:
+        let mslot: YazaDbWalLeafSplitSlotV1 = list_get(delta.moved_entries, i)
+        let found_res: Result[Bytes, Text] = yaza_db_delta_wal_find_slot_payload_v1(leaf_img, lhdr, mslot.key)
+        if not result_is_ok(found_res) or not bytes_equal(result_unwrap(found_res), mslot.payload):
+            return false
+        set i = i + 1
+    return true

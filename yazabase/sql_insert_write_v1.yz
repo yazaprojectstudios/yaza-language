@@ -95,14 +95,9 @@ fn yaza_db_sql_insert_preflight_leaf_with_overlay_v1(storage: YazaDbStorageHandl
                 let root_ov_header: YazaDbPageHeaderV1 = yaza_db_page_header_decode_v1(root_ov_page, tree_root_page_id)?
                 if root_ov_header.page_type == 1 and root_ov_header.level == 0:
                     return ok(YazaDbSqlInsertPreflightLeafV1(tree_root_page_id, root_ov_page, root_ov_header))
+            let seek: YazaDbBtreeSeekV1 = yaza_db_btree_seek_leaf_with_overlay_v1(storage.file, storage.header, tree_root_page_id, key, ov.page_ids, ov.pages)?
+            return ok(YazaDbSqlInsertPreflightLeafV1(seek.leaf_page_id, seek.leaf_page, seek.leaf_header))
         let seek: YazaDbBtreeSeekV1 = yaza_db_btree_seek_leaf_v1(storage.file, storage.header, tree_root_page_id, key)?
-        if option_is_some(overlay):
-            let ov: YazaDbDirtyPageOverlayV1 = option_unwrap(overlay)
-            let ov_idx: Number = yaza_db_dirty_overlay_find_v1(ov, seek.leaf_page_id)
-            if ov_idx >= 0:
-                let ov_page: Bytes = list_get(ov.pages, ov_idx)
-                let ov_header: YazaDbPageHeaderV1 = yaza_db_page_header_decode_v1(ov_page, seek.leaf_page_id)?
-                return ok(YazaDbSqlInsertPreflightLeafV1(seek.leaf_page_id, ov_page, ov_header))
         return ok(YazaDbSqlInsertPreflightLeafV1(seek.leaf_page_id, seek.leaf_page, seek.leaf_header))
     let header: YazaDbPageHeaderV1 = yaza_db_page_header_decode_v1(page, page_id)?
     return ok(YazaDbSqlInsertPreflightLeafV1(page_id, page, header))
@@ -359,6 +354,7 @@ fn yaza_db_sql_insert_split_aware_fail_v1(transaction: YazaDbWriteTransactionV1,
 fn yaza_db_sql_insert_write_split_aware_base_prepared_v1(transaction: YazaDbWriteTransactionV1, tree_root_page_id: Number, key_ordinals: List[Number], schema_version: Number, batch: YazaSqlInsertMaterializedV1, prepared_rows: List[YazaDbWriteLeafInsertV1]) -> Result[YazaDbWriteTransactionV1, Text]:
     var current: YazaDbWriteTransactionV1 = transaction
     var row_index: Number = 0
+    var splits_without_progress: Number = 0
     let row_count: Number = list_count(batch.rows)
     let have_prepared: Boolean = list_count(prepared_rows) == row_count
     while row_index < row_count:
@@ -366,14 +362,20 @@ fn yaza_db_sql_insert_write_split_aware_base_prepared_v1(transaction: YazaDbWrit
         let groups_result: Result[List[YazaDbWriteLeafInsertGroupV1], Text] = list_try_new()
         if not result_is_ok(groups_result): return yaza_db_sql_insert_split_aware_fail_v1(current, "YDBv1 SQL INSERT could not allocate split-aware leaf groups")
         let groups: List[YazaDbWriteLeafInsertGroupV1] = result_unwrap(groups_result)
-        if have_prepared and row_index + 1 < row_count:
+        var split_page_id: Number = -1
+        var split_page_count: Number = 0
+        var split_key: Bytes = bytes_empty()
+        if have_prepared:
             let first_item: YazaDbWriteLeafInsertV1 = list_get(prepared_rows, row_index)
+            set split_key = first_item.key
             let first_seek_res: Result[YazaDbBtreeSeekV1, Text] = yaza_db_btree_seek_leaf_v1(current.storage.file, current.storage.header, tree_root_page_id, first_item.key)
             if not result_is_ok(first_seek_res): return yaza_db_sql_insert_split_aware_fail_v1(current, result_unwrap_error(first_seek_res))
             let first_seek: YazaDbBtreeSeekV1 = result_unwrap(first_seek_res)
             var current_page_id: Number = first_seek.leaf_page_id
             var current_page: Bytes = first_seek.leaf_page
             var current_header: YazaDbPageHeaderV1 = first_seek.leaf_header
+            set split_page_id = current_page_id
+            set split_page_count = current_header.count
             if current_header.page_type != 1 or current_header.level != 0:
                 return yaza_db_sql_insert_split_aware_fail_v1(current, "YDBv1 SQL INSERT split-aware seek reached a non-leaf page")
             var sim_count: Number = current_header.count
@@ -445,12 +447,19 @@ fn yaza_db_sql_insert_write_split_aware_base_prepared_v1(transaction: YazaDbWrit
                 if not list_try_push(groups, YazaDbWriteLeafInsertGroupV1(current_page_id, current_inserts)):
                     return yaza_db_sql_insert_split_aware_fail_v1(current, "YDBv1 SQL INSERT could not retain final split-aware leaf group")
         let fit_count: Number = probe - row_index
-        if fit_count >= 2:
+        if fit_count >= 2 or (fit_count == 1 and row_index + 1 < row_count):
+            set splits_without_progress = 0
             let grouped: Result[YazaDbWriteTransactionV1, Text] = yaza_db_write_transaction_insert_leaf_groups_v1(current, groups)
             if not result_is_ok(grouped): return yaza_db_sql_insert_split_aware_fail_v1(current, result_unwrap_error(grouped))
             set current = result_unwrap(grouped)
             set row_index = row_index + fit_count
+        elif have_prepared and fit_count == 0 and split_page_id >= 2 and split_page_count >= 2 and splits_without_progress < 4:
+            set splits_without_progress = splits_without_progress + 1
+            let split_res: Result[YazaDbWriteTransactionV1, Text] = yaza_db_write_transaction_split_leaf_with_parent_v1(current, tree_root_page_id, split_page_id, split_key)
+            if not result_is_ok(split_res): return yaza_db_sql_insert_split_aware_fail_v1(current, result_unwrap_error(split_res))
+            set current = result_unwrap(split_res)
         else:
+            set splits_without_progress = 0
             let row: YazaSqlInsertMaterializedRowV1 = list_get(batch.rows, row_index)
             let inserted: Result[YazaDbWriteTransactionV1, Text] = yaza_db_write_transaction_insert_committed_row_with_overflow_for_schema_v1(current, tree_root_page_id, row.values, row.nulls, List[YazaDbOverflowRefV1](), batch.columns, schema_version, key_ordinals)
             if not result_is_ok(inserted): return yaza_db_sql_insert_split_aware_fail_v1(current, result_unwrap_error(inserted))
@@ -458,12 +467,102 @@ fn yaza_db_sql_insert_write_split_aware_base_prepared_v1(transaction: YazaDbWrit
             set row_index = row_index + 1
     return ok(current)
 
+fn yaza_db_sql_insert_write_split_aware_base_in_overlay_v1(transaction: YazaDbWriteTransactionV1, tree_root_page_id: Number, batch: YazaSqlInsertMaterializedV1, prepared_rows: List[YazaDbWriteLeafInsertV1], initial_overlay: YazaDbDirtyPageOverlayV1) -> Result[YazaDbOverlaySplitResultV1, Text]:
+    var current: YazaDbWriteTransactionV1 = transaction
+    var ov: YazaDbDirtyPageOverlayV1 = initial_overlay
+    var row_index: Number = 0
+    var splits_without_progress: Number = 0
+    let row_count: Number = list_count(batch.rows)
+    if list_count(prepared_rows) != row_count:
+        return err("YDBv1 SQL INSERT split-aware overlay requires prepared rows")
+    while row_index < row_count:
+        var probe: Number = row_index
+        let groups_result: Result[List[YazaDbWriteLeafInsertGroupV1], Text] = list_try_new()
+        if not result_is_ok(groups_result): return err("YDBv1 SQL INSERT could not allocate split-aware leaf groups")
+        let groups: List[YazaDbWriteLeafInsertGroupV1] = result_unwrap(groups_result)
+        let first_item: YazaDbWriteLeafInsertV1 = list_get(prepared_rows, row_index)
+        let first_seek: YazaDbBtreeSeekV1 = yaza_db_btree_seek_leaf_with_overlay_v1(current.storage.file, current.storage.header, tree_root_page_id, first_item.key, ov.page_ids, ov.pages)?
+        var current_page_id: Number = first_seek.leaf_page_id
+        var current_page: Bytes = first_seek.leaf_page
+        var current_header: YazaDbPageHeaderV1 = first_seek.leaf_header
+        let split_page_id: Number = current_page_id
+        let split_page_count: Number = current_header.count
+        if current_header.page_type != 1 or current_header.level != 0:
+            return err("YDBv1 SQL INSERT split-aware seek reached a non-leaf page")
+        var sim_count: Number = current_header.count
+        var sim_data_start: Number = current_header.data_start
+        var current_low_fence: Bytes = bytes_from_text("")
+        var current_high_fence: Bytes = bytes_from_text("")
+        if current_header.low_fence_len > 0: set current_low_fence = yaza_db_btree_fence_bytes_v1(current_page, current_header, true)?
+        if current_header.high_fence_len > 0: set current_high_fence = yaza_db_btree_fence_bytes_v1(current_page, current_header, false)?
+        let first_inserts_res: Result[List[YazaDbWriteLeafInsertV1], Text] = list_try_new()
+        if not result_is_ok(first_inserts_res): return err("YDBv1 SQL INSERT could not allocate split-aware group")
+        var current_inserts: List[YazaDbWriteLeafInsertV1] = result_unwrap(first_inserts_res)
+        var can_grow: Boolean = true
+        while probe < row_count and can_grow and probe - row_index < 900:
+            let item: YazaDbWriteLeafInsertV1 = list_get(prepared_rows, probe)
+            var within_current_leaf: Boolean = true
+            if current_header.low_fence_len > 0 and yaza_db_compare_bytes_v1(item.key, current_low_fence) < 0: set within_current_leaf = false
+            if current_header.high_fence_len > 0 and yaza_db_compare_bytes_v1(item.key, current_high_fence) >= 0: set within_current_leaf = false
+            if not within_current_leaf:
+                if list_count(groups) >= 127:
+                    set can_grow = false
+                else:
+                    if list_count(current_inserts) > 0:
+                        if not list_try_push(groups, YazaDbWriteLeafInsertGroupV1(current_page_id, current_inserts)):
+                            return err("YDBv1 SQL INSERT could not retain split-aware leaf group")
+                    let next_seek: YazaDbBtreeSeekV1 = yaza_db_btree_seek_leaf_with_overlay_v1(current.storage.file, current.storage.header, tree_root_page_id, item.key, ov.page_ids, ov.pages)?
+                    if next_seek.leaf_page_id == current_page_id:
+                        return err("YDBv1 SQL INSERT B+Tree seek returned the old leaf for a key outside its fences")
+                    set current_page_id = next_seek.leaf_page_id
+                    set current_page = next_seek.leaf_page
+                    set current_header = next_seek.leaf_header
+                    if current_header.page_type != 1 or current_header.level != 0:
+                        return err("YDBv1 SQL INSERT split-aware seek reached a non-leaf page")
+                    set sim_count = current_header.count
+                    set sim_data_start = current_header.data_start
+                    set current_low_fence = bytes_from_text("")
+                    set current_high_fence = bytes_from_text("")
+                    if current_header.low_fence_len > 0: set current_low_fence = yaza_db_btree_fence_bytes_v1(current_page, current_header, true)?
+                    if current_header.high_fence_len > 0: set current_high_fence = yaza_db_btree_fence_bytes_v1(current_page, current_header, false)?
+                    let next_inserts_res: Result[List[YazaDbWriteLeafInsertV1], Text] = list_try_new()
+                    if not result_is_ok(next_inserts_res): return err("YDBv1 SQL INSERT could not allocate next split-aware group")
+                    set current_inserts = result_unwrap(next_inserts_res)
+            if can_grow:
+                let next_data_start: Number = yaza_db_sql_insert_slot_fits_v1(current_page, current_header, sim_count, sim_data_start, item.key, item.row_payload)?
+                if next_data_start < 0:
+                    set can_grow = false
+                else:
+                    set sim_count = sim_count + 1
+                    set sim_data_start = next_data_start
+                    if not list_try_push(current_inserts, item):
+                        return err("YDBv1 SQL INSERT could not retain split-aware item")
+                    set probe = probe + 1
+        if list_count(current_inserts) > 0:
+            if not list_try_push(groups, YazaDbWriteLeafInsertGroupV1(current_page_id, current_inserts)):
+                return err("YDBv1 SQL INSERT could not retain final split-aware leaf group")
+        let fit_count: Number = probe - row_index
+        if fit_count >= 1:
+            set splits_without_progress = 0
+            let staged: YazaDbStagedLeafBatchV1 = yaza_db_write_transaction_stage_leaf_insert_groups_with_overlay_v1(current, groups, some(ov))?
+            set current = staged.transaction
+            set ov = yaza_db_dirty_overlay_put_many_v1(ov, staged.page_ids, staged.pages)?
+            set row_index = row_index + fit_count
+        elif split_page_count >= 2 and splits_without_progress < 4:
+            set splits_without_progress = splits_without_progress + 1
+            let split_res: YazaDbOverlaySplitResultV1 = yaza_db_write_transaction_split_leaf_with_parent_in_overlay_v1(current, tree_root_page_id, split_page_id, first_item.key, ov)?
+            set current = split_res.transaction
+            set ov = split_res.overlay
+        else:
+            return err("YDBv1 SQL INSERT split-aware overlay could not place row after split")
+    return ok(YazaDbOverlaySplitResultV1(current, ov))
+
 fn yaza_db_sql_insert_write_split_aware_base_v1(transaction: YazaDbWriteTransactionV1, tree_root_page_id: Number, key_ordinals: List[Number], schema_version: Number, batch: YazaSqlInsertMaterializedV1) -> Result[YazaDbWriteTransactionV1, Text]:
     let prepared: List[YazaDbWriteLeafInsertV1] = yaza_db_sql_insert_prepare_for_schema_v1(transaction.storage, tree_root_page_id, key_ordinals, schema_version, batch)?
     return yaza_db_sql_insert_write_split_aware_base_prepared_v1(transaction, tree_root_page_id, key_ordinals, schema_version, batch, prepared)
 
 fn yaza_db_sql_insert_writer_handles_closed_v1(message: Text) -> Boolean:
-    return text_starts_with(message, "YDBv1 leaf mutation failed; writer handles were closed") or text_starts_with(message, "YDBv1 split write failed; writer handles were closed") or text_starts_with(message, "YDBv1 grouped LEAF_INSERT failed; writer handles were closed") or text_starts_with(message, "YDBv1 row insert is durable but pending-row tracking failed; writer handles were closed") or text_starts_with(message, "YDBv1 transaction cannot reserve WAL space to finalize pending rows; writer handles were closed") or text_starts_with(message, "YDBv1 pending-row metadata is inconsistent; recovery is required") or text_starts_with(message, "YDBv1 pending row could not be committed; writer handles were closed") or text_starts_with(message, "YDBv1 active-index writer handles were closed") or text_starts_with(message, "YDBv1 COMMIT append failed or has an uncertain durable outcome") or text_starts_with(message, "YDBv1 COMMIT is durable") or text_starts_with(message, "YDBv1 overflow staging failed; writer handles were closed") or text_starts_with(message, "YDBv1 PAGE_ALLOC is durable") or text_starts_with(message, "YDBv1 staged commit")
+    return text_starts_with(message, "YDBv1 leaf mutation failed; writer handles were closed") or text_starts_with(message, "YDBv1 split write failed; writer handles were closed") or text_starts_with(message, "YDBv1 grouped LEAF_INSERT failed; writer handles were closed") or text_starts_with(message, "YDBv1 row insert is durable but pending-row tracking failed; writer handles were closed") or text_starts_with(message, "YDBv1 transaction cannot reserve WAL space to finalize pending rows; writer handles were closed") or text_starts_with(message, "YDBv1 pending-row metadata is inconsistent; recovery is required") or text_starts_with(message, "YDBv1 pending row could not be committed; writer handles were closed") or text_starts_with(message, "YDBv1 active-index writer handles were closed") or text_starts_with(message, "YDBv1 COMMIT append failed or has an uncertain durable outcome") or text_starts_with(message, "YDBv1 COMMIT is durable") or text_starts_with(message, "YDBv1 overflow staging failed; writer handles were closed") or text_starts_with(message, "YDBv1 PAGE_ALLOC is durable") or text_starts_with(message, "YDBv1 staged commit") or text_starts_with(message, "YDBv1 dirty page overlay ") or text_starts_with(message, "YDBv1 group commit WAL sync failed") or text_starts_with(message, "YDBv1 WAL is durable, but an overlay")
 
 fn yaza_db_sql_insert_close_writer_after_error_v1(storage: YazaDbStorageHandleV1, wal: YazaDbWalLogV1, message: Text) -> Unit:
     if not yaza_db_sql_insert_writer_handles_closed_v1(message):
@@ -736,6 +835,45 @@ fn yaza_db_sql_insert_write_in_tx_for_schema_v1(transaction: YazaDbWriteTransact
     let next_tx: YazaDbWriteTransactionV1 = yaza_db_sql_insert_execute_rows_in_tx_v1(transaction, tree_root_page_id, key_ordinals, schema_version, batch, indexes, plan)?
     return ok(YazaDbTxDmlResultV1(next_tx, list_count(batch.rows)))
 
+# Explicit-transaction bulk insert: stage leaf groups into the session dirty-page overlay and
+# leave the WAL unsynced, so COMMIT pays one fsync for the whole transaction.
+# The page cap is larger than the autocommit overlay so a 10k-row transaction stays in memory
+# instead of flushing its dirty pages mid-transaction and falling back to the synced DML path.
+fn yaza_db_sql_insert_tx_overlay_page_limit_v1() -> Number:
+    return 256
+
+fn yaza_db_sql_insert_write_in_tx_with_overlay_v1(transaction: YazaDbWriteTransactionV1, tree_root_page_id: Number, key_ordinals: List[Number], schema_version: Number, batch: YazaSqlInsertMaterializedV1, indexes: List[YazaDbSecondaryIndexV1], overlay: YazaDbDirtyPageOverlayV1) -> Result[YazaDbTxOverlayDmlResultV1, Text]:
+    if not transaction.active or transaction.txn_id != transaction.storage.header.next_txn_id or transaction.commit_ts != transaction.storage.header.next_commit_ts:
+        return err("YDBv1 SQL INSERT explicit transaction state is stale")
+    if list_count(indexes) > 0:
+        return ok(YazaDbTxOverlayDmlResultV1(transaction, overlay, 0, false))
+    let read_header: YazaDbFileHeaderV1 = YazaDbFileHeaderV1(transaction.storage.header.db_uuid, transaction.storage.header.checkpoint_lsn, transaction.storage.header.next_txn_id, transaction.commit_ts + 1, transaction.storage.header.catalog_root, transaction.storage.header.page_count, transaction.storage.header.flags)
+    let plan: YazaDbSqlInsertPreparedPlanV1 = yaza_db_sql_insert_prepare_plan_with_overlay_and_read_header_v1(transaction.storage, read_header, tree_root_page_id, key_ordinals, schema_version, batch, indexes, some(overlay))?
+    if plan.overflow_budget.page_count > 0:
+        return ok(YazaDbTxOverlayDmlResultV1(transaction, overlay, 0, false))
+    if plan.fast_insert_eligible and list_count(overlay.page_ids) + list_count(plan.fast_insert_plan.groups) <= yaza_db_sql_insert_tx_overlay_page_limit_v1():
+        let required_wal_bytes: Number = yaza_db_sql_insert_required_wal_bytes_v1(plan)
+        if yaza_db_write_transaction_tail_fits_bytes_v1(transaction, required_wal_bytes):
+            let staged_result: Result[YazaDbStagedLeafBatchV1, Text] = yaza_db_write_transaction_stage_leaf_insert_groups_with_overlay_v1(transaction, plan.fast_insert_plan.groups, some(overlay))
+            if not result_is_ok(staged_result):
+                return err("YDBv1 SQL INSERT grouped leaf mutation failed; reopen through recovery before reuse: " + result_unwrap_error(staged_result))
+            let staged: YazaDbStagedLeafBatchV1 = result_unwrap(staged_result)
+            let next_overlay_res: Result[YazaDbDirtyPageOverlayV1, Text] = yaza_db_dirty_overlay_put_many_v1(overlay, staged.page_ids, staged.pages)
+            if not result_is_ok(next_overlay_res):
+                return err("YDBv1 SQL INSERT overlay update failed; reopen through recovery before reuse: " + result_unwrap_error(next_overlay_res))
+            return ok(YazaDbTxOverlayDmlResultV1(staged.transaction, result_unwrap(next_overlay_res), list_count(batch.rows), true))
+    if plan.split_aware_base_eligible and list_count(overlay.page_ids) <= yaza_db_sql_insert_tx_overlay_page_limit_v1():
+        let free_pages: Number = yaza_db_allocator_count_free_pages_v1(transaction.storage, 128)?
+        if free_pages >= 128:
+            let split_wal_budget: Number = yaza_db_sql_insert_required_wal_bytes_v1(plan) + 4194304
+            if yaza_db_write_transaction_tail_fits_bytes_v1(transaction, split_wal_budget):
+                let split_res: Result[YazaDbOverlaySplitResultV1, Text] = yaza_db_sql_insert_write_split_aware_base_in_overlay_v1(transaction, tree_root_page_id, batch, plan.prepared_rows, overlay)
+                if not result_is_ok(split_res):
+                    return err("YDBv1 SQL INSERT split-aware overlay failed; reopen through recovery before reuse: " + result_unwrap_error(split_res))
+                let split: YazaDbOverlaySplitResultV1 = result_unwrap(split_res)
+                return ok(YazaDbTxOverlayDmlResultV1(split.transaction, split.overlay, list_count(batch.rows), true))
+    return ok(YazaDbTxOverlayDmlResultV1(transaction, overlay, 0, false))
+
 fn yaza_db_sql_insert_write_with_indexes_sync_policy_for_schema_v1(storage: YazaDbStorageHandleV1, wal: YazaDbWalLogV1, tree_root_page_id: Number, key_ordinals: List[Number], schema_version: Number, batch: YazaSqlInsertMaterializedV1, indexes: List[YazaDbSecondaryIndexV1], defer_checkpoint: Boolean, sync_commit_wal: Boolean) -> Result[YazaDbWriteCommitV1, Text]:
     if storage.root != wal.root or not bytes_equal(storage.header.db_uuid, wal.db_uuid): return err("YDBv1 SQL INSERT writer handles belong to different databases")
     let plan: YazaDbSqlInsertPreparedPlanV1 = yaza_db_sql_insert_prepare_plan_with_read_header_v1(storage, storage.header, tree_root_page_id, key_ordinals, schema_version, batch, indexes)?
@@ -814,7 +952,7 @@ fn yaza_db_sql_insert_write_with_indexes_for_schema_v1(storage: YazaDbStorageHan
 fn yaza_db_sql_insert_write_v1(storage: YazaDbStorageHandleV1, wal: YazaDbWalLogV1, tree_root_page_id: Number, key_ordinals: List[Number], batch: YazaSqlInsertMaterializedV1) -> Result[YazaDbWriteCommitV1, Text]:
     return yaza_db_sql_insert_write_for_schema_v1(storage, wal, tree_root_page_id, key_ordinals, 1, batch)
 
-fn yaza_db_sql_insert_try_execute_overlay_v1(storage: YazaDbStorageHandleV1, wal: YazaDbWalLogV1, tree_root_page_id: Number, key_ordinals: List[Number], schema_version: Number, batch: YazaSqlInsertMaterializedV1, indexes: List[YazaDbSecondaryIndexV1], overlay: YazaDbDirtyPageOverlayV1) -> Result[YazaDbSqlInsertOverlayAttemptV1, Text]:
+fn yaza_db_sql_insert_try_execute_overlay_with_sync_v1(storage: YazaDbStorageHandleV1, wal: YazaDbWalLogV1, tree_root_page_id: Number, key_ordinals: List[Number], schema_version: Number, batch: YazaSqlInsertMaterializedV1, indexes: List[YazaDbSecondaryIndexV1], overlay: YazaDbDirtyPageOverlayV1, sync_commit_wal: Boolean) -> Result[YazaDbSqlInsertOverlayAttemptV1, Text]:
     if storage.root != wal.root or not bytes_equal(storage.header.db_uuid, wal.db_uuid):
         return err("YDBv1 SQL INSERT writer handles belong to different databases")
     if list_count(indexes) > 0:
@@ -822,32 +960,101 @@ fn yaza_db_sql_insert_try_execute_overlay_v1(storage: YazaDbStorageHandleV1, wal
     if (wal.next_lsn - storage.header.checkpoint_lsn) >= 33554432:
         return ok(YazaDbSqlInsertOverlayAttemptV1(false, none, overlay))
     let plan: YazaDbSqlInsertPreparedPlanV1 = yaza_db_sql_insert_prepare_plan_with_overlay_and_read_header_v1(storage, storage.header, tree_root_page_id, key_ordinals, schema_version, batch, indexes, some(overlay))?
-    if not plan.fast_insert_eligible or plan.overflow_budget.page_count > 0:
+    if (not plan.fast_insert_eligible and not plan.split_aware_base_eligible) or plan.overflow_budget.page_count > 0:
         return ok(YazaDbSqlInsertOverlayAttemptV1(false, none, overlay))
-    if list_count(overlay.page_ids) + list_count(plan.fast_insert_plan.groups) > 64:
+    if plan.fast_insert_eligible:
+        if list_count(overlay.page_ids) + list_count(plan.fast_insert_plan.groups) > 256:
+            return ok(YazaDbSqlInsertOverlayAttemptV1(false, none, overlay))
+        let required_wal_bytes: Number = yaza_db_sql_insert_required_wal_bytes_v1(plan)
+        let recovery_tail_limit: Number = 67108864
+        if (wal.next_lsn - storage.header.checkpoint_lsn) + required_wal_bytes + yaza_db_wal_header_size_v1() * 2 > recovery_tail_limit:
+            return ok(YazaDbSqlInsertOverlayAttemptV1(false, none, overlay))
+        var fast_wal: YazaDbWalLogV1 = wal
+        var fast_local_wb: Boolean = false
+        if not wal.write_buffered:
+            let wb_fast_res: Result[YazaDbWalLogV1, Text] = yaza_db_wal_log_reuse_or_enable_write_buffer_v1(wal)
+            if result_is_ok(wb_fast_res):
+                set fast_wal = result_unwrap(wb_fast_res)
+                set fast_local_wb = true
+        let begun: YazaDbWriteTransactionV1 = yaza_db_write_transaction_begin_prepared_with_sync_policy_v1(storage, fast_wal, false)?
+        if begun.commit_ts != storage.header.next_commit_ts:
+            yaza_db_sql_insert_close_writer_after_error_v1(begun.storage, begun.wal, "commit timestamp changed")
+            return err("YDBv1 INSERT commit timestamp changed after row preflight; reopen through recovery before reuse")
+        if not yaza_db_write_transaction_tail_fits_bytes_v1(begun, required_wal_bytes):
+            yaza_db_sql_insert_close_writer_after_error_v1(begun.storage, begun.wal, "WAL reserve limit")
+            return err("YDBv1 SQL INSERT batch exceeds the bounded WAL recovery-tail budget; writer handles were closed and recovery is required")
+        let staged_base_result: Result[YazaDbStagedLeafBatchV1, Text] = yaza_db_write_transaction_stage_leaf_insert_groups_with_overlay_v1(begun, plan.fast_insert_plan.groups, some(overlay))
+        if not result_is_ok(staged_base_result):
+            let message: Text = result_unwrap_error(staged_base_result)
+            yaza_db_sql_insert_close_writer_after_error_v1(begun.storage, begun.wal, message)
+            return err("YDBv1 SQL INSERT grouped leaf mutation failed; reopen through recovery before reuse: " + message)
+        let staged_base: YazaDbStagedLeafBatchV1 = result_unwrap(staged_base_result)
+        let committed_overlay: Result[YazaDbOverlayCommitResultV1, Text] = yaza_db_write_transaction_commit_staged_overlay_sync_v1(staged_base.transaction, staged_base.page_ids, staged_base.pages, overlay, sync_commit_wal)
+        if not result_is_ok(committed_overlay):
+            let message: Text = result_unwrap_error(committed_overlay)
+            yaza_db_sql_insert_close_writer_after_error_v1(staged_base.transaction.storage, staged_base.transaction.wal, message)
+            return err("YDBv1 SQL INSERT commit did not return usable writer handles; reopen through recovery before reuse: " + message)
+        let co: YazaDbOverlayCommitResultV1 = result_unwrap(committed_overlay)
+        let c: YazaDbWriteCommitV1 = co.commit
+        if not sync_commit_wal and c.wal.write_buffered:
+            let flushed_wb: Result[Boolean, Text] = yaza_db_wal_log_flush_write_buffer_v1(c.wal)
+            if not result_is_ok(flushed_wb):
+                let wb_msg: Text = "YDBv1 dirty page overlay WAL buffer flush failed; writer handles were closed and recovery is required: " + result_unwrap_error(flushed_wb)
+                yaza_db_sql_insert_close_writer_after_error_v1(c.storage, c.wal, wb_msg)
+                return err(wb_msg)
+        var fast_out_wal: YazaDbWalLogV1 = c.wal
+        if fast_local_wb:
+            set fast_out_wal = yaza_db_wal_log_disable_keep_write_buffer_v1(c.wal)
+        return ok(YazaDbSqlInsertOverlayAttemptV1(true, some(YazaDbWriteCommitV1(c.storage, fast_out_wal, c.txn_id, c.commit_ts, list_count(batch.rows))), co.overlay))
+
+    # Split-aware overlay path: only used when free pages are plentiful and overlay is bounded.
+    if list_count(overlay.page_ids) > 256:
         return ok(YazaDbSqlInsertOverlayAttemptV1(false, none, overlay))
-    let required_wal_bytes: Number = yaza_db_sql_insert_required_wal_bytes_v1(plan)
+    let free_pages: Number = yaza_db_allocator_count_free_pages_v1(storage, 128)?
+    if free_pages < 128:
+        return ok(YazaDbSqlInsertOverlayAttemptV1(false, none, overlay))
+    let split_wal_budget: Number = yaza_db_sql_insert_required_wal_bytes_v1(plan) + 4194304
     let recovery_tail_limit: Number = 67108864
-    if (wal.next_lsn - storage.header.checkpoint_lsn) + required_wal_bytes + yaza_db_wal_header_size_v1() * 2 > recovery_tail_limit:
+    if (wal.next_lsn - storage.header.checkpoint_lsn) + split_wal_budget > recovery_tail_limit:
         return ok(YazaDbSqlInsertOverlayAttemptV1(false, none, overlay))
-    let begun: YazaDbWriteTransactionV1 = yaza_db_write_transaction_begin_prepared_with_sync_policy_v1(storage, wal, false)?
+    var split_wal: YazaDbWalLogV1 = wal
+    var split_local_wb: Boolean = false
+    if not wal.write_buffered:
+        let wb_split_res: Result[YazaDbWalLogV1, Text] = yaza_db_wal_log_reuse_or_enable_write_buffer_v1(wal)
+        if result_is_ok(wb_split_res):
+            set split_wal = result_unwrap(wb_split_res)
+            set split_local_wb = true
+    let begun: YazaDbWriteTransactionV1 = yaza_db_write_transaction_begin_prepared_with_sync_policy_v1(storage, split_wal, false)?
     if begun.commit_ts != storage.header.next_commit_ts:
         yaza_db_sql_insert_close_writer_after_error_v1(begun.storage, begun.wal, "commit timestamp changed")
         return err("YDBv1 INSERT commit timestamp changed after row preflight; reopen through recovery before reuse")
-    if not yaza_db_write_transaction_tail_fits_bytes_v1(begun, required_wal_bytes):
-        yaza_db_sql_insert_close_writer_after_error_v1(begun.storage, begun.wal, "WAL reserve limit")
-        return err("YDBv1 SQL INSERT batch exceeds the bounded WAL recovery-tail budget; writer handles were closed and recovery is required")
-    let staged_base_result: Result[YazaDbStagedLeafBatchV1, Text] = yaza_db_write_transaction_stage_leaf_insert_groups_with_overlay_v1(begun, plan.fast_insert_plan.groups, some(overlay))
-    if not result_is_ok(staged_base_result):
-        let message: Text = result_unwrap_error(staged_base_result)
+    let split_ov_res: Result[YazaDbOverlaySplitResultV1, Text] = yaza_db_sql_insert_write_split_aware_base_in_overlay_v1(begun, tree_root_page_id, batch, plan.prepared_rows, overlay)
+    if not result_is_ok(split_ov_res):
+        let message: Text = result_unwrap_error(split_ov_res)
         yaza_db_sql_insert_close_writer_after_error_v1(begun.storage, begun.wal, message)
-        return err("YDBv1 SQL INSERT grouped leaf mutation failed; reopen through recovery before reuse: " + message)
-    let staged_base: YazaDbStagedLeafBatchV1 = result_unwrap(staged_base_result)
-    let committed_overlay: Result[YazaDbOverlayCommitResultV1, Text] = yaza_db_write_transaction_commit_staged_overlay_v1(staged_base.transaction, staged_base.page_ids, staged_base.pages, overlay)
+        return err("YDBv1 SQL INSERT split-aware overlay failed; reopen through recovery before reuse: " + message)
+    let split_ov: YazaDbOverlaySplitResultV1 = result_unwrap(split_ov_res)
+    let committed_overlay: Result[YazaDbOverlayCommitResultV1, Text] = yaza_db_write_transaction_commit_staged_overlay_sync_v1(split_ov.transaction, List[Number](), List[Bytes](), split_ov.overlay, sync_commit_wal)
     if not result_is_ok(committed_overlay):
         let message: Text = result_unwrap_error(committed_overlay)
-        yaza_db_sql_insert_close_writer_after_error_v1(staged_base.transaction.storage, staged_base.transaction.wal, message)
+        yaza_db_sql_insert_close_writer_after_error_v1(split_ov.transaction.storage, split_ov.transaction.wal, message)
         return err("YDBv1 SQL INSERT commit did not return usable writer handles; reopen through recovery before reuse: " + message)
     let co: YazaDbOverlayCommitResultV1 = result_unwrap(committed_overlay)
+    var out_ov: YazaDbDirtyPageOverlayV1 = co.overlay
+    if sync_commit_wal and list_count(out_ov.page_ids) > 256:
+        let fl: YazaDbOverlayFlushResultV1 = yaza_db_dirty_overlay_flush_after_wal_sync_v1(out_ov, co.commit.storage, co.commit.wal)?
+        set out_ov = fl.overlay
     let c: YazaDbWriteCommitV1 = co.commit
-    return ok(YazaDbSqlInsertOverlayAttemptV1(true, some(YazaDbWriteCommitV1(c.storage, c.wal, c.txn_id, c.commit_ts, list_count(batch.rows))), co.overlay))
+    if not sync_commit_wal and c.wal.write_buffered:
+        let flushed_wb: Result[Boolean, Text] = yaza_db_wal_log_flush_write_buffer_v1(c.wal)
+        if not result_is_ok(flushed_wb):
+            let wb_msg: Text = "YDBv1 dirty page overlay WAL buffer flush failed; writer handles were closed and recovery is required: " + result_unwrap_error(flushed_wb)
+            yaza_db_sql_insert_close_writer_after_error_v1(c.storage, c.wal, wb_msg)
+            return err(wb_msg)
+    var split_out_wal: YazaDbWalLogV1 = c.wal
+    if split_local_wb:
+        set split_out_wal = yaza_db_wal_log_disable_keep_write_buffer_v1(c.wal)
+    return ok(YazaDbSqlInsertOverlayAttemptV1(true, some(YazaDbWriteCommitV1(c.storage, split_out_wal, c.txn_id, c.commit_ts, list_count(batch.rows))), out_ov))
+
+fn yaza_db_sql_insert_try_execute_overlay_v1(storage: YazaDbStorageHandleV1, wal: YazaDbWalLogV1, tree_root_page_id: Number, key_ordinals: List[Number], schema_version: Number, batch: YazaSqlInsertMaterializedV1, indexes: List[YazaDbSecondaryIndexV1], overlay: YazaDbDirtyPageOverlayV1) -> Result[YazaDbSqlInsertOverlayAttemptV1, Text]:
+    return yaza_db_sql_insert_try_execute_overlay_with_sync_v1(storage, wal, tree_root_page_id, key_ordinals, schema_version, batch, indexes, overlay, false)

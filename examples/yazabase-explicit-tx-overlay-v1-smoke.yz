@@ -1,0 +1,111 @@
+# Explicit transaction overlay regression fixture
+use "std/fs"
+use "../yazabase/catalog_init_v1"
+use "../yazabase/session_v1"
+use "../yazabase/storage_v1"
+use "../yazabase/transaction_v1"
+use "../yazabase/wal_v1"
+
+fn txo_expect(cond: Boolean, label: Text) -> Result[Boolean, Text]:
+    if not cond: return err("explicit-tx-overlay assertion failed: " + label)
+    return ok(true)
+
+fn txo_init_db(root_path: Text, db_name: Text) -> Result[YazaDbSessionV1, Text]:
+    let root: Number = root_open(root_path)?
+    let boot: YazaDbCatalogBootstrapV1 = yaza_db_catalog_create_v1(root, db_name)?
+    let _wc: Boolean = yaza_db_wal_log_close_v1(boot.wal)?
+    let _sc: Boolean = yaza_db_storage_close_v1(boot.storage)?
+    return yaza_db_session_open_v1(root, db_name)
+
+fn txo_exec(sess: YazaDbSessionV1, sql: Text) -> Result[YazaDbSessionV1, Text]:
+    let r: YazaDbSessionStatementV1 = yaza_db_session_execute_v1(sess, sql, List[YazaSqlValueV1]())?
+    return ok(r.session)
+
+fn txo_query_value(sess: YazaDbSessionV1, sql: Text) -> Result[YazaSqlValueV1, Text]:
+    let r: YazaDbSessionStatementV1 = yaza_db_session_execute_v1(sess, sql, List[YazaSqlValueV1]())?
+    if not option_is_some(r.statement.query_result): return err("expected a query result: " + sql)
+    let qr: YazaSqlQueryResultV1 = option_unwrap(r.statement.query_result)
+    if list_count(qr.rows) != 1 or list_count(list_get(qr.rows, 0)) != 1: return err("expected one row and one column: " + sql)
+    return ok(list_get(list_get(qr.rows, 0), 0))
+
+fn txo_count(sess: YazaDbSessionV1, sql: Text) -> Result[Number, Text]:
+    let v: YazaSqlValueV1 = txo_query_value(sess, sql)?
+    return ok(v.integer_value)
+
+fn txo_text(sess: YazaDbSessionV1, sql: Text) -> Result[Text, Text]:
+    let v: YazaSqlValueV1 = txo_query_value(sess, sql)?
+    return ok(v.text_value)
+
+fn txo_batch_insert_sql(base: Number) -> Text:
+    var sql: Text = "INSERT INTO tx_overlay_probe (id, value) VALUES "
+    var i: Number = 0
+    while i < 100:
+        if i > 0: set sql = sql + ", "
+        set sql = sql + "(" + number_text(base + i) + ", 'v" + number_text(base + i) + "')"
+        set i = i + 1
+    return sql
+
+fn txo_run(root_path: Text) -> Result[Boolean, Text]:
+    let db_name: Text = "txoverlay.yzdb"
+    var sess: YazaDbSessionV1 = txo_init_db(root_path, db_name)?
+    set sess = txo_exec(sess, "CREATE TABLE tx_overlay_probe (id BIGINT PRIMARY KEY, value TEXT NOT NULL)")?
+
+    # 1. 100 statements x 100 rows stay in the overlay until one COMMIT.
+    set sess = txo_exec(sess, "BEGIN")?
+    var batch: Number = 0
+    while batch < 100:
+        set sess = txo_exec(sess, txo_batch_insert_sql(1 + batch * 100))?
+        set batch = batch + 1
+    set sess = txo_exec(sess, "COMMIT")?
+    let _c1: Boolean = txo_expect(txo_count(sess, "SELECT COUNT(*) FROM tx_overlay_probe")? == 10000, "COMMIT kept all 10000 overlay rows")?
+    let _v1: Boolean = txo_expect(txo_text(sess, "SELECT value FROM tx_overlay_probe WHERE id = 10000")? == "v10000", "COMMIT kept the last overlay row")?
+
+    # 2. ROLLBACK drops the overlay rows.
+    set sess = txo_exec(sess, "BEGIN")?
+    set sess = txo_exec(sess, txo_batch_insert_sql(20001))?
+    set sess = txo_exec(sess, "ROLLBACK")?
+    let _c2: Boolean = txo_expect(txo_count(sess, "SELECT COUNT(*) FROM tx_overlay_probe")? == 10000, "ROLLBACK kept the table at 10000 rows")?
+    let _c3: Boolean = txo_expect(txo_count(sess, "SELECT COUNT(*) FROM tx_overlay_probe WHERE id >= 20001")? == 0, "ROLLBACK dropped staged overlay rows")?
+
+    # 3. A duplicate key inside the overlay is rejected.
+    set sess = txo_exec(sess, "BEGIN")?
+    set sess = txo_exec(sess, txo_batch_insert_sql(20001))?
+    let dup: YazaDbSessionExecutionV1 = yaza_db_session_execute_with_state_v1(sess, "INSERT INTO tx_overlay_probe (id, value) VALUES (20005, 'dup')", List[YazaSqlValueV1]())
+    set sess = dup.session
+    let _c4: Boolean = txo_expect(not dup.ok, "duplicate overlay INSERT was rejected")?
+    let _c5: Boolean = txo_expect(text_find(dup.error_message, "clustered key") >= 0, "duplicate overlay INSERT error names the clustered key")?
+    set sess = txo_exec(sess, "ROLLBACK")?
+    let _c6: Boolean = txo_expect(txo_count(sess, "SELECT COUNT(*) FROM tx_overlay_probe")? == 10000, "ROLLBACK after duplicate kept the table at 10000 rows")?
+
+    # 4. SAVEPOINT flushes the overlay; ROLLBACK TO undoes the rows after it.
+    set sess = txo_exec(sess, "BEGIN")?
+    set sess = txo_exec(sess, txo_batch_insert_sql(30001))?
+    set sess = txo_exec(sess, "SAVEPOINT s1")?
+    set sess = txo_exec(sess, txo_batch_insert_sql(30101))?
+    set sess = txo_exec(sess, "ROLLBACK TO SAVEPOINT s1")?
+    set sess = txo_exec(sess, txo_batch_insert_sql(30201))?
+    set sess = txo_exec(sess, "COMMIT")?
+    let _c7: Boolean = txo_expect(txo_count(sess, "SELECT COUNT(*) FROM tx_overlay_probe")? == 10200, "savepoint COMMIT kept 10200 rows")?
+    let _c8: Boolean = txo_expect(txo_count(sess, "SELECT COUNT(*) FROM tx_overlay_probe WHERE id >= 30101 AND id <= 30200")? == 0, "ROLLBACK TO s1 removed the rows after the savepoint")?
+    let _c9: Boolean = txo_expect(txo_text(sess, "SELECT value FROM tx_overlay_probe WHERE id = 30201")? == "v30201", "savepoint COMMIT kept the row after ROLLBACK TO")?
+
+    # 5. Reopen the database and check durability.
+    let closed: Boolean = yaza_db_session_close_v1(sess)?
+    if not closed: return err("explicit-tx-overlay session close returned false")
+    let reopened_root: Number = root_open(root_path)?
+    let reopened: YazaDbSessionV1 = yaza_db_session_open_v1(reopened_root, db_name)?
+    let _c10: Boolean = txo_expect(txo_count(reopened, "SELECT COUNT(*) FROM tx_overlay_probe")? == 10200, "reopen kept 10200 rows")?
+    let _c11: Boolean = txo_expect(txo_text(reopened, "SELECT value FROM tx_overlay_probe WHERE id = 30201")? == "v30201", "reopen kept the committed overlay value")?
+    let _c12: Boolean = txo_expect(txo_text(reopened, "SELECT value FROM tx_overlay_probe WHERE id = 1")? == "v1", "reopen kept the first committed row")?
+    let _c13: Boolean = txo_expect(txo_count(reopened, "SELECT COUNT(*) FROM tx_overlay_probe WHERE id = 20001")? == 0, "reopen found no rolled-back row")?
+    let reopened_closed: Boolean = yaza_db_session_close_v1(reopened)?
+    if not reopened_closed: return err("explicit-tx-overlay reopened session close returned false")
+    return ok(true)
+
+start:
+    let outcome: Result[Boolean, Text] = txo_run(arg(1))
+    if result_is_ok(outcome):
+        say "yazabase-explicit-tx-overlay-v1-ok"
+    else:
+        say "yazabase-explicit-tx-overlay-v1-error: " + result_unwrap_error(outcome)
+        exit(1)

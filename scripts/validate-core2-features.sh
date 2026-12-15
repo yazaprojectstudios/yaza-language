@@ -24,6 +24,10 @@ printf '  [PASS] core-ownership-borrow-smoke.yz\n'
 "$LLVM_COMPILER" run "$PROJECT_DIR/examples/core-async-await-smoke.yz" >/dev/null
 printf '  [PASS] core-async-await-smoke.yz\n'
 
+# 4. Await copies pointer results and releases the task arena (fallback stays alive)
+"$LLVM_COMPILER" run "$PROJECT_DIR/examples/core-async-await-copy-smoke.yz" >/dev/null
+printf '  [PASS] core-async-await-copy-smoke.yz\n'
+
 printf '==> Testing Core 2 Negative Diagnostic Fixtures...\n'
 
 expect_failure() {
