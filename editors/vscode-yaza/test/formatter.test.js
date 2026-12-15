@@ -79,4 +79,17 @@ const expectedSpacing = [
 ].join("\n");
 assert.strictEqual(formatYaza(operatorAndCommaSpacing), expectedSpacing);
 
+const multilineFnHeader = [
+  "fn order_item_insert(",
+  "    conn: YazaBaseConnection,",
+  "    order_id: Text,",
+  "    qty: Number) -> Result[Boolean, Text]:",
+  "    let item: OrderItem = OrderItem(",
+  "        id = mk_id()",
+  "    )",
+  "    return ok(true)",
+  ""
+].join("\n");
+assert.strictEqual(formatYaza(multilineFnHeader), multilineFnHeader);
+
 process.stdout.write("YAZA formatter: indentation, match arms, comments, CRLF, wrapping, spacing, and idempotence passed.\n");

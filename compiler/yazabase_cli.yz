@@ -800,22 +800,66 @@ fn yaza_cli_session_decode_text_v1(encoded: Text) -> Result[Text, Text]:
     if not result_is_ok(text_result): return err("YazaBase protocol field is not valid UTF-8")
     return text_result
 
-fn yaza_cli_session_parse_entry_fields_v1(fields: TextList, source_index: Number, count_index: Number, parameter_index: Number, expected_fixed_fields: Number) -> Result[YazaCliSqlBatchEntryV1, Text]:
+fn yaza_cli_session_unescape_text_v1(encoded: Text) -> Result[Text, Text]:
+    if text_find(encoded, "\\") < 0:
+        return ok(encoded)
+    let len: Number = text_length(encoded)
+    let buf: Bytes = bytes_try_new_zeroed(len)?
+    var i: Number = 0
+    var out_len: Number = 0
+    while i < len:
+        let b: Number = text_byte(encoded, i)
+        if b == 92:
+            if i + 1 >= len:
+                return err("YazaBase protocol E1 field ends with a dangling backslash")
+            let esc: Number = text_byte(encoded, i + 1)
+            var decoded_b: Number = -1
+            if esc == 92: set decoded_b = 92
+            elif esc == 112: set decoded_b = 124
+            elif esc == 110: set decoded_b = 10
+            elif esc == 114: set decoded_b = 13
+            elif esc == 48: set decoded_b = 0
+            if decoded_b < 0:
+                return err("YazaBase protocol E1 field contains an invalid escape")
+            if not bytes_try_set(buf, out_len, decoded_b):
+                return err("YazaBase protocol E1 decode buffer overflow")
+            set out_len = out_len + 1
+            set i = i + 2
+        else:
+            if not bytes_try_set(buf, out_len, b):
+                return err("YazaBase protocol E1 decode buffer overflow")
+            set out_len = out_len + 1
+            set i = i + 1
+    let trimmed: Bytes = bytes_try_slice(buf, 0, out_len)?
+    let text_result: Result[Text, Text] = bytes_try_to_text(trimmed)
+    if not result_is_ok(text_result): return err("YazaBase protocol field is not valid UTF-8")
+    return text_result
+
+fn yaza_cli_session_parse_entry_fields_v1(fields: TextList, source_index: Number, count_index: Number, parameter_index: Number, expected_fixed_fields: Number, is_escaped: Boolean) -> Result[YazaCliSqlBatchEntryV1, Text]:
     let expected_parameter_count: Result[Number, Text] = number_try_parse(list_get(fields, count_index))
     if not result_is_ok(expected_parameter_count): return err("YazaBase protocol parameter count is invalid")
     let parameter_count: Number = result_unwrap(expected_parameter_count)
-    if parameter_count < 0 or parameter_count > 4096 or list_count(fields) != parameter_count + expected_fixed_fields:
+    if parameter_count < 0 or parameter_count > 16384 or list_count(fields) != parameter_count + expected_fixed_fields:
         return err("YazaBase protocol parameter count does not match its frame")
-    let source_result: Result[Text, Text] = yaza_cli_session_decode_text_v1(list_get(fields, source_index))
+    var source_result: Result[Text, Text] = err("YazaBase protocol source decode did not run")
+    if is_escaped:
+        set source_result = yaza_cli_session_unescape_text_v1(list_get(fields, source_index))
+    else:
+        set source_result = yaza_cli_session_decode_text_v1(list_get(fields, source_index))
     if not result_is_ok(source_result): return err(result_unwrap_error(source_result))
     let source: Text = result_unwrap(source_result)
-    if text_length(source) == 0 or text_length(source) > 65536: return err("YazaBase protocol SQL is empty or exceeds 64 KiB")
+    if text_length(source) == 0 or text_length(source) > 524288: return err("YazaBase protocol SQL is empty or exceeds 512 KiB")
     let parameters_result: Result[List[YazaSqlValueV1], Text] = list_try_new()
     if not result_is_ok(parameters_result): return err("YazaBase protocol could not allocate bind parameters")
     let parameters: List[YazaSqlValueV1] = result_unwrap(parameters_result)
+    let _rp: Boolean = list_try_reserve(parameters, parameter_count)
     var index: Number = 0
     while index < parameter_count:
-        let parameter_text_result: Result[Text, Text] = yaza_cli_session_decode_text_v1(list_get(fields, parameter_index + index))
+        var parameter_text_result: Result[Text, Text] = err("YazaBase protocol parameter decode did not run")
+        if is_escaped:
+            set parameter_text_result = yaza_cli_session_unescape_text_v1(list_get(fields, parameter_index + index))
+        else:
+            set parameter_text_result = yaza_cli_session_decode_text_v1(list_get(fields, parameter_index + index))
         if not result_is_ok(parameter_text_result): return err(result_unwrap_error(parameter_text_result))
         let parameter_result: Result[YazaSqlValueV1, Text] = yaza_cli_sql_parse_parameter_v1(result_unwrap(parameter_text_result))
         if not result_is_ok(parameter_result): return err(result_unwrap_error(parameter_result))
@@ -824,20 +868,25 @@ fn yaza_cli_session_parse_entry_fields_v1(fields: TextList, source_index: Number
     return ok(YazaCliSqlBatchEntryV1(source, parameters))
 
 fn yaza_cli_session_parse_request_v1(line: Text) -> Result[YazaCliSessionRequestV1, Text]:
-    if text_length(line) > 1048576: return err("YazaBase protocol request exceeds the 1 MiB line limit")
+    if text_length(line) > 4194304: return err("YazaBase protocol request exceeds the 4 MiB line limit")
     let fields: TextList = text_split(line, "|")
     if list_count(fields) < 3: return err("YazaBase protocol request has too few fields")
-    if list_get(fields, 0) == "Q1":
-        let entry: Result[YazaCliSqlBatchEntryV1, Text] = yaza_cli_session_parse_entry_fields_v1(fields, 1, 2, 3, 3)
+    let tag: Text = list_get(fields, 0)
+    if tag == "E1":
+        let entry: Result[YazaCliSqlBatchEntryV1, Text] = yaza_cli_session_parse_entry_fields_v1(fields, 1, 2, 3, 3, true)
         if not result_is_ok(entry): return err(result_unwrap_error(entry))
         return ok(YazaCliSessionRequestV1(0, result_unwrap(entry), 0, none))
-    if list_get(fields, 0) == "P1":
+    if tag == "Q1":
+        let entry: Result[YazaCliSqlBatchEntryV1, Text] = yaza_cli_session_parse_entry_fields_v1(fields, 1, 2, 3, 3, false)
+        if not result_is_ok(entry): return err(result_unwrap_error(entry))
+        return ok(YazaCliSessionRequestV1(0, result_unwrap(entry), 0, none))
+    if tag == "P1":
         if list_count(fields) < 5: return err("YazaBase page request is missing required fields")
         let page_size_result: Result[Number, Text] = number_try_parse(list_get(fields, 1))
         if not result_is_ok(page_size_result): return err("YazaBase page request size is invalid")
         let page_size: Number = result_unwrap(page_size_result)
         if page_size < 1 or page_size > yaza_db_query_page_max_size_v1(): return err("YazaBase page request size must be between 1 and 256")
-        let entry: Result[YazaCliSqlBatchEntryV1, Text] = yaza_cli_session_parse_entry_fields_v1(fields, 2, 3, 4, 5)
+        let entry: Result[YazaCliSqlBatchEntryV1, Text] = yaza_cli_session_parse_entry_fields_v1(fields, 2, 3, 4, 5, false)
         if not result_is_ok(entry): return err(result_unwrap_error(entry))
         let token_field: Text = list_get(fields, list_count(fields) - 1)
         var continuation: Option[YazaDbQueryPageTokenV1] = none
@@ -846,7 +895,7 @@ fn yaza_cli_session_parse_request_v1(line: Text) -> Result[YazaCliSessionRequest
             if not result_is_ok(token_result): return err(result_unwrap_error(token_result))
             set continuation = some(result_unwrap(token_result))
         return ok(YazaCliSessionRequestV1(1, result_unwrap(entry), page_size, continuation))
-    return err("YazaBase protocol request must start with Q1 or P1")
+    return err("YazaBase protocol request must start with E1, Q1, or P1")
 
 fn yaza_cli_session_csv_texts_v1(fields: TextList) -> Result[Text, Text]:
     let encoded_fields: TextList = text_list()
@@ -966,10 +1015,10 @@ fn yaza_cli_session_text_list_contains_v1(items: TextList, target: Text) -> Bool
 
 fn yaza_cli_db_session_try_scoped_read_v1(session: YazaDbSessionV1, line: Text, warm_sqls: TextList) -> Number:
     # Returns: 1 = handled in scoped arena cleanly, 0 = needs outer execution, -1 = fatal error
-    if not text_starts_with(line, "Q1|") or not option_is_some(session.plan_cache) or not option_is_some(session.catalog_cache) or not option_is_some(session.index_rows_cache):
+    if (not text_starts_with(line, "Q1|") and not text_starts_with(line, "E1|")) or list_count(warm_sqls) == 0 or yaza_db_session_has_dirty_overlay_v1(session) or not option_is_some(session.plan_cache) or not option_is_some(session.catalog_cache) or not option_is_some(session.index_rows_cache) or option_is_some(session.explicit_tx):
         return 0
     var outcome: Number = 0
-    arena_scope 2097152:
+    arena_scope 67108864:
         let req_res: Result[YazaCliSessionRequestV1, Text] = yaza_cli_session_parse_request_v1(line)
         if result_is_ok(req_res):
             let parsed_req: YazaCliSessionRequestV1 = result_unwrap(req_res)
@@ -1028,17 +1077,28 @@ fn yaza_cli_db_session_v1(root_path: Text, database_name: Text, auto_init: Boole
         else:
             let parsed_request: YazaCliSessionRequestV1 = result_unwrap(request)
             if parsed_request.kind == 1:
-                let page_result: Result[YazaDbQueryPageV1, Text] = yaza_db_execute_select_page_v1(session.storage, session.wal, parsed_request.entry.source, parsed_request.entry.parameters, parsed_request.page_size, parsed_request.continuation)
-                if not result_is_ok(page_result):
-                    if not yaza_cli_session_encode_text_v1("ERR", result_unwrap_error(page_result)):
+                let flushed_p1_res: Result[YazaDbSessionV1, Text] = yaza_db_session_flush_overlay_v1(session)
+                if not result_is_ok(flushed_p1_res):
+                    let ferr: Text = result_unwrap_error(flushed_p1_res)
+                    if yaza_db_error_closed_handles_v1(ferr):
+                        let _rc: Result[Boolean, Text] = close(session.root)
+                        yaza_cli_session_error_v1(ferr, true)
+                        return 0
+                    if not yaza_cli_session_encode_text_v1("ERR", ferr):
                         say "ERR|"
                 else:
-                    var emit_ok: Boolean = false
-                    arena_scope 1048576:
-                        set emit_ok = yaza_cli_session_emit_query_page_v1(result_unwrap(page_result))
-                    if not emit_ok:
-                        yaza_cli_session_error_v1("could not encode YazaBase page response", true)
-                        return 0
+                    set session = result_unwrap(flushed_p1_res)
+                    let page_result: Result[YazaDbQueryPageV1, Text] = yaza_db_execute_select_page_v1(session.storage, session.wal, parsed_request.entry.source, parsed_request.entry.parameters, parsed_request.page_size, parsed_request.continuation)
+                    if not result_is_ok(page_result):
+                        if not yaza_cli_session_encode_text_v1("ERR", result_unwrap_error(page_result)):
+                            say "ERR|"
+                    else:
+                        var emit_ok: Boolean = false
+                        arena_scope 1048576:
+                            set emit_ok = yaza_cli_session_emit_query_page_v1(result_unwrap(page_result))
+                        if not emit_ok:
+                            yaza_cli_session_error_v1("could not encode YazaBase page response", true)
+                            return 0
             else:
                 let exec_res: YazaDbSessionExecutionV1 = yaza_db_session_execute_with_state_v1(session, parsed_request.entry.source, parsed_request.entry.parameters)
                 if not exec_res.ok:
@@ -1064,7 +1124,7 @@ fn yaza_cli_db_session_v1(root_path: Text, database_name: Text, auto_init: Boole
                         yaza_cli_session_error_v1("could not encode SQL response", true)
                         return 0
             set statement_count = statement_count + 1
-            if statement_count >= 100000 or arena_used() >= 134217728:
+            if not option_is_some(session.explicit_tx) and (statement_count >= 100000 or arena_used() >= 134217728):
                 let ignored_close: Result[Boolean, Text] = yaza_db_session_close_v1(session)
                 say "END|ROTATE"
                 return 0
@@ -1740,7 +1800,7 @@ fn yaza_cli_db_repl_v1(root_path: Text, database_name: Text) -> Number:
             return 1
     var session: YazaDbSessionV1 = result_unwrap(session_result)
 
-    say "  ▲  YAZABASE SQL CONSOLE v1.6.0"
+    say "  ▲  YAZABASE SQL CONSOLE v1.6.1"
     say "  Zero-GC Arena · Clustered B+Tree · MVCC ACID Engine"
     say "  Connected to: " + eff_db + " (" + eff_root + ")"
     say "  Type .help for commands, .tables for tables, .quit to exit."

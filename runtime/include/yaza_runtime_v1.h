@@ -312,6 +312,16 @@ typedef struct YazaTaskV1 YazaTaskV1;
 void *yaza_rt_v1_task_ctx_alloc(uint64_t size);
 YazaTaskV1 *yaza_rt_v1_task_spawn(YazaTaskThunkV1 thunk, void *context, uint64_t result_size, int32_t result_has_pointers);
 void yaza_rt_v1_task_await(YazaTaskV1 *task, void *out_result, uint64_t result_size);
+/* Await and deep-copy a pointer-carrying result into the awaiting arena. The
+   copy function returns 1 after it copied every reachable value; the task arena
+   is then destroyed at once. A 0 return keeps the task arena alive so the
+   shallow result stays valid (same behavior as yaza_rt_v1_task_await). */
+void yaza_rt_v1_task_await_copy(YazaTaskV1 *task, void *out_result, uint64_t result_size, int32_t (*copy_fn)(void *, const void *));
+/* Arena-aware value copies used by generated task result copy functions. */
+YazaTextV1 *yaza_rt_v1_text_clone_current(const YazaTextV1 *source);
+void yaza_rt_v1_bytes_clone_current(const void *source, void *destination);
+void *yaza_rt_v1_value_alloc_current(uint64_t size);
+void yaza_rt_v1_list_clone_current(void *destination_slot, void *source_list, int32_t (*element_copy)(void *, const void *));
 
 /* YAZA handle-based synchronization and bounded channel primitives. */
 int64_t yaza_rt_v1_mutex_handle_create(void);
@@ -473,8 +483,10 @@ uint64_t yaza_bytes_v1_crc32c(const unsigned char *data, uint64_t length);
 uint64_t yaza_bytes_v1_crc32c_zeroed_range(const unsigned char *data, uint64_t length, int64_t zero_offset, int64_t zero_length);
 uint64_t yaza_bytes_v1_ydbv1_checksum(const unsigned char *data, uint64_t length);
 uint64_t yaza_bytes_v1_ydbv1_checksum_zeroed_range(const unsigned char *data, uint64_t length, int64_t zero_offset, int64_t zero_length);
+int64_t yaza_bytes_v1_ydbv1_leaf_direct_agg(const unsigned char *page, uint64_t page_len, unsigned char *state, uint64_t state_len);
 int32_t yaza_bytes_v1_from_text_bounded(const YazaTextV1 *text, int64_t maximum_bytes, YazaBytesV1 *out_bytes, char **out_error);
 int32_t yaza_bytes_v1_join(void *typed_bytes_list, YazaBytesV1 *out_bytes, char **out_error);
+int32_t yaza_bytes_v1_try_copy(unsigned char *dst_data, uint64_t dst_length, int64_t offset, const unsigned char *src_data, uint64_t src_length);
 
 /*
  * Thread-safety and lifetime contract:
