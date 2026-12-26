@@ -1,13 +1,107 @@
 # Cluster HTTP API Router (/api/v1/replication/* and /api/v1/cluster/*) & Autoscale Reconciler
+use "std/config/api_config"
+use "std/fs"
 use "std/http"
+use "std/json"
+use "std/server"
+use "std/time"
+use "std/ywt"
 use "./api_v1"
 use "./autoscale_v1"
+use "./buffer_pool_v1"
 use "./cluster_ha_v1"
+use "./page_crypto_v1"
+use "./pitr_cdc_v1"
 use "./replication_v1"
 use "./router_v1"
+use "./server_v1"
 use "./session_v1"
-use "./pitr_cdc_v1"
 use "./sync_engine_v1"
+
+shape YazaDbServeDaemonConfigV1:
+    node_id: Text
+    initial_role: Text
+    wal_archive_dir: Text
+    wal_archive_prefix: Text
+    wal_archive_interval_ms: Number
+    wal_archive_key_hex: Text
+    replicate_from: Text
+    replicate_interval_ms: Number
+    replicate_token: Text
+    ha_auto_promote_timeout_ms: Number
+
+shape YazaDbServeDaemonStatusV1:
+    archive_enabled: Boolean
+    archive_root: Number
+    last_archived_lsn: Number
+    archive_chunks_total: Number
+    last_archive_ms: Number
+    replica_sync_enabled: Boolean
+    replicated_lsn: Number
+    last_repl_poll_ms: Number
+    last_primary_contact_ms: Number
+    auto_failover_enabled: Boolean
+    failovers_total: Number
+    last_daemon_error: Text
+
+fn yaza_cluster_default_daemon_config_v1(node_id: Text, initial_role: Text) -> YazaDbServeDaemonConfigV1:
+    var nid: Text = node_id
+    if nid == "": set nid = "node-1"
+    var rl: Text = initial_role
+    if rl != "replica": set rl = "primary"
+    return YazaDbServeDaemonConfigV1(nid, rl, "", "", 1000, "", "", 500, "", 0)
+
+fn yaza_cluster_daemon_json_v1(db_name: Text, session: YazaDbSessionV1, ha_state: YazaDbHaStateV1, st: YazaDbServeDaemonStatusV1) -> Text:
+    var s: Text = "{\"status\":\"ready\",\"database\":\"" + json_escape_text(db_name) + "\""
+    set s = s + ",\"node_id\":\"" + json_escape_text(ha_state.node_id) + "\""
+    set s = s + ",\"node_role\":\"" + json_escape_text(ha_state.role) + "\""
+    set s = s + ",\"term\":" + number_text(ha_state.term)
+    set s = s + ",\"wal_next_lsn\":" + number_text(session.wal.next_lsn)
+    set s = s + ",\"archive_enabled\":" + json_bool(st.archive_enabled)
+    set s = s + ",\"last_archived_lsn\":" + number_text(st.last_archived_lsn)
+    set s = s + ",\"archive_chunks\":" + number_text(st.archive_chunks_total)
+    set s = s + ",\"replica_sync_enabled\":" + json_bool(st.replica_sync_enabled)
+    set s = s + ",\"replicated_lsn\":" + number_text(st.replicated_lsn)
+    set s = s + ",\"auto_failover_enabled\":" + json_bool(st.auto_failover_enabled)
+    set s = s + ",\"failovers_total\":" + number_text(st.failovers_total)
+    if st.last_daemon_error != "":
+        set s = s + ",\"last_daemon_error\":\"" + json_escape_text(st.last_daemon_error) + "\""
+    set s = s + "}"
+    return s
+
+fn yaza_cluster_try_handle_daemon_probe_v1(req_id_num: Number, db_name: Text, session: YazaDbSessionV1, ha_state: YazaDbHaStateV1, st: YazaDbServeDaemonStatusV1, req_count: Number, cors_origin: Text) -> Number:
+    var handled: Number = 0
+    arena_scope 4194304:
+        let raw_res: Result[Bytes, Text] = server_req_raw(req_id_num)
+        if result_is_ok(raw_res):
+            let raw_bytes: Bytes = result_unwrap(raw_res)
+            let wants_close: Boolean = http_request_wants_close(raw_bytes)
+            let parsed_res: Result[HttpRequest, Text] = http_parse_request(raw_bytes)
+            if result_is_ok(parsed_res):
+                let req: HttpRequest = result_unwrap(parsed_res)
+                if req.method == "GET" and (req.path == "/healthz" or req.path == "/readyz" or req.path == "/api/v1/cluster/daemon"):
+                    var eff_req_id: Text = req.x_request_id
+                    if eff_req_id == "":
+                        set eff_req_id = "req-" + number_text(monotonic_ms()) + "-" + number_text(req_count)
+                    var out_resp: HttpResponse = http_response_internal_error("database session is closed", true)
+                    if session.is_open:
+                        set out_resp = http_response_ok_json(yaza_cluster_daemon_json_v1(db_name, session, ha_state, st))
+                    let wire: Bytes = http_format_response_with_cors(out_resp, eff_req_id, not wants_close, cors_origin)
+                    let _wr: Result[Boolean, Text] = server_req_respond(req_id_num, wire, wants_close)
+                    set handled = 1
+    return handled
+
+fn yaza_cluster_is_cluster_path_v1(req_id_num: Number) -> Boolean:
+    var match_flag: Boolean = false
+    arena_scope 1048576:
+        let raw_res: Result[Bytes, Text] = server_req_raw(req_id_num)
+        if result_is_ok(raw_res):
+            let parsed_res: Result[HttpRequest, Text] = http_parse_request(result_unwrap(raw_res))
+            if result_is_ok(parsed_res):
+                let p: Text = result_unwrap(parsed_res).path
+                if text_starts_with(p, "/api/v1/replication/") or text_starts_with(p, "/api/v1/cluster/") or text_starts_with(p, "/api/v1/sync/") or text_starts_with(p, "/api/v1/cdc/"):
+                    set match_flag = true
+    return match_flag
 
 shape YazaApiReplicationResponseV1:
     session: YazaDbSessionV1
@@ -136,3 +230,274 @@ fn yaza_db_autoscale_reconcile_v1(policy: YazaDbAutoscalePolicyV1, state: YazaDb
         return ok(YazaDbAutoscaleReconcileResultV1(next_router, dec.state, primary_session, next_sessions, dec.action, list_count(next_nodes), dec.reason))
 
     return ok(YazaDbAutoscaleReconcileResultV1(router, dec.state, primary_session, replica_sessions, dec.action, dec.target_replicas, dec.reason))
+
+fn yaza_cluster_serve_loop_v1(session: YazaDbSessionV1, root_path: Text, db_name: Text, config: ApiServiceConfig, max_requests: Number, auth_secret: Text, daemon_cfg: YazaDbServeDaemonConfigV1) -> Result[YazaApiServeResultV1, Text]:
+    let h: Text = text_trim(config.bind_host)
+    if h != "127.0.0.1" and h != "localhost" and h != "::1" and h != "[::1]" and text_length(auth_secret) < 32:
+        return err("refusing non-loopback YazaBase HTTP API bind '" + h + "' without 32+ char auth_secret")
+    let srv: HttpServerHandle = server_start_from_config(config)?
+    var current_session: YazaDbSessionV1 = session
+    var current_state: YazaApiServerStateV1 = yaza_api_server_state_with_config(config)
+    let cors_origin: Text = env_get("YAZABASE_CORS_ORIGIN")
+    var warm_sqls: TextList = text_list()
+    var total_warms: Number = 0
+
+    var node_id: Text = daemon_cfg.node_id
+    if node_id == "": set node_id = "node-1"
+    var init_role: Text = daemon_cfg.initial_role
+    if init_role != "replica": set init_role = "primary"
+    var ha_timeout: Number = daemon_cfg.ha_auto_promote_timeout_ms
+    if ha_timeout < 0: set ha_timeout = 0
+    var ha_state: YazaDbHaStateV1 = yaza_db_ha_default_state_v1(node_id, init_role, 1, current_session.wal.next_lsn, ha_timeout)
+    let loaded_ha_res: Result[YazaDbHaStateV1, Text] = yaza_db_ha_load_meta_v1(current_session.root, ha_state)
+    if result_is_ok(loaded_ha_res):
+        set ha_state = result_unwrap(loaded_ha_res)
+    var repl_state: YazaDbReplicationStateV1 = yaza_db_replication_default_state_v1(ha_state.role, node_id, 0)
+
+    var archive_enabled: Boolean = false
+    var archive_root: Number = -1
+    var archive_prefix: Text = daemon_cfg.wal_archive_prefix
+    if archive_prefix == "": set archive_prefix = db_name
+    var archive_interval: Number = daemon_cfg.wal_archive_interval_ms
+    if archive_interval < 50: set archive_interval = 1000
+    var opt_arch_key: Option[YazaDbPageCryptoKeyV1] = none
+    var last_archived_lsn: Number = current_session.wal.next_lsn
+    var archive_chunks_total: Number = 0
+    var last_daemon_error: Text = ""
+
+    if daemon_cfg.wal_archive_dir != "":
+        if not is_directory(daemon_cfg.wal_archive_dir):
+            let _dc: Number = directory_create(daemon_cfg.wal_archive_dir)
+        let arch_root_res: Result[Number, Text] = root_open(daemon_cfg.wal_archive_dir)
+        if not result_is_ok(arch_root_res):
+            let _st: Result[Boolean, Text] = server_stop(srv, 500)
+            return err("YazaBase WAL archive directory open failed: " + result_unwrap_error(arch_root_res))
+        set archive_root = result_unwrap(arch_root_res)
+        if daemon_cfg.wal_archive_key_hex != "":
+            let raw_key_res: Result[Bytes, Text] = yaza_db_repl_hex_to_bytes_v1(daemon_cfg.wal_archive_key_hex)
+            if not result_is_ok(raw_key_res):
+                let _ca: Result[Boolean, Text] = close(archive_root)
+                let _st: Result[Boolean, Text] = server_stop(srv, 500)
+                return err("YazaBase --wal-archive-key invalid hex: " + result_unwrap_error(raw_key_res))
+            let derived_res: Result[YazaDbPageCryptoKeyV1, Text] = yaza_db_crypto_derive_from_raw_key_v1("pitr-daemon", result_unwrap(raw_key_res), 1, current_session.storage.header.db_uuid)
+            if not result_is_ok(derived_res):
+                let _ca: Result[Boolean, Text] = close(archive_root)
+                let _st: Result[Boolean, Text] = server_stop(srv, 500)
+                return err("YazaBase --wal-archive-key must be 32 bytes (64 hex chars): " + result_unwrap_error(derived_res))
+            set opt_arch_key = some(result_unwrap(derived_res))
+        if not file_exists(daemon_cfg.wal_archive_dir + "/" + archive_prefix + ".base.meta"):
+            let base_res: Result[YazaDbPitrBaseReportV1, Text] = yaza_db_pitr_archive_base_v1(current_session, archive_root, archive_prefix, opt_arch_key)
+            if not result_is_ok(base_res):
+                if option_is_some(opt_arch_key):
+                    let _zk: Number = yaza_db_crypto_zeroize_key_v1(option_unwrap(opt_arch_key))
+                let _ca: Result[Boolean, Text] = close(archive_root)
+                let _st: Result[Boolean, Text] = server_stop(srv, 500)
+                return err("YazaBase initial PITR base archive failed: " + result_unwrap_error(base_res))
+            let base_rep: YazaDbPitrBaseReportV1 = result_unwrap(base_res)
+            set current_session = base_rep.session
+            set last_archived_lsn = base_rep.base_lsn
+        else:
+            set last_archived_lsn = current_session.wal.next_lsn
+        set archive_enabled = true
+
+    let replica_sync_enabled: Boolean = daemon_cfg.replicate_from != ""
+    var repl_interval: Number = daemon_cfg.replicate_interval_ms
+    if repl_interval < 50: set repl_interval = 500
+    var eff_repl_token: Text = daemon_cfg.replicate_token
+    if replica_sync_enabled and eff_repl_token == "" and text_length(auth_secret) >= 32:
+        let now_s: Number = time_now_unix_ms() / 1000
+        set eff_repl_token = ywt_create_with_role(node_id, "yazabase", "admin", now_s + 86400, auth_secret)
+    let auto_failover_enabled: Boolean = replica_sync_enabled and ha_timeout > 0
+
+    let start_ms: Number = monotonic_ms()
+    var daemon_st: YazaDbServeDaemonStatusV1 = YazaDbServeDaemonStatusV1(archive_enabled, archive_root, last_archived_lsn, archive_chunks_total, start_ms, replica_sync_enabled, current_session.wal.next_lsn, start_ms - repl_interval, start_ms, auto_failover_enabled, 0, last_daemon_error)
+
+    while (max_requests <= 0 or current_state.req_count < max_requests) and not async_shutdown_requested():
+        let now_ms: Number = monotonic_ms()
+        if daemon_st.archive_enabled and (now_ms - daemon_st.last_archive_ms >= archive_interval) and current_session.is_open and not option_is_some(current_session.explicit_tx) and current_session.wal.next_lsn > daemon_st.last_archived_lsn:
+            let fl_res: Result[YazaDbSessionV1, Text] = yaza_db_session_flush_overlay_v1(current_session)
+            if result_is_ok(fl_res):
+                set current_session = result_unwrap(fl_res)
+                let arch_res: Result[YazaDbPitrChunkReportV1, Text] = yaza_db_pitr_archive_wal_chunk_v1(current_session, daemon_st.archive_root, archive_prefix, daemon_st.last_archived_lsn, opt_arch_key)
+                if result_is_ok(arch_res):
+                    let crep: YazaDbPitrChunkReportV1 = result_unwrap(arch_res)
+                    if crep.record_count > 0:
+                        set daemon_st.last_archived_lsn = crep.to_lsn
+                        set daemon_st.archive_chunks_total = daemon_st.archive_chunks_total + 1
+                    set daemon_st.last_daemon_error = ""
+                else:
+                    set daemon_st.last_daemon_error = result_unwrap_error(arch_res)
+            else:
+                set daemon_st.last_daemon_error = result_unwrap_error(fl_res)
+            set daemon_st.last_archive_ms = now_ms
+
+        if daemon_st.replica_sync_enabled and ha_state.role == "replica" and (now_ms - daemon_st.last_repl_poll_ms >= repl_interval) and current_session.is_open and not option_is_some(current_session.explicit_tx):
+            let pull: YazaDbReplicationPullResultV1 = yaza_db_replication_http_pull_and_apply_v1(current_session, daemon_cfg.replicate_from, eff_repl_token, node_id)
+            set current_session = pull.session
+            set daemon_st.last_repl_poll_ms = now_ms
+            if pull.primary_reachable:
+                set daemon_st.last_primary_contact_ms = now_ms
+                set daemon_st.replicated_lsn = current_session.wal.next_lsn
+                if pull.applied_records > 0:
+                    set warm_sqls = text_list()
+                set daemon_st.last_daemon_error = pull.error_message
+            else:
+                set daemon_st.last_daemon_error = pull.error_message
+                if daemon_st.auto_failover_enabled and (now_ms - daemon_st.last_primary_contact_ms >= ha_timeout):
+                    let prom_res: Result[YazaDbHaPromoteOutcomeV1, Text] = yaza_db_ha_promote_replica_v1(current_session, ha_state, ha_state.term + 1)
+                    if result_is_ok(prom_res):
+                        let prom: YazaDbHaPromoteOutcomeV1 = result_unwrap(prom_res)
+                        set current_session = prom.session
+                        set ha_state = prom.state
+                        set repl_state = YazaDbReplicationStateV1(ha_state.role, repl_state.node_id, repl_state.sync_quorum, repl_state.acks)
+                        set daemon_st.failovers_total = daemon_st.failovers_total + 1
+                        set daemon_st.last_daemon_error = ""
+                        set warm_sqls = text_list()
+                    else:
+                        set daemon_st.last_daemon_error = result_unwrap_error(prom_res)
+
+        let next_res: Result[Number, Text] = server_next_request(srv, 100)
+        if not result_is_ok(next_res):
+            break
+        let req_id_num: Number = result_unwrap(next_res)
+        if req_id_num < 0:
+            break
+        if req_id_num == 0:
+            continue
+        set current_state.req_count = current_state.req_count + 1
+        if yaza_cluster_try_handle_daemon_probe_v1(req_id_num, db_name, current_session, ha_state, daemon_st, current_state.req_count, cors_origin) == 1:
+            continue
+        if not yaza_cluster_is_cluster_path_v1(req_id_num):
+            if yaza_api_try_scoped_http_request_v1(req_id_num, current_session, root_path, db_name, auth_secret, current_state, ha_state.role, cors_origin, warm_sqls, total_warms) == 1:
+                continue
+        if not yaza_cluster_is_cluster_path_v1(req_id_num) and current_session.is_open and not option_is_some(current_session.explicit_tx) and not current_session.wal.write_buffered:
+            if yaza_db_session_has_dirty_overlay_v1(current_session):
+                let pre_flush_res: Result[YazaDbSessionV1, Text] = yaza_db_session_flush_overlay_v1(current_session)
+                if result_is_ok(pre_flush_res):
+                    set current_session = result_unwrap(pre_flush_res)
+            var dml_handled: Number = 0
+            var dml_open: Boolean = false
+            var dml_file: Number = current_session.storage.file
+            var dml_ckpt_lsn: Number = current_session.storage.header.checkpoint_lsn
+            var dml_next_txn: Number = current_session.storage.header.next_txn_id
+            var dml_next_ts: Number = current_session.storage.header.next_commit_ts
+            var dml_cat_root: Number = current_session.storage.header.catalog_root
+            var dml_page_count: Number = current_session.storage.header.page_count
+            var dml_flags: Number = current_session.storage.header.flags
+            var dml_wal_file: Number = current_session.wal.file
+            var dml_wal_seg_idx: Number = current_session.wal.segment_index
+            var dml_wal_seg_base: Number = current_session.wal.segment_base_lsn
+            var dml_wal_next_lsn: Number = current_session.wal.next_lsn
+            var dml_mutated: Boolean = false
+            arena_scope 67108864:
+                let d_req_id: Text = "req-" + number_text(monotonic_ms()) + "-" + number_text(current_state.req_count)
+                let d_raw_res: Result[Bytes, Text] = server_req_raw(req_id_num)
+                if result_is_ok(d_raw_res):
+                    let d_raw_bytes: Bytes = result_unwrap(d_raw_res)
+                    let d_wants_close: Boolean = http_request_wants_close(d_raw_bytes)
+                    let d_parsed_res: Result[HttpRequest, Text] = http_parse_request(d_raw_bytes)
+                    if result_is_ok(d_parsed_res):
+                        let d_req: HttpRequest = result_unwrap(d_parsed_res)
+                        if d_req.path == "/api/v1/sql" and d_req.method == "POST":
+                            let d_sql: Text = yaza_api_extract_sql_from_request_v1(d_req)
+                            if yaza_api_sql_is_autocommit_dml_v1(d_sql):
+                                var d_eff_req_id: Text = d_req.x_request_id
+                                if d_eff_req_id == "": set d_eff_req_id = d_req_id
+                                let d_routed_res: Result[YazaApiSessionResponseV1, Text] = yaza_api_route_request_state_with_role_v1(current_session, root_path, db_name, d_req, auth_secret, current_state, ha_state.role)
+                                if result_is_ok(d_routed_res):
+                                    let d_routed: YazaApiSessionResponseV1 = result_unwrap(d_routed_res)
+                                    let d_sess: YazaDbSessionV1 = d_routed.session
+                                    if d_sess.is_open and d_sess.root == current_session.root and d_sess.storage.lock == current_session.storage.lock and d_sess.storage.identity_lock == current_session.storage.identity_lock and not option_is_some(d_sess.explicit_tx) and not yaza_db_session_has_dirty_overlay_v1(d_sess) and not d_sess.wal.write_buffered:
+                                        set dml_open = true
+                                        set dml_file = d_sess.storage.file
+                                        set dml_ckpt_lsn = d_sess.storage.header.checkpoint_lsn
+                                        set dml_next_txn = d_sess.storage.header.next_txn_id
+                                        set dml_next_ts = d_sess.storage.header.next_commit_ts
+                                        set dml_cat_root = d_sess.storage.header.catalog_root
+                                        set dml_page_count = d_sess.storage.header.page_count
+                                        set dml_flags = d_sess.storage.header.flags
+                                        set dml_wal_file = d_sess.wal.file
+                                        set dml_wal_seg_idx = d_sess.wal.segment_index
+                                        set dml_wal_seg_base = d_sess.wal.segment_base_lsn
+                                        set dml_wal_next_lsn = d_sess.wal.next_lsn
+                                        set dml_mutated = (dml_wal_next_lsn != current_session.wal.next_lsn) or (dml_page_count != current_session.storage.header.page_count) or (dml_cat_root != current_session.storage.header.catalog_root) or (dml_file != current_session.storage.file)
+                                        let d_wire: Bytes = http_format_response_with_cors(d_routed.response, d_eff_req_id, not d_wants_close, cors_origin)
+                                        let _d_wr: Result[Boolean, Text] = server_req_respond(req_id_num, d_wire, d_wants_close)
+                                        set dml_handled = 1
+            if dml_handled == 1 and dml_open:
+                var d_out_cat: Option[YazaDbCatalogSnapshotWithRootsV1] = current_session.catalog_cache
+                var d_out_idx: Option[List[YazaDbRowV1]] = current_session.index_rows_cache
+                var d_out_plan: Option[YazaDbSelectPlanCacheV1] = current_session.plan_cache
+                if dml_mutated and option_is_some(current_session.buffer_pool):
+                    let _clr_bp: Boolean = yaza_db_buffer_pool_clear_v1(option_unwrap(current_session.buffer_pool))
+                if dml_cat_root != current_session.storage.header.catalog_root:
+                    set d_out_cat = none
+                    set d_out_idx = none
+                    set d_out_plan = yaza_db_session_invalidate_plan_cache_v1(d_out_plan)
+                    set warm_sqls = text_list()
+                let d_new_hdr: YazaDbFileHeaderV1 = YazaDbFileHeaderV1(current_session.storage.header.db_uuid, dml_ckpt_lsn, dml_next_txn, dml_next_ts, dml_cat_root, dml_page_count, dml_flags)
+                let d_new_st: YazaDbStorageHandleV1 = YazaDbStorageHandleV1(current_session.storage.root, dml_file, current_session.storage.lock, current_session.storage.identity_lock, d_new_hdr)
+                let d_new_wal: YazaDbWalLogV1 = YazaDbWalLogV1(current_session.wal.root, current_session.wal.db_uuid, dml_wal_file, dml_wal_seg_idx, dml_wal_seg_base, dml_wal_next_lsn, false, current_session.wal.write_buf)
+                set current_session = YazaDbSessionV1(current_session.root, d_new_st, d_new_wal, d_out_cat, d_out_idx, current_session.buffer_pool, none, true, d_out_plan, current_session.dirty_overlay)
+                if current_session.wal.next_lsn - current_session.storage.header.checkpoint_lsn >= 33554432:
+                    let d_ckpt_res: Result[YazaDbSessionV1, Text] = yaza_db_server_maybe_checkpoint_v1(current_session, 33554432)
+                    if result_is_ok(d_ckpt_res):
+                        set current_session = result_unwrap(d_ckpt_res)
+                continue
+
+        let req_id: Text = "req-" + number_text(monotonic_ms()) + "-" + number_text(current_state.req_count)
+        let raw_res: Result[Bytes, Text] = server_req_raw(req_id_num)
+        if not result_is_ok(raw_res):
+            arena_scope 4194304:
+                let err_r: HttpResponse = http_response_bad_request(result_unwrap_error(raw_res), true)
+                let _wr: Result[Boolean, Text] = server_req_respond(req_id_num, http_format_response_with_cors(err_r, req_id, false, cors_origin), true)
+            continue
+        let raw_bytes: Bytes = result_unwrap(raw_res)
+        let wants_close: Boolean = http_request_wants_close(raw_bytes)
+        let parsed_res: Result[HttpRequest, Text] = http_parse_request(raw_bytes)
+        if not result_is_ok(parsed_res):
+            arena_scope 4194304:
+                let err_r2: HttpResponse = http_response_bad_request(result_unwrap_error(parsed_res), true)
+                let _wr2: Result[Boolean, Text] = server_req_respond(req_id_num, http_format_response_with_cors(err_r2, req_id, false, cors_origin), true)
+            continue
+        let req: HttpRequest = result_unwrap(parsed_res)
+        var effective_req_id: Text = req.x_request_id
+        if effective_req_id == "": set effective_req_id = req_id
+        if not yaza_api_accept_matches_allowed(req.accept, current_state.config.allowed_response_formats):
+            arena_scope 4194304:
+                let err_r3: HttpResponse = http_response_not_acceptable("requested format in Accept header is not supported by API policy", true)
+                let _wr3: Result[Boolean, Text] = server_req_respond(req_id_num, http_format_response_with_cors(err_r3, effective_req_id, not wants_close, cors_origin), wants_close)
+            continue
+        let routed_res: Result[YazaApiClusterResponseV1, Text] = yaza_api_route_request_cluster_v1(current_session, root_path, db_name, req, auth_secret, current_state, repl_state, ha_state)
+        var out_resp: HttpResponse = http_response_internal_error("internal error", true)
+        if result_is_ok(routed_res):
+            let routed: YazaApiClusterResponseV1 = result_unwrap(routed_res)
+            set current_session = routed.session
+            set repl_state = routed.repl_state
+            set ha_state = routed.ha_state
+            set out_resp = routed.response
+            if req.path == "/api/v1/sql" and req.method == "POST":
+                let sql: Text = yaza_api_extract_sql_from_request_v1(req)
+                if not yaza_db_server_sql_is_write_v1(sql) and out_resp.status_code == 200 and text_length(sql) > 0:
+                    if total_warms < 64 and list_count(warm_sqls) < 64 and not yaza_api_text_list_contains_v1(warm_sqls, sql):
+                        list_push(warm_sqls, sql)
+                        set total_warms = total_warms + 1
+                elif yaza_db_server_sql_is_write_v1(sql):
+                    set warm_sqls = text_list()
+            elif req.method != "GET":
+                set warm_sqls = text_list()
+        else:
+            set out_resp = http_response_internal_error(result_unwrap_error(routed_res), true)
+        arena_scope 4194304:
+            let wire: Bytes = http_format_response_with_cors(out_resp, effective_req_id, not wants_close, cors_origin)
+            let _wr4: Result[Boolean, Text] = server_req_respond(req_id_num, wire, wants_close)
+        let ckpt_res: Result[YazaDbSessionV1, Text] = yaza_db_server_maybe_checkpoint_v1(current_session, 33554432)
+        if result_is_ok(ckpt_res):
+            set current_session = result_unwrap(ckpt_res)
+
+    let _stopped: Result[Boolean, Text] = server_stop(srv, 500)
+    if daemon_st.archive_root >= 0:
+        let _ca2: Result[Boolean, Text] = close(daemon_st.archive_root)
+    if option_is_some(opt_arch_key):
+        let _zk2: Number = yaza_db_crypto_zeroize_key_v1(option_unwrap(opt_arch_key))
+    return ok(YazaApiServeResultV1(current_session, current_state.req_count))

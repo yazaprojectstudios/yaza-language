@@ -1,0 +1,127 @@
+# Live TCP NATS Client (INFO/CONNECT/PING/PONG/PUB/SUB/UNSUB/MSG/REQ).
+use "std/net"
+use "std/time"
+
+shape NatsConn:
+    fd: Number
+    timeout_ms: Number
+    next_sid: Number
+
+shape NatsMsg:
+    subject: Text
+    sid: Text
+    reply_to: Text
+    payload: Bytes
+
+fn nats_write_all(fd: Number, data: Bytes, timeout_ms: Number) -> Result[Boolean, Text]:
+    let total: Number = bytes_length(data)
+    var sent: Number = 0
+    let deadline: Number = monotonic_ms() + timeout_ms
+    while sent < total:
+        let rem: Number = deadline - monotonic_ms()
+        if rem <= 0: return err("nats: write timeout")
+        let n: Number = tcp_write(fd, bytes_slice(data, sent, total - sent), rem)?
+        if n <= 0: return err("nats: closed on write")
+        set sent = sent + n
+    return ok(true)
+
+fn nats_read_line(fd: Number, timeout_ms: Number) -> Result[Text, Text]:
+    var buf: Bytes = bytes_empty()
+    let deadline: Number = monotonic_ms() + timeout_ms
+    while bytes_length(buf) < 65536:
+        let rem: Number = deadline - monotonic_ms()
+        if rem <= 0: return err("nats: read line timeout")
+        let ch: Bytes = tcp_read(fd, 1, rem)?
+        if bytes_length(ch) == 0: return err("nats: unexpected EOF")
+        set buf = bytes_concat(buf, ch)
+        let n: Number = bytes_length(buf)
+        if n >= 2 and bytes_get(buf, n - 2) == 13 and bytes_get(buf, n - 1) == 10:
+            return bytes_try_to_text(bytes_slice(buf, 0, n - 2))
+    return err("nats: control line too long")
+
+fn nats_read_exact(fd: Number, count: Number, timeout_ms: Number) -> Result[Bytes, Text]:
+    if count <= 0: return ok(bytes_empty())
+    let chunks: List[Bytes] = List[Bytes]()
+    var got: Number = 0
+    let deadline: Number = monotonic_ms() + timeout_ms
+    while got < count:
+        let rem: Number = deadline - monotonic_ms()
+        if rem <= 0: return err("nats: payload timeout")
+        let part: Bytes = tcp_read(fd, count - got, rem)?
+        if bytes_length(part) == 0: return err("nats: unexpected EOF")
+        list_push(chunks, part)
+        set got = got + bytes_length(part)
+    return bytes_join(chunks)
+
+fn nats_connect(host: Text, port: Number, timeout_ms: Number) -> Result[NatsConn, Text]:
+    let fd: Number = tcp_connect(host, port, timeout_ms)?
+    let info_r: Result[Text, Text] = nats_read_line(fd, timeout_ms)
+    if not result_is_ok(info_r):
+        let _cl: Result[Boolean, Text] = tcp_close(fd)
+        return err(result_unwrap_error(info_r))
+    let conn_cmd: Text = "CONNECT {\"verbose\":false,\"pedantic\":false,\"lang\":\"yaza\",\"version\":\"1.6.2\"}\r\nPING\r\n"
+    let wr: Result[Boolean, Text] = nats_write_all(fd, bytes_from_text(conn_cmd), timeout_ms)
+    if not result_is_ok(wr):
+        let _cl2: Result[Boolean, Text] = tcp_close(fd)
+        return err(result_unwrap_error(wr))
+    let pong: Result[Text, Text] = nats_read_line(fd, timeout_ms)
+    if not result_is_ok(pong) or not text_starts_with(result_unwrap(pong), "PONG"):
+        let _cl3: Result[Boolean, Text] = tcp_close(fd)
+        return err("nats: expected PONG after CONNECT")
+    return ok(NatsConn(fd, timeout_ms, 1))
+
+fn nats_ping(conn: NatsConn) -> Result[Boolean, Text]:
+    let _w: Boolean = nats_write_all(conn.fd, bytes_from_text("PING\r\n"), conn.timeout_ms)?
+    let line: Text = nats_read_line(conn.fd, conn.timeout_ms)?
+    if text_starts_with(line, "PONG"):
+        return ok(true)
+    return err("nats: unexpected reply to PING: " + line)
+
+fn nats_publish(conn: NatsConn, subject: Text, reply_to: Text, payload: Bytes) -> Result[Boolean, Text]:
+    var hdr: Text = "PUB " + subject + " "
+    if reply_to != "":
+        set hdr = hdr + reply_to + " "
+    set hdr = hdr + number_text(bytes_length(payload)) + "\r\n"
+    let wire: Bytes = bytes_concat(bytes_concat(bytes_from_text(hdr), payload), bytes_from_text("\r\n"))
+    return nats_write_all(conn.fd, wire, conn.timeout_ms)
+
+fn nats_subscribe(conn: NatsConn, subject: Text, sid: Text) -> Result[Boolean, Text]:
+    let cmd: Text = "SUB " + subject + " " + sid + "\r\n"
+    return nats_write_all(conn.fd, bytes_from_text(cmd), conn.timeout_ms)
+
+fn nats_unsubscribe(conn: NatsConn, sid: Text) -> Result[Boolean, Text]:
+    return nats_write_all(conn.fd, bytes_from_text("UNSUB " + sid + "\r\n"), conn.timeout_ms)
+
+fn nats_read_msg(conn: NatsConn) -> Result[NatsMsg, Text]:
+    while true:
+        let line: Text = nats_read_line(conn.fd, conn.timeout_ms)?
+        if text_starts_with(line, "PING"):
+            let _p: Boolean = nats_write_all(conn.fd, bytes_from_text("PONG\r\n"), conn.timeout_ms)?
+        elif text_starts_with(line, "MSG "):
+            let parts: TextList = text_split(line, " ")
+            if list_count(parts) < 4:
+                return err("nats: malformed MSG frame")
+            let subj: Text = list_get(parts, 1)
+            let sid: Text = list_get(parts, 2)
+            var reply_to: Text = ""
+            var nbytes: Number = 0
+            if list_count(parts) == 4:
+                set nbytes = number_try_parse(list_get(parts, 3))?
+            else:
+                set reply_to = list_get(parts, 3)
+                set nbytes = number_try_parse(list_get(parts, 4))?
+            let raw: Bytes = nats_read_exact(conn.fd, nbytes + 2, conn.timeout_ms)?
+            return ok(NatsMsg(subj, sid, reply_to, bytes_slice(raw, 0, nbytes)))
+        elif text_starts_with(line, "-ERR"):
+            return err("nats server error: " + line)
+    return err("nats: unreachable")
+
+fn nats_request(conn: NatsConn, subject: Text, payload: Bytes) -> Result[NatsMsg, Text]:
+    let inbox: Text = "_INBOX.yaza." + number_text(monotonic_ns())
+    let _s: Boolean = nats_subscribe(conn, inbox, "99")?
+    let _u: Boolean = nats_write_all(conn.fd, bytes_from_text("UNSUB 99 1\r\n"), conn.timeout_ms)?
+    let _p: Boolean = nats_publish(conn, subject, inbox, payload)?
+    return nats_read_msg(conn)
+
+fn nats_close(conn: NatsConn) -> Result[Boolean, Text]:
+    return tcp_close(conn.fd)

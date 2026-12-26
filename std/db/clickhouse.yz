@@ -1,0 +1,71 @@
+# Live HTTP ClickHouse Client over std/net + std/encoding/codec.
+use "std/encoding/codec"
+use "std/net"
+use "std/time"
+
+shape ClickHouseClient:
+    host: Text
+    port: Number
+    database: Text
+    user: Text
+    password: Text
+    timeout_ms: Number
+
+shape ClickHouseHttpResponse:
+    status_code: Number
+    body: Text
+
+fn clickhouse_http_call(client: ClickHouseClient, method: Text, path: Text, body: Text) -> Result[ClickHouseHttpResponse, Text]:
+    let fd: Number = tcp_connect(client.host, client.port, client.timeout_ms)?
+    let bbytes: Bytes = bytes_from_text(body)
+    var auth_hdr: Text = ""
+    if client.user != "":
+        let creds: Text = base64_encode(bytes_from_text(client.user + ":" + client.password))
+        set auth_hdr = "Authorization: Basic " + creds + "\r\n"
+    let req: Text = method + " " + path + " HTTP/1.1\r\nHost: " + client.host + ":" + number_text(client.port) + "\r\n" + auth_hdr + "Content-Type: text/plain\r\nContent-Length: " + number_text(bytes_length(bbytes)) + "\r\nConnection: close\r\n\r\n"
+    let wr: Result[Number, Text] = tcp_write(fd, bytes_concat(bytes_from_text(req), bbytes), client.timeout_ms)
+    if not result_is_ok(wr):
+        let _c: Result[Boolean, Text] = tcp_close(fd)
+        return err(result_unwrap_error(wr))
+    let chunks: List[Bytes] = List[Bytes]()
+    let deadline: Number = monotonic_ms() + client.timeout_ms
+    while true:
+        let rem: Number = deadline - monotonic_ms()
+        if rem <= 0: break
+        let part_r: Result[Bytes, Text] = tcp_read(fd, 65536, rem)
+        if not result_is_ok(part_r): break
+        let part: Bytes = result_unwrap(part_r)
+        if bytes_length(part) == 0: break
+        list_push(chunks, part)
+    let _c2: Result[Boolean, Text] = tcp_close(fd)
+    if list_count(chunks) == 0:
+        return err("clickhouse: empty HTTP response")
+    let raw_txt: Text = bytes_try_to_text(bytes_join(chunks)?)?
+    let sep: Number = text_find(raw_txt, "\r\n\r\n")
+    if sep < 0:
+        return err("clickhouse: malformed HTTP response")
+    let hdr: Text = text_slice(raw_txt, 0, sep)
+    let rbody: Text = text_slice(raw_txt, sep + 4, text_length(raw_txt) - (sep + 4))
+    let sp: Number = text_find(hdr, " ")
+    var code: Number = 0
+    if sp >= 0 and sp + 4 <= text_length(hdr):
+        let cr: Result[Number, Text] = number_try_parse(text_trim(text_slice(hdr, sp + 1, 3)))
+        if result_is_ok(cr): set code = result_unwrap(cr)
+    return ok(ClickHouseHttpResponse(code, rbody))
+
+fn clickhouse_ping(client: ClickHouseClient) -> Result[Boolean, Text]:
+    let r: ClickHouseHttpResponse = clickhouse_http_call(client, "GET", "/ping", "")?
+    return ok(r.status_code == 200)
+
+fn clickhouse_query_json(client: ClickHouseClient, sql: Text) -> Result[Text, Text]:
+    let r: ClickHouseHttpResponse = clickhouse_http_call(client, "POST", "/?database=" + client.database, sql + " FORMAT JSON")?
+    if r.status_code != 200:
+        return err("clickhouse error (" + number_text(r.status_code) + "): " + r.body)
+    return ok(r.body)
+
+fn clickhouse_insert_json_each_row(client: ClickHouseClient, table: Text, ndjson_rows: Text) -> Result[Boolean, Text]:
+    let q: Text = "INSERT INTO " + table + " FORMAT JSONEachRow\n" + ndjson_rows
+    let r: ClickHouseHttpResponse = clickhouse_http_call(client, "POST", "/?database=" + client.database, q)?
+    if r.status_code != 200:
+        return err("clickhouse insert error (" + number_text(r.status_code) + "): " + r.body)
+    return ok(true)

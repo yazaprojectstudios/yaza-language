@@ -1,0 +1,188 @@
+# YAZA Standard Library — Live TCP/TLS MQTT v3.1.1 Client built on std/net + std/iot/protocol.
+
+use "std/iot/protocol"
+use "std/net"
+use "std/time"
+
+shape MqttClient:
+    fd: Number
+    timeout_ms: Number
+    next_packet_id: Number
+
+fn mqtt_cli_write_all(fd: Number, data: Bytes, timeout_ms: Number) -> Result[Boolean, Text]:
+    let total: Number = bytes_length(data)
+    var sent: Number = 0
+    let deadline: Number = monotonic_ms() + timeout_ms
+    while sent < total:
+        let rem: Number = deadline - monotonic_ms()
+        if rem <= 0: return err("mqtt: write timeout")
+        let n: Number = tcp_write(fd, bytes_slice(data, sent, total - sent), rem)?
+        if n <= 0: return err("mqtt: connection closed during write")
+        set sent = sent + n
+    return ok(true)
+
+fn mqtt_cli_read_exact(fd: Number, count: Number, timeout_ms: Number) -> Result[Bytes, Text]:
+    if count <= 0: return ok(bytes_empty())
+    let chunks: List[Bytes] = List[Bytes]()
+    var got: Number = 0
+    let deadline: Number = monotonic_ms() + timeout_ms
+    while got < count:
+        let rem: Number = deadline - monotonic_ms()
+        if rem <= 0: return err("mqtt: read timeout")
+        let part: Bytes = tcp_read(fd, count - got, rem)?
+        if bytes_length(part) == 0: return err("mqtt: unexpected EOF")
+        list_push(chunks, part)
+        set got = got + bytes_length(part)
+    return bytes_join(chunks)
+
+fn mqtt_cli_read_raw_packet(fd: Number, timeout_ms: Number) -> Result[Bytes, Text]:
+    let b0_buf: Bytes = mqtt_cli_read_exact(fd, 1, timeout_ms)?
+    let hdr_bytes: List[Bytes] = [b0_buf]
+    var rem_len: Number = 0
+    var mult: Number = 1
+    var step: Number = 0
+    var cont: Boolean = true
+    while cont:
+        if step >= 4:
+            return err("mqtt: malformed remaining length varint")
+        let lb: Bytes = mqtt_cli_read_exact(fd, 1, timeout_ms)?
+        list_push(hdr_bytes, lb)
+        let d: Number = bytes_get(lb, 0)
+        set rem_len = rem_len + bit_and(d, 127) * mult
+        set mult = mult * 128
+        set step = step + 1
+        if d < 128: set cont = false
+    if rem_len > 16777216:
+        return err("mqtt: packet exceeds 16 MiB limit")
+    if rem_len > 0:
+        let body: Bytes = mqtt_cli_read_exact(fd, rem_len, timeout_ms)?
+        list_push(hdr_bytes, body)
+    return bytes_join(hdr_bytes)
+
+fn mqtt_cli_push_str(out: List[Number], s: Text) -> Result[Boolean, Text]:
+    let sb: Bytes = bytes_from_text(s)
+    let n: Number = bytes_length(sb)
+    if n > 65535: return err("mqtt: string exceeds 65535 bytes")
+    list_push(out, bit_and(bit_shr(n, 8), 255))
+    list_push(out, bit_and(n, 255))
+    var i: Number = 0
+    while i < n:
+        list_push(out, bytes_get(sb, i))
+        set i = i + 1
+    return ok(true)
+
+fn mqtt_cli_pack_packet(pkt_hdr: Number, body: List[Number]) -> Result[Bytes, Text]:
+    let out: List[Number] = [pkt_hdr]
+    var x: Number = list_count(body)
+    var done: Boolean = false
+    while not done:
+        var d: Number = x % 128
+        set x = x / 128
+        if x > 0: set d = d + 128
+        else: set done = true
+        list_push(out, d)
+    var i: Number = 0
+    while i < list_count(body):
+        list_push(out, list_get(body, i))
+        set i = i + 1
+    return iot_bytes_from_list(out)
+
+fn mqtt_connect(host: Text, port: Number, client_id: Text, keep_alive_sec: Number, username: Text, password: Text, ca_cert_path: Text, timeout_ms: Number) -> Result[MqttClient, Text]:
+    let fd: Number = tcp_connect(host, port, timeout_ms)?
+    if ca_cert_path != "":
+        let tls_r: Result[Boolean, Text] = tcp_tls_upgrade_client(fd, host, ca_cert_path, timeout_ms)
+        if not result_is_ok(tls_r):
+            let _cl: Result[Boolean, Text] = tcp_close(fd)
+            return err(result_unwrap_error(tls_r))
+    let body: List[Number] = List[Number]()
+    let _p: Boolean = mqtt_cli_push_str(body, "MQTT")?
+    list_push(body, 4) # v3.1.1
+    var flags: Number = 2 # Clean Session
+    if username != "": set flags = bit_or(flags, 128)
+    if password != "": set flags = bit_or(flags, 64)
+    list_push(body, flags)
+    list_push(body, bit_and(bit_shr(keep_alive_sec, 8), 255))
+    list_push(body, bit_and(keep_alive_sec, 255))
+    let _cid: Boolean = mqtt_cli_push_str(body, client_id)?
+    if username != "":
+        let _u: Boolean = mqtt_cli_push_str(body, username)?
+    if password != "":
+        let _pw: Boolean = mqtt_cli_push_str(body, password)?
+    let pkt: Bytes = mqtt_cli_pack_packet(16, body)?
+    let wr: Result[Boolean, Text] = mqtt_cli_write_all(fd, pkt, timeout_ms)
+    if not result_is_ok(wr):
+        let _cl2: Result[Boolean, Text] = tcp_close(fd)
+        return err(result_unwrap_error(wr))
+    let ack: Bytes = mqtt_cli_read_raw_packet(fd, timeout_ms)?
+    if bytes_length(ack) != 4 or bytes_get(ack, 0) != 32 or bytes_get(ack, 3) != 0:
+        let _cl3: Result[Boolean, Text] = tcp_close(fd)
+        return err("mqtt: CONNACK rejected or malformed")
+    return ok(MqttClient(fd, timeout_ms, 1))
+
+fn mqtt_publish_qos0(c: MqttClient, topic: Text, payload: Bytes, retain: Boolean) -> Result[Boolean, Text]:
+    let pkt: Bytes = mqtt_encode_publish(topic, payload, retain)?
+    return mqtt_cli_write_all(c.fd, pkt, c.timeout_ms)
+
+fn mqtt_publish_qos1(c: MqttClient, topic: Text, payload: Bytes, retain: Boolean, packet_id: Number) -> Result[Boolean, Text]:
+    if topic == "": return err("mqtt: empty topic")
+    let body: List[Number] = List[Number]()
+    let _t: Boolean = mqtt_cli_push_str(body, topic)?
+    list_push(body, bit_and(bit_shr(packet_id, 8), 255))
+    list_push(body, bit_and(packet_id, 255))
+    var i: Number = 0
+    while i < bytes_length(payload):
+        list_push(body, bytes_get(payload, i))
+        set i = i + 1
+    var hdr: Number = 50 # PUBLISH QoS 1
+    if retain: set hdr = 51
+    let pkt: Bytes = mqtt_cli_pack_packet(hdr, body)?
+    let _w: Boolean = mqtt_cli_write_all(c.fd, pkt, c.timeout_ms)?
+    let ack: Bytes = mqtt_cli_read_raw_packet(c.fd, c.timeout_ms)?
+    if bytes_length(ack) != 4 or bytes_get(ack, 0) != 64:
+        return err("mqtt: expected PUBACK")
+    let ack_id: Number = bit_shl(bytes_get(ack, 2), 8) + bytes_get(ack, 3)
+    if ack_id != packet_id:
+        return err("mqtt: PUBACK packet_id mismatch")
+    return ok(true)
+
+fn mqtt_subscribe(c: MqttClient, topic: Text, qos: Number, packet_id: Number) -> Result[Number, Text]:
+    let body: List[Number] = [bit_and(bit_shr(packet_id, 8), 255), bit_and(packet_id, 255)]
+    let _t: Boolean = mqtt_cli_push_str(body, topic)?
+    list_push(body, bit_and(qos, 3))
+    let pkt: Bytes = mqtt_cli_pack_packet(130, body)?
+    let _w: Boolean = mqtt_cli_write_all(c.fd, pkt, c.timeout_ms)?
+    let ack: Bytes = mqtt_cli_read_raw_packet(c.fd, c.timeout_ms)?
+    if bytes_length(ack) < 5 or bytes_get(ack, 0) != 144:
+        return err("mqtt: expected SUBACK")
+    let rc: Number = bytes_get(ack, 4)
+    if rc == 128:
+        return err("mqtt: broker refused subscription")
+    return ok(rc)
+
+fn mqtt_unsubscribe(c: MqttClient, topic: Text, packet_id: Number) -> Result[Boolean, Text]:
+    let body: List[Number] = [bit_and(bit_shr(packet_id, 8), 255), bit_and(packet_id, 255)]
+    let _t: Boolean = mqtt_cli_push_str(body, topic)?
+    let pkt: Bytes = mqtt_cli_pack_packet(162, body)?
+    let _w: Boolean = mqtt_cli_write_all(c.fd, pkt, c.timeout_ms)?
+    let ack: Bytes = mqtt_cli_read_raw_packet(c.fd, c.timeout_ms)?
+    if bytes_length(ack) != 4 or bytes_get(ack, 0) != 176:
+        return err("mqtt: expected UNSUBACK")
+    return ok(true)
+
+fn mqtt_recv(c: MqttClient) -> Result[MqttPacket, Text]:
+    let raw: Bytes = mqtt_cli_read_raw_packet(c.fd, c.timeout_ms)?
+    return mqtt_decode_packet(raw)
+
+fn mqtt_ping(c: MqttClient) -> Result[Boolean, Text]:
+    let req: Bytes = iot_bytes_from_list([192, 0])?
+    let _w: Boolean = mqtt_cli_write_all(c.fd, req, c.timeout_ms)?
+    let ack: Bytes = mqtt_cli_read_raw_packet(c.fd, c.timeout_ms)?
+    if bytes_length(ack) != 2 or bytes_get(ack, 0) != 208 or bytes_get(ack, 1) != 0:
+        return err("mqtt: invalid PINGRESP")
+    return ok(true)
+
+fn mqtt_disconnect(c: MqttClient) -> Result[Boolean, Text]:
+    let disc: Result[Bytes, Text] = iot_bytes_from_list([224, 0])
+    if result_is_ok(disc):
+        let _w: Result[Boolean, Text] = mqtt_cli_write_all(c.fd, result_unwrap(disc), c.timeout_ms)
+    return tcp_close(c.fd)

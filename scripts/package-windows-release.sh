@@ -80,6 +80,7 @@ rm -rf "$YAZA_STAGE" "$YB_STAGE"
 
 mkdir -p "$YAZA_STAGE/bin" "$YAZA_STAGE/runtime/src" \
   "$YAZA_STAGE/runtime/include" "$YAZA_STAGE/std" "$YAZA_STAGE/yazabase" "$YAZA_STAGE/templates" \
+  "$YAZA_STAGE/tools" \
   "$YAZA_STAGE/include" "$YAZA_STAGE/lib" "$YAZA_STAGE/bindings" \
   "$YAZA_STAGE/share/yaza/providers/argon2/include" \
   "$YAZA_STAGE/share/yaza/providers/argon2/lib"
@@ -93,11 +94,14 @@ cp "$BUILD_DIR/yaza_core.dll" "$YAZA_STAGE/lib/"
 cp "$PROJECT_DIR/runtime/include/yazabase.h" "$YAZA_STAGE/include/"
 cp "$PROJECT_DIR/runtime/include/yaza_core_v1.h" "$YAZA_STAGE/include/"
 cp "$PROJECT_DIR/runtime/include/yaza_core_v1.h" "$YAZA_STAGE/runtime/include/"
+cp "$PROJECT_DIR/runtime/include/yaza_ecosystem_ffi_shims.h" "$YAZA_STAGE/runtime/include/"
 cp "$PROJECT_DIR/runtime/include/yaza_runtime_v1.h" "$YAZA_STAGE/runtime/include/"
 cp "$PROJECT_DIR/runtime/src/yaza_core_v1.c" "$YAZA_STAGE/runtime/src/"
+cp "$PROJECT_DIR/runtime/src/yaza_ecosystem_ffi_shims.c" "$YAZA_STAGE/runtime/src/"
 cp "$PROJECT_DIR/runtime/src/yaza_runtime_v1.c" "$YAZA_STAGE/runtime/src/"
 cp "$PROJECT_DIR/runtime/src/"*.inc "$YAZA_STAGE/runtime/src/"
 cp "$PROJECT_DIR/runtime/watch-run.sh" "$YAZA_STAGE/runtime/"
+cp "$PROJECT_DIR/tools/yaza-lsp.mjs" "$YAZA_STAGE/tools/"
 cp "$ARGON2_ROOT/include/argon2.h" "$YAZA_STAGE/share/yaza/providers/argon2/include/"
 cp "$ARGON2_ROOT/lib/libargon2.a" "$YAZA_STAGE/share/yaza/providers/argon2/lib/"
 cp -R "$PROJECT_DIR/std/." "$YAZA_STAGE/std/"

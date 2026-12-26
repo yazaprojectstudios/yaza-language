@@ -32,6 +32,8 @@ extern "C" {
 #define YAZABASE_NOTFOUND     4
 #define YAZABASE_NOMEM        5
 #define YAZABASE_MISUSE       6
+#define YAZABASE_ROW          100
+#define YAZABASE_DONE         101
 
 /* Opaque handles */
 typedef struct yazabase yazabase_t;
@@ -49,6 +51,24 @@ YAZA_API const char *yazabase_errmsg(yazabase_t *db);
 
 /* Direct Query Execution */
 YAZA_API int yazabase_exec(yazabase_t *db, const char *sql, yazabase_result_t **out_result);
+
+/* Prepared Statements */
+YAZA_API int yazabase_prepare(yazabase_t *db, const char *sql, yazabase_stmt_t **out_stmt);
+YAZA_API int yazabase_bind_int64(yazabase_stmt_t *stmt, int param_idx, int64_t value);
+YAZA_API int yazabase_bind_double(yazabase_stmt_t *stmt, int param_idx, double value);
+YAZA_API int yazabase_bind_text(yazabase_stmt_t *stmt, int param_idx, const char *text, int len);
+YAZA_API int yazabase_bind_null(yazabase_stmt_t *stmt, int param_idx);
+YAZA_API int yazabase_step(yazabase_stmt_t *stmt);
+YAZA_API int yazabase_reset(yazabase_stmt_t *stmt);
+YAZA_API int yazabase_clear_bindings(yazabase_stmt_t *stmt);
+YAZA_API int yazabase_column_count(const yazabase_stmt_t *stmt);
+YAZA_API const char *yazabase_column_name(const yazabase_stmt_t *stmt, int col_idx);
+YAZA_API int64_t yazabase_column_int64(const yazabase_stmt_t *stmt, int col_idx);
+YAZA_API double yazabase_column_double(const yazabase_stmt_t *stmt, int col_idx);
+YAZA_API const char *yazabase_column_text(const yazabase_stmt_t *stmt, int col_idx);
+YAZA_API int yazabase_column_is_null(const yazabase_stmt_t *stmt, int col_idx);
+YAZA_API int64_t yazabase_stmt_affected_rows(const yazabase_stmt_t *stmt);
+YAZA_API int yazabase_finalize(yazabase_stmt_t *stmt);
 
 /* Result Inspection */
 YAZA_API int yazabase_result_row_count(const yazabase_result_t *res);

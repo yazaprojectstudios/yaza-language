@@ -1,0 +1,474 @@
+# Real HTTP/2 (RFC 9113) Framing, HPACK Static+Literal Codec & Stream Helpers.
+# Works over any std/net TCP or TLS socket handle.
+use "std/net"
+use "std/time"
+
+shape H2Frame:
+    frame_type: Number
+    flags: Number
+    stream_id: Number
+    payload: Bytes
+
+shape H2Header:
+    name: Text
+    value: Text
+
+shape H2StreamResponse:
+    stream_id: Number
+    status_code: Number
+    headers: List[H2Header]
+    body: Bytes
+    trailers: List[H2Header]
+
+shape H2ServerRequest:
+    stream_id: Number
+    method: Text
+    scheme: Text
+    path: Text
+    authority: Text
+    headers: List[H2Header]
+    body: Bytes
+
+fn h2_preface() -> Bytes:
+    return bytes_from_text("PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n")
+
+fn h2_read_exact(conn: Number, count: Number, timeout_ms: Number) -> Result[Bytes, Text]:
+    if count <= 0:
+        return ok(bytes_empty())
+    let chunks: List[Bytes] = List[Bytes]()
+    var got: Number = 0
+    let deadline: Number = monotonic_ms() + timeout_ms
+    while got < count:
+        let rem: Number = deadline - monotonic_ms()
+        if rem <= 0:
+            return err("http2: read timed out")
+        let part: Bytes = tcp_read(conn, count - got, rem)?
+        if bytes_length(part) == 0:
+            return err("http2: unexpected EOF")
+        list_push(chunks, part)
+        set got = got + bytes_length(part)
+    return bytes_join(chunks)
+
+fn h2_write_all(conn: Number, data: Bytes, timeout_ms: Number) -> Result[Boolean, Text]:
+    let total: Number = bytes_length(data)
+    var sent: Number = 0
+    let deadline: Number = monotonic_ms() + timeout_ms
+    while sent < total:
+        let rem: Number = deadline - monotonic_ms()
+        if rem <= 0:
+            return err("http2: write timed out")
+        let n: Number = tcp_write(conn, bytes_slice(data, sent, total - sent), rem)?
+        if n <= 0:
+            return err("http2: socket closed on write")
+        set sent = sent + n
+    return ok(true)
+
+fn h2_encode_frame(frame_type: Number, flags: Number, stream_id: Number, payload: Bytes) -> Result[Bytes, Text]:
+    let plen: Number = bytes_length(payload)
+    if plen > 16777215:
+        return err("http2: frame payload exceeds 24-bit max")
+    let sid: Number = stream_id % 2147483648
+    let hdr: Bytes = bytes_try_new_zeroed(9)?
+    let _0: Boolean = bytes_try_set(hdr, 0, (plen / 65536) % 256)
+    let _1: Boolean = bytes_try_set(hdr, 1, (plen / 256) % 256)
+    let _2: Boolean = bytes_try_set(hdr, 2, plen % 256)
+    let _3: Boolean = bytes_try_set(hdr, 3, frame_type % 256)
+    let _4: Boolean = bytes_try_set(hdr, 4, flags % 256)
+    let _5: Boolean = bytes_try_set(hdr, 5, (sid / 16777216) % 128)
+    let _6: Boolean = bytes_try_set(hdr, 6, (sid / 65536) % 256)
+    let _7: Boolean = bytes_try_set(hdr, 7, (sid / 256) % 256)
+    let _8: Boolean = bytes_try_set(hdr, 8, sid % 256)
+    if plen == 0:
+        return ok(hdr)
+    return ok(bytes_concat(hdr, payload))
+
+fn h2_write_frame(conn: Number, frame_type: Number, flags: Number, stream_id: Number, payload: Bytes, timeout_ms: Number) -> Result[Boolean, Text]:
+    let wire: Bytes = h2_encode_frame(frame_type, flags, stream_id, payload)?
+    return h2_write_all(conn, wire, timeout_ms)
+
+fn h2_read_frame(conn: Number, timeout_ms: Number) -> Result[H2Frame, Text]:
+    let hdr: Bytes = h2_read_exact(conn, 9, timeout_ms)?
+    let plen: Number = bytes_get(hdr, 0) * 65536 + bytes_get(hdr, 1) * 256 + bytes_get(hdr, 2)
+    let ftype: Number = bytes_get(hdr, 3)
+    let flags: Number = bytes_get(hdr, 4)
+    let sid: Number = (bytes_get(hdr, 5) % 128) * 16777216 + bytes_get(hdr, 6) * 65536 + bytes_get(hdr, 7) * 256 + bytes_get(hdr, 8)
+    if plen > 16777216:
+        return err("http2: incoming frame exceeds 16 MiB bound")
+    var payload: Bytes = bytes_empty()
+    if plen > 0:
+        set payload = h2_read_exact(conn, plen, timeout_ms)?
+    return ok(H2Frame(ftype, flags, sid, payload))
+
+# ---- RFC 7541 HPACK Static-Table + Literal Without Indexing ----
+
+fn h2_hpack_static_pair(idx: Number) -> Option[H2Header]:
+    if idx == 1: return some(H2Header(":authority", ""))
+    if idx == 2: return some(H2Header(":method", "GET"))
+    if idx == 3: return some(H2Header(":method", "POST"))
+    if idx == 4: return some(H2Header(":path", "/"))
+    if idx == 5: return some(H2Header(":path", "/index.html"))
+    if idx == 6: return some(H2Header(":scheme", "http"))
+    if idx == 7: return some(H2Header(":scheme", "https"))
+    if idx == 8: return some(H2Header(":status", "200"))
+    if idx == 9: return some(H2Header(":status", "204"))
+    if idx == 12: return some(H2Header(":status", "400"))
+    if idx == 13: return some(H2Header(":status", "404"))
+    if idx == 14: return some(H2Header(":status", "500"))
+    if idx == 31: return some(H2Header("content-type", ""))
+    if idx == 57: return some(H2Header("te", ""))
+    return none
+
+fn h2_hpack_write_int(out: List[Number], val: Number, prefix_bits: Number, high_mask: Number) -> Unit:
+    var max_p: Number = 1
+    var p: Number = 0
+    while p < prefix_bits:
+        set max_p = max_p * 2
+        set p = p + 1
+    set max_p = max_p - 1
+    if val < max_p:
+        list_push(out, high_mask + val)
+        return
+    list_push(out, high_mask + max_p)
+    var rem: Number = val - max_p
+    while rem >= 128:
+        list_push(out, (rem % 128) + 128)
+        set rem = rem / 128
+    list_push(out, rem)
+    return
+
+fn h2_hpack_read_int(buf: Bytes, pos_in: Number, prefix_bits: Number) -> Result[List[Number], Text]:
+    let n: Number = bytes_length(buf)
+    if pos_in >= n:
+        return err("hpack: integer underflow")
+    var mask: Number = 1
+    var p: Number = 0
+    while p < prefix_bits:
+        set mask = mask * 2
+        set p = p + 1
+    set mask = mask - 1
+    var val: Number = bytes_get(buf, pos_in) % (mask + 1)
+    var pos: Number = pos_in + 1
+    if val < mask:
+        return ok([val, pos])
+    var mult: Number = 1
+    var guard: Number = 0
+    while guard < 8:
+        if pos >= n:
+            return err("hpack: truncated varint")
+        let b: Number = bytes_get(buf, pos)
+        set pos = pos + 1
+        set val = val + (b % 128) * mult
+        if b < 128:
+            return ok([val, pos])
+        set mult = mult * 128
+        set guard = guard + 1
+    return err("hpack: integer overflow")
+
+fn h2_hpack_write_str(out: List[Number], s: Text) -> Unit:
+    let b: Bytes = bytes_from_text(s)
+    let n: Number = bytes_length(b)
+    h2_hpack_write_int(out, n, 7, 0)
+    var i: Number = 0
+    while i < n:
+        list_push(out, bytes_get(b, i))
+        set i = i + 1
+    return
+
+fn h2_hpack_read_str(buf: Bytes, pos_in: Number) -> Result[TextList, Text]:
+    if pos_in >= bytes_length(buf):
+        return err("hpack: string underflow")
+    let b0: Number = bytes_get(buf, pos_in)
+    if b0 >= 128:
+        return err("hpack: Huffman-encoded strings not enabled on lite static codec")
+    let lp: List[Number] = h2_hpack_read_int(buf, pos_in, 7)?
+    let slen: Number = list_get(lp, 0)
+    let start: Number = list_get(lp, 1)
+    if start + slen > bytes_length(buf):
+        return err("hpack: truncated string")
+    let txt: Text = bytes_try_to_text(bytes_slice(buf, start, slen))?
+    let res: TextList = text_list()
+    list_push(res, txt)
+    list_push(res, number_text(start + slen))
+    return ok(res)
+
+fn h2_hpack_encode(headers: List[H2Header]) -> Result[Bytes, Text]:
+    let out: List[Number] = List[Number]()
+    var i: Number = 0
+    while i < list_count(headers):
+        let h: H2Header = list_get(headers, i)
+        if h.name == ":method" and h.value == "GET":
+            list_push(out, 130)
+        elif h.name == ":method" and h.value == "POST":
+            list_push(out, 131)
+        elif h.name == ":path" and h.value == "/":
+            list_push(out, 132)
+        elif h.name == ":scheme" and h.value == "http":
+            list_push(out, 134)
+        elif h.name == ":scheme" and h.value == "https":
+            list_push(out, 135)
+        elif h.name == ":status" and h.value == "200":
+            list_push(out, 136)
+        elif h.name == ":status" and h.value == "204":
+            list_push(out, 137)
+        elif h.name == ":status" and h.value == "400":
+            list_push(out, 140)
+        elif h.name == ":status" and h.value == "404":
+            list_push(out, 141)
+        elif h.name == ":status" and h.value == "500":
+            list_push(out, 142)
+        else:
+            list_push(out, 0)
+            h2_hpack_write_str(out, h.name)
+            h2_hpack_write_str(out, h.value)
+        set i = i + 1
+    let buf: Bytes = bytes_try_new_zeroed(list_count(out))?
+    var j: Number = 0
+    while j < list_count(out):
+        let _w: Boolean = bytes_try_set(buf, j, list_get(out, j) % 256)
+        set j = j + 1
+    return ok(buf)
+
+fn h2_hpack_decode(block: Bytes) -> Result[List[H2Header], Text]:
+    let out: List[H2Header] = List[H2Header]()
+    let n: Number = bytes_length(block)
+    var pos: Number = 0
+    while pos < n:
+        let b: Number = bytes_get(block, pos)
+        if b >= 128:
+            let ip: List[Number] = h2_hpack_read_int(block, pos, 7)?
+            let idx: Number = list_get(ip, 0)
+            set pos = list_get(ip, 1)
+            let st_opt: Option[H2Header] = h2_hpack_static_pair(idx)
+            if not option_is_some(st_opt):
+                return err("hpack: unsupported static index " + number_text(idx))
+            list_push(out, option_unwrap(st_opt))
+        elif b >= 64:
+            let ip: List[Number] = h2_hpack_read_int(block, pos, 6)?
+            let idx: Number = list_get(ip, 0)
+            set pos = list_get(ip, 1)
+            var nm: Text = ""
+            if idx == 0:
+                let ns: TextList = h2_hpack_read_str(block, pos)?
+                set nm = list_get(ns, 0)
+                set pos = number_parse(list_get(ns, 1))
+            else:
+                let st_opt: Option[H2Header] = h2_hpack_static_pair(idx)
+                if option_is_some(st_opt):
+                    set nm = option_unwrap(st_opt).name
+            let vs: TextList = h2_hpack_read_str(block, pos)?
+            set pos = number_parse(list_get(vs, 1))
+            list_push(out, H2Header(nm, list_get(vs, 0)))
+        elif b >= 32 and b < 64:
+            let ip: List[Number] = h2_hpack_read_int(block, pos, 5)?
+            set pos = list_get(ip, 1)
+        else:
+            let ip: List[Number] = h2_hpack_read_int(block, pos, 4)?
+            let idx: Number = list_get(ip, 0)
+            set pos = list_get(ip, 1)
+            var nm: Text = ""
+            if idx == 0:
+                let ns: TextList = h2_hpack_read_str(block, pos)?
+                set nm = list_get(ns, 0)
+                set pos = number_parse(list_get(ns, 1))
+            else:
+                let st_opt: Option[H2Header] = h2_hpack_static_pair(idx)
+                if option_is_some(st_opt):
+                    set nm = option_unwrap(st_opt).name
+            let vs: TextList = h2_hpack_read_str(block, pos)?
+            set pos = number_parse(list_get(vs, 1))
+            list_push(out, H2Header(nm, list_get(vs, 0)))
+    return ok(out)
+
+fn h2_header_get(headers: List[H2Header], name: Text, fallback: Text) -> Text:
+    var i: Number = 0
+    while i < list_count(headers):
+        let h: H2Header = list_get(headers, i)
+        if h.name == name:
+            return h.value
+        set i = i + 1
+    return fallback
+
+fn h2_client_handshake(conn: Number, timeout_ms: Number) -> Result[Boolean, Text]:
+    let _p: Boolean = h2_write_all(conn, h2_preface(), timeout_ms)?
+    let _s: Boolean = h2_write_frame(conn, 4, 0, 0, bytes_empty(), timeout_ms)?
+    let deadline: Number = monotonic_ms() + timeout_ms
+    var got_settings: Boolean = false
+    var got_ack: Boolean = false
+    while not got_settings or not got_ack:
+        let rem: Number = deadline - monotonic_ms()
+        if rem <= 0:
+            return err("http2: client handshake timed out")
+        let f: H2Frame = h2_read_frame(conn, rem)?
+        if f.frame_type == 4:
+            if (f.flags % 2) == 1:
+                set got_ack = true
+            else:
+                set got_settings = true
+                let _a: Boolean = h2_write_frame(conn, 4, 1, 0, bytes_empty(), rem)?
+        elif f.frame_type == 6 and (f.flags % 2) == 0:
+            let _pa: Boolean = h2_write_frame(conn, 6, 1, 0, f.payload, rem)?
+    return ok(true)
+
+fn h2_server_handshake(conn: Number, timeout_ms: Number) -> Result[Boolean, Text]:
+    let pref: Bytes = h2_read_exact(conn, 24, timeout_ms)?
+    if not bytes_equal(pref, h2_preface()):
+        return err("http2: invalid client connection preface")
+    let _s: Boolean = h2_write_frame(conn, 4, 0, 0, bytes_empty(), timeout_ms)?
+    let deadline: Number = monotonic_ms() + timeout_ms
+    var got_settings: Boolean = false
+    var got_ack: Boolean = false
+    while not got_settings or not got_ack:
+        let rem: Number = deadline - monotonic_ms()
+        if rem <= 0:
+            return err("http2: server handshake timed out")
+        let f: H2Frame = h2_read_frame(conn, rem)?
+        if f.frame_type == 4:
+            if (f.flags % 2) == 1:
+                set got_ack = true
+            else:
+                set got_settings = true
+                let _a: Boolean = h2_write_frame(conn, 4, 1, 0, bytes_empty(), rem)?
+    return ok(true)
+
+fn h2_send_ping(conn: Number, opaque8: Bytes, timeout_ms: Number) -> Result[Boolean, Text]:
+    if bytes_length(opaque8) != 8:
+        return err("http2: PING payload must be 8 bytes")
+    return h2_write_frame(conn, 6, 0, 0, opaque8, timeout_ms)
+
+fn h2_send_window_update(conn: Number, stream_id: Number, inc: Number, timeout_ms: Number) -> Result[Boolean, Text]:
+    let p: Bytes = bytes_try_new_zeroed(4)?
+    let _0: Boolean = bytes_try_set(p, 0, (inc / 16777216) % 128)
+    let _1: Boolean = bytes_try_set(p, 1, (inc / 65536) % 256)
+    let _2: Boolean = bytes_try_set(p, 2, (inc / 256) % 256)
+    let _3: Boolean = bytes_try_set(p, 3, inc % 256)
+    return h2_write_frame(conn, 8, 0, stream_id, p, timeout_ms)
+
+fn h2_send_stream_request(conn: Number, stream_id: Number, headers: List[H2Header], body: Bytes, timeout_ms: Number) -> Result[Boolean, Text]:
+    let hblock: Bytes = h2_hpack_encode(headers)?
+    var hflags: Number = 4
+    if bytes_length(body) == 0:
+        set hflags = 5
+    let _wh: Boolean = h2_write_frame(conn, 1, hflags, stream_id, hblock, timeout_ms)?
+    if bytes_length(body) > 0:
+        let _wd: Boolean = h2_write_frame(conn, 0, 1, stream_id, body, timeout_ms)?
+    return ok(true)
+
+fn h2_recv_stream_response(conn: Number, stream_id: Number, timeout_ms: Number) -> Result[H2StreamResponse, Text]:
+    let headers: List[H2Header] = List[H2Header]()
+    let trailers: List[H2Header] = List[H2Header]()
+    let chunks: List[Bytes] = List[Bytes]()
+    var got_headers: Boolean = false
+    var status_code: Number = 0
+    let deadline: Number = monotonic_ms() + timeout_ms
+    while true:
+        let rem: Number = deadline - monotonic_ms()
+        if rem <= 0:
+            return err("http2: response timed out")
+        let f: H2Frame = h2_read_frame(conn, rem)?
+        if f.frame_type == 4 and (f.flags % 2) == 0:
+            let _a: Boolean = h2_write_frame(conn, 4, 1, 0, bytes_empty(), rem)?
+        elif f.frame_type == 6 and (f.flags % 2) == 0:
+            let _pa: Boolean = h2_write_frame(conn, 6, 1, 0, f.payload, rem)?
+        elif f.frame_type == 3 and f.stream_id == stream_id:
+            return err("http2: stream reset by peer")
+        elif f.stream_id == stream_id:
+            if f.frame_type == 1:
+                let decoded: List[H2Header] = h2_hpack_decode(f.payload)?
+                if not got_headers:
+                    set got_headers = true
+                    var hi: Number = 0
+                    while hi < list_count(decoded):
+                        list_push(headers, list_get(decoded, hi))
+                        set hi = hi + 1
+                    let st_txt: Text = h2_header_get(headers, ":status", "0")
+                    let st_r: Result[Number, Text] = number_try_parse(st_txt)
+                    if result_is_ok(st_r):
+                        set status_code = result_unwrap(st_r)
+                else:
+                    var ti: Number = 0
+                    while ti < list_count(decoded):
+                        list_push(trailers, list_get(decoded, ti))
+                        set ti = ti + 1
+                if (f.flags % 2) == 1:
+                    break
+            elif f.frame_type == 0:
+                if bytes_length(f.payload) > 0:
+                    list_push(chunks, f.payload)
+                if (f.flags % 2) == 1:
+                    break
+    var body: Bytes = bytes_empty()
+    if list_count(chunks) > 0:
+        set body = bytes_join(chunks)?
+    return ok(H2StreamResponse(stream_id, status_code, headers, body, trailers))
+
+fn h2_client_request(conn: Number, stream_id: Number, headers: List[H2Header], body: Bytes, timeout_ms: Number) -> Result[H2StreamResponse, Text]:
+    let _s: Boolean = h2_send_stream_request(conn, stream_id, headers, body, timeout_ms)?
+    return h2_recv_stream_response(conn, stream_id, timeout_ms)
+
+fn h2_server_read_request(conn: Number, timeout_ms: Number) -> Result[H2ServerRequest, Text]:
+    let headers: List[H2Header] = List[H2Header]()
+    let chunks: List[Bytes] = List[Bytes]()
+    var active_stream: Number = -1
+    var req_done: Boolean = false
+    let deadline: Number = monotonic_ms() + timeout_ms
+    while not req_done:
+        let rem: Number = deadline - monotonic_ms()
+        if rem <= 0:
+            return err("http2: server read request timed out")
+        let f: H2Frame = h2_read_frame(conn, rem)?
+        if f.frame_type == 4 and (f.flags % 2) == 0:
+            let _a: Boolean = h2_write_frame(conn, 4, 1, 0, bytes_empty(), rem)?
+        elif f.frame_type == 6 and (f.flags % 2) == 0:
+            let _pa: Boolean = h2_write_frame(conn, 6, 1, 0, f.payload, rem)?
+        elif f.frame_type == 7:
+            return err("http2: GOAWAY received")
+        elif f.frame_type == 1:
+            set active_stream = f.stream_id
+            let decoded: List[H2Header] = h2_hpack_decode(f.payload)?
+            var i: Number = 0
+            while i < list_count(decoded):
+                list_push(headers, list_get(decoded, i))
+                set i = i + 1
+            if (f.flags % 2) == 1:
+                set req_done = true
+        elif f.frame_type == 0 and f.stream_id == active_stream:
+            if bytes_length(f.payload) > 0:
+                list_push(chunks, f.payload)
+            if (f.flags % 2) == 1:
+                set req_done = true
+    var body: Bytes = bytes_empty()
+    if list_count(chunks) > 0:
+        set body = bytes_join(chunks)?
+    return ok(H2ServerRequest(
+        active_stream,
+        h2_header_get(headers, ":method", "GET"),
+        h2_header_get(headers, ":scheme", "http"),
+        h2_header_get(headers, ":path", "/"),
+        h2_header_get(headers, ":authority", ""),
+        headers,
+        body
+    ))
+
+fn h2_server_send_response(conn: Number, stream_id: Number, status_code: Number, headers: List[H2Header], body: Bytes, trailers: List[H2Header], timeout_ms: Number) -> Result[Boolean, Text]:
+    let resp_hdrs: List[H2Header] = List[H2Header]()
+    list_push(resp_hdrs, H2Header(":status", number_text(status_code)))
+    var i: Number = 0
+    while i < list_count(headers):
+        list_push(resp_hdrs, list_get(headers, i))
+        set i = i + 1
+    let hblock: Bytes = h2_hpack_encode(resp_hdrs)?
+    let has_body: Boolean = bytes_length(body) > 0
+    let has_trailers: Boolean = list_count(trailers) > 0
+    var hflags: Number = 4
+    if not has_body and not has_trailers:
+        set hflags = 5
+    let _wh: Boolean = h2_write_frame(conn, 1, hflags, stream_id, hblock, timeout_ms)?
+    if has_body:
+        var dflags: Number = 0
+        if not has_trailers:
+            set dflags = 1
+        let _wd: Boolean = h2_write_frame(conn, 0, dflags, stream_id, body, timeout_ms)?
+    if has_trailers:
+        let tblock: Bytes = h2_hpack_encode(trailers)?
+        let _wt: Boolean = h2_write_frame(conn, 1, 5, stream_id, tblock, timeout_ms)?
+    return ok(true)

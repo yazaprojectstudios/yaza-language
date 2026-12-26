@@ -1,0 +1,143 @@
+# Live OpenTelemetry W3C Trace Context & OTLP/HTTP JSON Exporter.
+use "std/crypto/hash"
+use "std/json"
+use "std/net"
+use "std/time"
+
+shape TraceContext:
+    trace_id: Text
+    span_id: Text
+    trace_flags: Number
+    valid: Boolean
+
+shape OtelAttr:
+    key: Text
+    value: Text
+
+shape OtelSpan:
+    trace_id: Text
+    span_id: Text
+    parent_span_id: Text
+    name: Text
+    kind: Number
+    start_ns: Number
+    end_ns: Number
+    status_code: Number
+    status_message: Text
+    attrs: List[OtelAttr]
+
+fn otel_is_lower_hex(s: Text) -> Boolean:
+    let n: Number = text_length(s)
+    var i: Number = 0
+    while i < n:
+        let b: Number = text_byte(s, i)
+        if not ((b >= 48 and b <= 57) or (b >= 97 and b <= 102)):
+            return false
+        set i = i + 1
+    return true
+
+fn otel_is_all_zero(s: Text) -> Boolean:
+    let n: Number = text_length(s)
+    var i: Number = 0
+    while i < n:
+        if text_byte(s, i) != 48:
+            return false
+        set i = i + 1
+    return true
+
+fn otel_new_trace_id() -> Text:
+    return crypto_bytes_to_hex(secure_random_bytes(16))
+
+fn otel_new_span_id() -> Text:
+    return crypto_bytes_to_hex(secure_random_bytes(8))
+
+fn otel_format_traceparent(ctx: TraceContext) -> Text:
+    var flags_hex: Text = "00"
+    if ctx.trace_flags == 1:
+        set flags_hex = "01"
+    return "00-" + ctx.trace_id + "-" + ctx.span_id + "-" + flags_hex
+
+fn otel_parse_traceparent(header: Text) -> TraceContext:
+    let trimmed: Text = text_trim(header)
+    let parts: TextList = text_split(trimmed, "-")
+    if list_count(parts) != 4:
+        return TraceContext("", "", 0, false)
+    let ver: Text = list_get(parts, 0)
+    let tid: Text = list_get(parts, 1)
+    let sid: Text = list_get(parts, 2)
+    let flg: Text = list_get(parts, 3)
+    if ver != "00" or text_length(tid) != 32 or text_length(sid) != 16 or text_length(flg) != 2:
+        return TraceContext("", "", 0, false)
+    if not otel_is_lower_hex(tid) or not otel_is_lower_hex(sid) or not otel_is_lower_hex(flg):
+        return TraceContext("", "", 0, false)
+    if otel_is_all_zero(tid) or otel_is_all_zero(sid):
+        return TraceContext("", "", 0, false)
+    var flags: Number = 0
+    if flg == "01": set flags = 1
+    return TraceContext(tid, sid, flags, true)
+
+fn otel_span_start(name: Text, kind: Number) -> OtelSpan:
+    return OtelSpan(otel_new_trace_id(), otel_new_span_id(), "", name, kind, time_now_monotonic_ns(), 0, 0, "", List[OtelAttr]())
+
+fn otel_span_start_child(parent: TraceContext, name: Text, kind: Number) -> OtelSpan:
+    var tid: Text = parent.trace_id
+    var pid: Text = parent.span_id
+    if not parent.valid:
+        set tid = otel_new_trace_id()
+        set pid = ""
+    return OtelSpan(tid, otel_new_span_id(), pid, name, kind, time_now_monotonic_ns(), 0, 0, "", List[OtelAttr]())
+
+fn otel_span_attr(span: OtelSpan, key: Text, value: Text) -> OtelSpan:
+    list_push(span.attrs, OtelAttr(key, value))
+    return span
+
+fn otel_span_end(span: OtelSpan, status_code: Number, status_message: Text) -> OtelSpan:
+    return OtelSpan(span.trace_id, span.span_id, span.parent_span_id, span.name, span.kind, span.start_ns, time_now_monotonic_ns(), status_code, status_message, span.attrs)
+
+fn otel_span_json(span: OtelSpan) -> Text:
+    let attr_jsons: TextList = text_list()
+    var i: Number = 0
+    while i < list_count(span.attrs):
+        let a: OtelAttr = list_get(span.attrs, i)
+        list_push(attr_jsons, "{\"key\":\"" + json_escape_text(a.key) + "\",\"value\":{\"stringValue\":\"" + json_escape_text(a.value) + "\"}}")
+        set i = i + 1
+    var s: Text = "{\"traceId\":\"" + span.trace_id + "\",\"spanId\":\"" + span.span_id + "\""
+    if span.parent_span_id != "":
+        set s = s + ",\"parentSpanId\":\"" + span.parent_span_id + "\""
+    set s = s + ",\"name\":\"" + json_escape_text(span.name) + "\""
+    set s = s + ",\"kind\":" + number_text(span.kind)
+    set s = s + ",\"startTimeUnixNano\":\"" + number_text(span.start_ns) + "\""
+    set s = s + ",\"endTimeUnixNano\":\"" + number_text(span.end_ns) + "\""
+    set s = s + ",\"attributes\":[" + text_join(attr_jsons, ",") + "]"
+    set s = s + ",\"status\":{\"code\":" + number_text(span.status_code)
+    if span.status_message != "":
+        set s = s + ",\"message\":\"" + json_escape_text(span.status_message) + "\""
+    set s = s + "}}"
+    return s
+
+fn otel_encode_otlp_json(service_name: Text, spans: List[OtelSpan]) -> Text:
+    let s_jsons: TextList = text_list()
+    var i: Number = 0
+    while i < list_count(spans):
+        list_push(s_jsons, otel_span_json(list_get(spans, i)))
+        set i = i + 1
+    return "{\"resourceSpans\":[{\"resource\":{\"attributes\":[{\"key\":\"service.name\",\"value\":{\"stringValue\":\"" + json_escape_text(service_name) + "\"}}]},\"scopeSpans\":[{\"scope\":{\"name\":\"yaza-otel\",\"version\":\"1.6.2\"},\"spans\":[" + text_join(s_jsons, ",") + "]}]}]}"
+
+fn otel_export_otlp_http(host: Text, port: Number, path: Text, service_name: Text, spans: List[OtelSpan], timeout_ms: Number) -> Result[Number, Text]:
+    let body_text: Text = otel_encode_otlp_json(service_name, spans)
+    let body_bytes: Bytes = bytes_from_text(body_text)
+    let conn: Number = tcp_connect(host, port, timeout_ms)?
+    let req_head: Text = "POST " + path + " HTTP/1.1\r\nHost: " + host + ":" + number_text(port) + "\r\nContent-Type: application/json\r\nContent-Length: " + number_text(bytes_length(body_bytes)) + "\r\nConnection: close\r\n\r\n"
+    let wr_res: Result[Number, Text] = tcp_write(conn, bytes_concat(bytes_from_text(req_head), body_bytes), timeout_ms)
+    if not result_is_ok(wr_res):
+        let _cl: Result[Boolean, Text] = tcp_close(conn)
+        return err(result_unwrap_error(wr_res))
+    let rd_res: Result[Bytes, Text] = tcp_read(conn, 4096, timeout_ms)
+    let _cl2: Result[Boolean, Text] = tcp_close(conn)
+    if not result_is_ok(rd_res):
+        return err(result_unwrap_error(rd_res))
+    let resp_txt: Text = bytes_try_to_text(result_unwrap(rd_res))?
+    let sp: Number = text_find(resp_txt, " ")
+    if sp < 0 or sp + 4 > text_length(resp_txt):
+        return err("otel: invalid OTLP HTTP response status line")
+    return number_try_parse(text_trim(text_slice(resp_txt, sp + 1, 3)))

@@ -1,4 +1,4 @@
-# Checksum primitives (IEEE 802.3 CRC-32 & Castagnoli CRC-32C) and compression ratio estimators for YAZA.
+# Checksum primitives (IEEE 802.3 CRC-32 & Castagnoli CRC-32C) and compression codecs (RLE, LZ77, LZ4) for YAZA.
 
 shape CompressionResult:
     compressed_bytes: Number
@@ -19,40 +19,20 @@ fn compress_gzip_estimate(original_bytes: Number) -> CompressionResult:
     return CompressionResult(estimated, "gzip")
 
 fn crc32_norm_u32(v: Number) -> Number:
-    var x: Number = v % 4294967296
-    if x < 0:
-        set x = x + 4294967296
-    return x
+    return bit_and(v, 4294967295)
 
 fn crc32_xor_u32(a: Number, b: Number) -> Number:
-    var x: Number = crc32_norm_u32(a)
-    var y: Number = crc32_norm_u32(b)
-    var res: Number = 0
-    var weight: Number = 1
-    var bit: Number = 0
-    while bit < 32:
-        let bx: Number = x % 2
-        let by: Number = y % 2
-        if bx != by:
-            set res = res + weight
-        set x = x / 2
-        set y = y / 2
-        set weight = weight * 2
-        set bit = bit + 1
-    return res
+    return bit_and(bit_xor(a, b), 4294967295)
 
 fn crc32_step_raw(state: Number, byte_value: Number) -> Number:
-    var b: Number = byte_value % 256
-    if b < 0:
-        set b = b + 256
     # Reflected IEEE 802.3 polynomial 0xEDB88320 == 3988292384
-    var c: Number = crc32_xor_u32(state, b)
+    var c: Number = bit_and(bit_xor(state, bit_and(byte_value, 255)), 4294967295)
     var bit: Number = 0
     while bit < 8:
-        let lsb: Number = c % 2
-        set c = c / 2
+        let lsb: Number = bit_and(c, 1)
+        set c = bit_shr(c, 1)
         if lsb == 1:
-            set c = crc32_xor_u32(c, 3988292384)
+            set c = bit_xor(c, 3988292384)
         set bit = bit + 1
     return c
 
@@ -64,15 +44,325 @@ fn checksum_crc32_number(seed: Number, byte_value: Number) -> Number:
     return 4294967295 - next_state
 
 fn checksum_crc32_bytes(data: Bytes) -> Number:
-    # IEEE 802.3 CRC-32 over a full Bytes buffer (test vector: "123456789" -> 0xCBF43926 == 3421780262).
-    var state: Number = 4294967295
-    var i: Number = 0
-    let len: Number = bytes_length(data)
-    while i < len:
-        set state = crc32_step_raw(state, bytes_get(data, i))
-        set i = i + 1
-    return 4294967295 - state
+    # IEEE 802.3 CRC-32 slicing-by-8 over a full Bytes buffer (test vector: "123456789" -> 0xCBF43926 == 3421780262).
+    return bytes_crc32_ieee(data)
 
 fn checksum_crc32c_bytes(data: Bytes) -> Number:
     # Hardware/runtime-accelerated Castagnoli CRC-32C checksum over a Bytes buffer.
     return bytes_crc32c(data)
+
+fn crc32_bytes(data: Bytes) -> Number:
+    return checksum_crc32_bytes(data)
+
+fn adler32_bytes(data: Bytes) -> Number:
+    # RFC 1950 Adler-32 checksum over a Bytes buffer.
+    var s1: Number = 1
+    var s2: Number = 0
+    let len: Number = bytes_length(data)
+    var i: Number = 0
+    while i < len:
+        set s1 = (s1 + bytes_get(data, i)) % 65521
+        set s2 = (s2 + s1) % 65521
+        set i = i + 1
+    return s2 * 65536 + s1
+
+fn compress_bytes_from_list_v1(items: List[Number]) -> Result[Bytes, Text]:
+    let n: Number = list_count(items)
+    if n == 0:
+        return ok(bytes_empty())
+    let buf_r: Result[Bytes, Text] = bytes_try_new_zeroed(n)
+    if not result_is_ok(buf_r):
+        return err(result_unwrap_error(buf_r))
+    let buf: Bytes = result_unwrap(buf_r)
+    var i: Number = 0
+    while i < n:
+        let _w: Boolean = bytes_try_set(buf, i, list_get(items, i))
+        set i = i + 1
+    return ok(buf)
+
+fn rle_compress(data: Bytes) -> Result[Bytes, Text]:
+    # Lossless byte-level Run-Length Encoding: [count (1..255), byte].
+    let n: Number = bytes_length(data)
+    if n == 0:
+        return ok(bytes_empty())
+    let out: List[Number] = List[Number]()
+    var i: Number = 0
+    while i < n:
+        let b: Number = bytes_get(data, i)
+        var run: Number = 1
+        while i + run < n and run < 255 and bytes_get(data, i + run) == b:
+            set run = run + 1
+        list_push(out, run)
+        list_push(out, b)
+        set i = i + run
+    return compress_bytes_from_list_v1(out)
+
+fn rle_decompress(data: Bytes, max_out_bytes: Number) -> Result[Bytes, Text]:
+    if max_out_bytes < 0:
+        return err("compress: negative max_out_bytes")
+    let n: Number = bytes_length(data)
+    if n % 2 != 0:
+        return err("compress: truncated RLE stream")
+    let out: List[Number] = List[Number]()
+    var i: Number = 0
+    while i < n:
+        let count: Number = bytes_get(data, i)
+        let b: Number = bytes_get(data, i + 1)
+        if count <= 0:
+            return err("compress: invalid RLE zero run length")
+        if list_count(out) + count > max_out_bytes:
+            return err("compress: RLE output exceeds max_out_bytes")
+        var k: Number = 0
+        while k < count:
+            list_push(out, b)
+            set k = k + 1
+        set i = i + 2
+    return compress_bytes_from_list_v1(out)
+
+fn lz77_compress(data: Bytes) -> Result[Bytes, Text]:
+    # Lossless bounded LZ77 stream:
+    #   Token 0: literal -> [0, byte]
+    #   Token 1: match   -> [1, dist_hi, dist_lo (1..4095), length (4..255)]
+    # Magic header: "YZL1" (4 bytes).
+    let n: Number = bytes_length(data)
+    let out: List[Number] = List[Number]()
+    list_push(out, 89)
+    list_push(out, 90)
+    list_push(out, 76)
+    list_push(out, 49)
+    var pos: Number = 0
+    while pos < n:
+        var best_len: Number = 0
+        var best_dist: Number = 0
+        var start: Number = pos - 4095
+        if start < 0:
+            set start = 0
+        var scan_start: Number = pos - 256
+        if scan_start > start:
+            set start = scan_start
+        var cand: Number = start
+        while cand < pos:
+            var mlen: Number = 0
+            while mlen < 255 and pos + mlen < n and bytes_get(data, cand + mlen) == bytes_get(data, pos + mlen):
+                set mlen = mlen + 1
+            if mlen > best_len:
+                set best_len = mlen
+                set best_dist = pos - cand
+            set cand = cand + 1
+        if best_len >= 4:
+            list_push(out, 1)
+            list_push(out, best_dist / 256)
+            list_push(out, best_dist % 256)
+            list_push(out, best_len)
+            set pos = pos + best_len
+        else:
+            list_push(out, 0)
+            list_push(out, bytes_get(data, pos))
+            set pos = pos + 1
+    return compress_bytes_from_list_v1(out)
+
+fn lz77_decompress(data: Bytes, max_out_bytes: Number) -> Result[Bytes, Text]:
+    if max_out_bytes < 0:
+        return err("compress: negative max_out_bytes")
+    let n: Number = bytes_length(data)
+    if n < 4 or bytes_get(data, 0) != 89 or bytes_get(data, 1) != 90 or bytes_get(data, 2) != 76 or bytes_get(data, 3) != 49:
+        return err("compress: invalid LZ77 magic header")
+    let out: List[Number] = List[Number]()
+    var pos: Number = 4
+    while pos < n:
+        let tag: Number = bytes_get(data, pos)
+        set pos = pos + 1
+        if tag == 0:
+            if pos >= n:
+                return err("compress: truncated LZ77 literal")
+            if list_count(out) + 1 > max_out_bytes:
+                return err("compress: LZ77 output exceeds max_out_bytes")
+            list_push(out, bytes_get(data, pos))
+            set pos = pos + 1
+        elif tag == 1:
+            if pos + 3 > n:
+                return err("compress: truncated LZ77 match token")
+            let dist: Number = bytes_get(data, pos) * 256 + bytes_get(data, pos + 1)
+            let mlen: Number = bytes_get(data, pos + 2)
+            set pos = pos + 3
+            if dist <= 0 or dist > list_count(out) or mlen < 4:
+                return err("compress: invalid LZ77 back-reference")
+            if list_count(out) + mlen > max_out_bytes:
+                return err("compress: LZ77 output exceeds max_out_bytes")
+            var k: Number = 0
+            while k < mlen:
+                let src_idx: Number = list_count(out) - dist
+                list_push(out, list_get(out, src_idx))
+                set k = k + 1
+        else:
+            return err("compress: unknown LZ77 token tag")
+    return compress_bytes_from_list_v1(out)
+
+# ---- Standard LZ4 Raw Block Format (contiguous Bytes + Int64Buf hash table) ----
+
+fn lz4_u32_at(data: Bytes, pos: Number) -> Number:
+    return bytes_get(data, pos) + bit_shl(bytes_get(data, pos + 1), 8) + bit_shl(bytes_get(data, pos + 2), 16) + bit_shl(bytes_get(data, pos + 3), 24)
+
+fn lz4_hash4(v: Number) -> Number:
+    let h: Number = bit_and(number_wrapping_mul(v, 2654435761), 4294967295)
+    return bit_and(bit_shr(h, 20), 4095)
+
+fn lz4_compress(data: Bytes) -> Result[Bytes, Text]:
+    let n: Number = bytes_length(data)
+    let out_cap: Number = n + (n / 255) + 16
+    let out: Bytes = bytes_try_new_zeroed(out_cap)?
+    var out_pos: Number = 0
+    if n < 13:
+        var lit_len: Number = n
+        var token: Number = lit_len
+        if token > 15: set token = 15
+        let _t0: Boolean = bytes_try_set(out, out_pos, bit_shl(token, 4))
+        set out_pos = out_pos + 1
+        if lit_len >= 15:
+            var rem: Number = lit_len - 15
+            while rem >= 255:
+                let _e1: Boolean = bytes_try_set(out, out_pos, 255)
+                set out_pos = out_pos + 1
+                set rem = rem - 255
+            let _e2: Boolean = bytes_try_set(out, out_pos, rem)
+            set out_pos = out_pos + 1
+        var li: Number = 0
+        while li < n:
+            let _lb: Boolean = bytes_try_set(out, out_pos, bytes_get(data, li))
+            set out_pos = out_pos + 1
+            set li = li + 1
+        return bytes_try_slice(out, 0, out_pos)
+
+    let htab: Bytes = bytes_try_new_zeroed(4096 * 8)?
+    var hi: Number = 0
+    while hi < 4096:
+        let _z: Number = bytes_set_i64(htab, hi, -1)
+        set hi = hi + 1
+
+    let mflimit: Number = n - 12
+    let matchlimit: Number = n - 5
+    var anchor: Number = 0
+    var pos: Number = 0
+    while pos <= mflimit:
+        let v: Number = lz4_u32_at(data, pos)
+        let h: Number = lz4_hash4(v)
+        let ref: Number = bytes_get_i64(htab, h)
+        let _sh: Number = bytes_set_i64(htab, h, pos)
+        if ref >= 0 and (pos - ref) > 0 and (pos - ref) <= 65535 and lz4_u32_at(data, ref) == v:
+            let offset: Number = pos - ref
+            var mlen: Number = 4
+            while pos + mlen < matchlimit and bytes_get(data, ref + mlen) == bytes_get(data, pos + mlen):
+                set mlen = mlen + 1
+            let lit_len: Number = pos - anchor
+            let mc: Number = mlen - 4
+            var t_lit: Number = lit_len
+            if t_lit > 15: set t_lit = 15
+            var t_mc: Number = mc
+            if t_mc > 15: set t_mc = 15
+            let _tk: Boolean = bytes_try_set(out, out_pos, bit_or(bit_shl(t_lit, 4), t_mc))
+            set out_pos = out_pos + 1
+            if lit_len >= 15:
+                var rem_l: Number = lit_len - 15
+                while rem_l >= 255:
+                    let _rl: Boolean = bytes_try_set(out, out_pos, 255)
+                    set out_pos = out_pos + 1
+                    set rem_l = rem_l - 255
+                let _rl2: Boolean = bytes_try_set(out, out_pos, rem_l)
+                set out_pos = out_pos + 1
+            var k: Number = 0
+            while k < lit_len:
+                let _cp: Boolean = bytes_try_set(out, out_pos, bytes_get(data, anchor + k))
+                set out_pos = out_pos + 1
+                set k = k + 1
+            let _o0: Boolean = bytes_try_set(out, out_pos, bit_and(offset, 255))
+            let _o1: Boolean = bytes_try_set(out, out_pos + 1, bit_and(bit_shr(offset, 8), 255))
+            set out_pos = out_pos + 2
+            if mc >= 15:
+                var rem_m: Number = mc - 15
+                while rem_m >= 255:
+                    let _rm: Boolean = bytes_try_set(out, out_pos, 255)
+                    set out_pos = out_pos + 1
+                    set rem_m = rem_m - 255
+                let _rm2: Boolean = bytes_try_set(out, out_pos, rem_m)
+                set out_pos = out_pos + 1
+            set pos = pos + mlen
+            set anchor = pos
+        else:
+            set pos = pos + 1
+
+    # Emit final literals sequence (always required by LZ4 raw block format)
+    let tail_len: Number = n - anchor
+    var tt: Number = tail_len
+    if tt > 15: set tt = 15
+    let _ft: Boolean = bytes_try_set(out, out_pos, bit_shl(tt, 4))
+    set out_pos = out_pos + 1
+    if tail_len >= 15:
+        var rem_t: Number = tail_len - 15
+        while rem_t >= 255:
+            let _rt: Boolean = bytes_try_set(out, out_pos, 255)
+            set out_pos = out_pos + 1
+            set rem_t = rem_t - 255
+        let _rt2: Boolean = bytes_try_set(out, out_pos, rem_t)
+        set out_pos = out_pos + 1
+    var ti: Number = 0
+    while ti < tail_len:
+        let _tl: Boolean = bytes_try_set(out, out_pos, bytes_get(data, anchor + ti))
+        set out_pos = out_pos + 1
+        set ti = ti + 1
+    return bytes_try_slice(out, 0, out_pos)
+
+fn lz4_decompress(data: Bytes, max_out_bytes: Number) -> Result[Bytes, Text]:
+    if max_out_bytes < 0:
+        return err("compress: negative max_out_bytes")
+    let n: Number = bytes_length(data)
+    if n == 0:
+        return err("compress: empty LZ4 block")
+    let out: Bytes = bytes_try_new_zeroed(max_out_bytes)?
+    var ip: Number = 0
+    var op: Number = 0
+    while ip < n:
+        let token: Number = bytes_get(data, ip)
+        set ip = ip + 1
+        var lit_len: Number = bit_and(bit_shr(token, 4), 15)
+        if lit_len == 15:
+            var cont: Boolean = true
+            while cont:
+                if ip >= n: return err("compress: truncated LZ4 literal length")
+                let s: Number = bytes_get(data, ip)
+                set ip = ip + 1
+                set lit_len = lit_len + s
+                if lit_len > max_out_bytes: return err("compress: LZ4 literal length exceeds max_out_bytes")
+                if s != 255: set cont = false
+        if lit_len > n - ip: return err("compress: truncated LZ4 literals")
+        if lit_len > max_out_bytes - op: return err("compress: LZ4 output exceeds max_out_bytes")
+        var li: Number = 0
+        while li < lit_len:
+            let _wl: Boolean = bytes_try_set(out, op + li, bytes_get(data, ip + li))
+            set li = li + 1
+        set ip = ip + lit_len
+        set op = op + lit_len
+        if ip >= n:
+            return bytes_try_slice(out, 0, op)
+        if n - ip < 2: return err("compress: truncated LZ4 match offset")
+        let offset: Number = bytes_get(data, ip) + bit_shl(bytes_get(data, ip + 1), 8)
+        set ip = ip + 2
+        if offset == 0 or offset > op: return err("compress: invalid LZ4 match offset")
+        var mlen: Number = bit_and(token, 15)
+        if mlen == 15:
+            var mcont: Boolean = true
+            while mcont:
+                if ip >= n: return err("compress: truncated LZ4 match length")
+                let ms: Number = bytes_get(data, ip)
+                set ip = ip + 1
+                set mlen = mlen + ms
+                if mlen > max_out_bytes: return err("compress: LZ4 match length exceeds max_out_bytes")
+                if ms != 255: set mcont = false
+        set mlen = mlen + 4
+        if mlen > max_out_bytes - op: return err("compress: LZ4 match output exceeds max_out_bytes")
+        var mi: Number = 0
+        let src_base: Number = op - offset
+        while mi < mlen:
+            let _wm: Boolean = bytes_try_set(out, op + mi, bytes_get(out, src_base + mi))
+            set mi = mi + 1
+        set op = op + mlen
+    return bytes_try_slice(out, 0, op)

@@ -1,0 +1,240 @@
+# Pure-YAZA cryptographic auditability & blockchain primitives:
+# RFC 6962 domain-separated SHA-256 Merkle Tree (raw 32-byte digests internally, hex at boundaries),
+# tamper-evident hash-chained AuditChain, PoW block header verifier/miner, and HMAC-SHA256 derivation.
+use "std/crypto/hash"
+
+shape MerkleProof:
+    siblings: TextList
+    is_left: List[Number]
+
+shape MerkleTree:
+    nodes: List[Bytes]
+    level_offsets: List[Number]
+    level_sizes: List[Number]
+    leaf_count: Number
+
+shape AuditRecord:
+    index: Number
+    payload: Text
+    prev_hash: Text
+    entry_hash: Text
+
+shape AuditChain:
+    records: List[AuditRecord]
+
+fn merkle_hex_nibble(ch: Number) -> Number:
+    if ch >= 48 and ch <= 57:
+        return ch - 48
+    if ch >= 97 and ch <= 102:
+        return ch - 87
+    if ch >= 65 and ch <= 70:
+        return ch - 55
+    return -1
+
+fn merkle_hex_decode_32(hex_s: Text) -> Result[Bytes, Text]:
+    if text_length(hex_s) != 64:
+        return err("merkle: expected 64-char hex digest")
+    let out_r: Result[Bytes, Text] = bytes_try_new_zeroed(32)
+    if not result_is_ok(out_r):
+        return err(result_unwrap_error(out_r))
+    let out: Bytes = result_unwrap(out_r)
+    var i: Number = 0
+    while i < 32:
+        let hi: Number = merkle_hex_nibble(text_byte(hex_s, i * 2))
+        let lo: Number = merkle_hex_nibble(text_byte(hex_s, i * 2 + 1))
+        if hi < 0 or lo < 0:
+            return err("merkle: invalid hex digit")
+        let _w: Boolean = bytes_try_set(out, i, hi * 16 + lo)
+        set i = i + 1
+    return ok(out)
+
+fn merkle_leaf_hash_raw(data: Text) -> Bytes:
+    let raw: Bytes = bytes_from_text(data)
+    let n: Number = bytes_length(raw)
+    let buf: Bytes = result_unwrap(bytes_try_new_zeroed(1 + n))
+    let _w0: Boolean = bytes_try_set(buf, 0, 0)
+    if n > 0:
+        let _cp: Boolean = bytes_try_copy(buf, 1, raw)
+    return crypto_sha256(buf)
+
+fn merkle_pair_hash_raw(pair_buf: Bytes, left: Bytes, right: Bytes) -> Bytes:
+    let _w0: Boolean = bytes_try_set(pair_buf, 0, 1)
+    let _c0: Boolean = bytes_try_copy(pair_buf, 1, left)
+    let _c1: Boolean = bytes_try_copy(pair_buf, 33, right)
+    return crypto_sha256(pair_buf)
+
+fn merkle_leaf_hash(data: Text) -> Text:
+    return crypto_bytes_to_hex(merkle_leaf_hash_raw(data))
+
+fn merkle_pair_hash(left_hex: Text, right_hex: Text) -> Text:
+    let lr: Result[Bytes, Text] = merkle_hex_decode_32(left_hex)
+    let rr: Result[Bytes, Text] = merkle_hex_decode_32(right_hex)
+    if not result_is_ok(lr) or not result_is_ok(rr):
+        return crypto_sha256_hex("node:" + left_hex + ":" + right_hex)
+    let pair_buf: Bytes = result_unwrap(bytes_try_new_zeroed(65))
+    return crypto_bytes_to_hex(merkle_pair_hash_raw(pair_buf, result_unwrap(lr), result_unwrap(rr)))
+
+fn merkle_tree_build(leaves: TextList) -> Result[MerkleTree, Text]:
+    let n: Number = list_count(leaves)
+    if n == 0:
+        return err("merkle: cannot build tree from empty list")
+    let nodes: List[Bytes] = List[Bytes]()
+    let offsets: List[Number] = List[Number]()
+    let sizes: List[Number] = List[Number]()
+    list_push(offsets, 0)
+    list_push(sizes, n)
+    var i: Number = 0
+    while i < n:
+        list_push(nodes, merkle_leaf_hash_raw(list_get(leaves, i)))
+        set i = i + 1
+    let pair_buf_r: Result[Bytes, Text] = bytes_try_new_zeroed(65)
+    if not result_is_ok(pair_buf_r):
+        return err(result_unwrap_error(pair_buf_r))
+    let pair_buf: Bytes = result_unwrap(pair_buf_r)
+    var cur_off: Number = 0
+    var cur_n: Number = n
+    while cur_n > 1:
+        let next_off: Number = list_count(nodes)
+        var j: Number = 0
+        while j < cur_n:
+            let left: Bytes = list_get(nodes, cur_off + j)
+            var right: Bytes = left
+            if j + 1 < cur_n:
+                set right = list_get(nodes, cur_off + j + 1)
+            list_push(nodes, merkle_pair_hash_raw(pair_buf, left, right))
+            set j = j + 2
+        let next_n: Number = list_count(nodes) - next_off
+        list_push(offsets, next_off)
+        list_push(sizes, next_n)
+        set cur_off = next_off
+        set cur_n = next_n
+    return ok(MerkleTree(nodes = nodes, level_offsets = offsets, level_sizes = sizes, leaf_count = n))
+
+fn merkle_tree_root_hex(tree: MerkleTree) -> Text:
+    return crypto_bytes_to_hex(list_get(tree.nodes, list_count(tree.nodes) - 1))
+
+fn merkle_tree_proof(tree: MerkleTree, leaf_index: Number) -> Result[MerkleProof, Text]:
+    if leaf_index < 0 or leaf_index >= tree.leaf_count:
+        return err("merkle: leaf_index out of bounds")
+    let siblings: TextList = text_list()
+    let is_left: List[Number] = List[Number]()
+    var idx: Number = leaf_index
+    var lvl: Number = 0
+    let lvl_count: Number = list_count(tree.level_sizes)
+    while lvl < lvl_count - 1:
+        let off: Number = list_get(tree.level_offsets, lvl)
+        let sz: Number = list_get(tree.level_sizes, lvl)
+        if idx % 2 == 0:
+            if idx + 1 < sz:
+                list_push(siblings, crypto_bytes_to_hex(list_get(tree.nodes, off + idx + 1)))
+            else:
+                list_push(siblings, crypto_bytes_to_hex(list_get(tree.nodes, off + idx)))
+            list_push(is_left, 0)
+        else:
+            list_push(siblings, crypto_bytes_to_hex(list_get(tree.nodes, off + idx - 1)))
+            list_push(is_left, 1)
+        set idx = idx / 2
+        set lvl = lvl + 1
+    return ok(MerkleProof(siblings = siblings, is_left = is_left))
+
+fn merkle_root_hex(leaves: TextList) -> Result[Text, Text]:
+    let tree_r: Result[MerkleTree, Text] = merkle_tree_build(leaves)
+    if not result_is_ok(tree_r):
+        return err(result_unwrap_error(tree_r))
+    return ok(merkle_tree_root_hex(result_unwrap(tree_r)))
+
+fn merkle_build_proof(leaves: TextList, leaf_index: Number) -> Result[MerkleProof, Text]:
+    let n: Number = list_count(leaves)
+    if n == 0 or leaf_index < 0 or leaf_index >= n:
+        return err("merkle: leaf_index out of bounds")
+    let tree_r: Result[MerkleTree, Text] = merkle_tree_build(leaves)
+    if not result_is_ok(tree_r):
+        return err(result_unwrap_error(tree_r))
+    return merkle_tree_proof(result_unwrap(tree_r), leaf_index)
+
+fn merkle_verify_proof(leaf_data: Text, proof: MerkleProof, expected_root: Text) -> Boolean:
+    if list_count(proof.siblings) != list_count(proof.is_left):
+        return false
+    let exp_r: Result[Bytes, Text] = merkle_hex_decode_32(expected_root)
+    if not result_is_ok(exp_r):
+        return false
+    let pair_buf_r: Result[Bytes, Text] = bytes_try_new_zeroed(65)
+    if not result_is_ok(pair_buf_r):
+        return false
+    let pair_buf: Bytes = result_unwrap(pair_buf_r)
+    var cur: Bytes = merkle_leaf_hash_raw(leaf_data)
+    var i: Number = 0
+    let sib_count: Number = list_count(proof.siblings)
+    while i < sib_count:
+        let sib_r: Result[Bytes, Text] = merkle_hex_decode_32(list_get(proof.siblings, i))
+        if not result_is_ok(sib_r):
+            return false
+        let sib: Bytes = result_unwrap(sib_r)
+        if list_get(proof.is_left, i) == 1:
+            set cur = merkle_pair_hash_raw(pair_buf, sib, cur)
+        else:
+            set cur = merkle_pair_hash_raw(pair_buf, cur, sib)
+        set i = i + 1
+    return bytes_equal_constant_time(cur, result_unwrap(exp_r))
+
+# ---- Tamper-Evident Audit Chain ----
+
+fn audit_chain_new() -> AuditChain:
+    return AuditChain(records = List[AuditRecord]())
+
+fn audit_chain_hash(index: Number, prev_hash: Text, payload: Text) -> Text:
+    return crypto_sha256_hex(number_text(index) + "|" + prev_hash + "|" + payload)
+
+fn audit_chain_append(chain: AuditChain, payload: Text) -> Text:
+    let idx: Number = list_count(chain.records)
+    var prev: Text = "0000000000000000000000000000000000000000000000000000000000000000"
+    if idx > 0:
+        set prev = list_get(chain.records, idx - 1).entry_hash
+    let h: Text = audit_chain_hash(idx, prev, payload)
+    list_push(chain.records, AuditRecord(index = idx, payload = payload, prev_hash = prev, entry_hash = h))
+    return h
+
+fn audit_chain_verify(chain: AuditChain) -> Boolean:
+    var expected_prev: Text = "0000000000000000000000000000000000000000000000000000000000000000"
+    var i: Number = 0
+    while i < list_count(chain.records):
+        let rec: AuditRecord = list_get(chain.records, i)
+        if rec.index != i:
+            return false
+        if not crypto_constant_time_compare(rec.prev_hash, expected_prev):
+            return false
+        let recomputed: Text = audit_chain_hash(rec.index, rec.prev_hash, rec.payload)
+        if not crypto_constant_time_compare(rec.entry_hash, recomputed):
+            return false
+        set expected_prev = rec.entry_hash
+        set i = i + 1
+    return true
+
+# ---- Proof-of-Work Header & Deterministic Key Derivation ----
+
+fn block_hash_header(prev_hash: Text, merkle_root: Text, timestamp: Number, nonce: Number) -> Text:
+    return crypto_sha256_hex(prev_hash + "|" + merkle_root + "|" + number_text(timestamp) + "|" + number_text(nonce))
+
+fn block_meets_difficulty(hash_hex: Text, zero_nibbles: Number) -> Boolean:
+    if zero_nibbles < 0 or zero_nibbles > text_length(hash_hex):
+        return false
+    var i: Number = 0
+    while i < zero_nibbles:
+        if text_byte(hash_hex, i) != 48:
+            return false
+        set i = i + 1
+    return true
+
+fn block_mine_nonce(prev_hash: Text, merkle_root: Text, timestamp: Number, zero_nibbles: Number, max_attempts: Number) -> Result[Number, Text]:
+    if zero_nibbles < 0 or zero_nibbles > 8 or max_attempts <= 0:
+        return err("blockchain: invalid mining parameters")
+    var nonce: Number = 0
+    while nonce < max_attempts:
+        let h: Text = block_hash_header(prev_hash, merkle_root, timestamp, nonce)
+        if block_meets_difficulty(h, zero_nibbles):
+            return ok(nonce)
+        set nonce = nonce + 1
+    return err("blockchain: nonce not found within max_attempts")
+
+fn hd_derive_child_key_hex(master_key_hex: Text, child_index: Number) -> Text:
+    return crypto_hmac_sha256_hex(master_key_hex, "m/44'/yaza'/" + number_text(child_index))

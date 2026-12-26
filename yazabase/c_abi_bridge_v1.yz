@@ -1,0 +1,473 @@
+# In-process C-ABI Engine Loop for libyazabase_inproc (.a / .dylib / .so).
+# Runs on one dedicated worker thread communicating with C callers via a fixed-offset
+# int64 mailbox (zero subprocess, zero pipe, zero JSON serialization).
+use "std/ffi"
+use "std/fs"
+use "./backup_v1"
+use "./catalog_init_v1"
+use "./checkpoint_v1"
+use "./session_v1"
+use "./sql_dispatch_v1"
+use "./sql_executor_v1"
+use "./storage_v1"
+use "./wal_v1"
+
+fn ydb_inproc_write_u32_le(buf: Bytes, pos: Number, val: Number) -> Number:
+    let _b0: Boolean = bytes_try_set(buf, pos, val % 256)
+    let _b1: Boolean = bytes_try_set(buf, pos + 1, (val / 256) % 256)
+    let _b2: Boolean = bytes_try_set(buf, pos + 2, (val / 65536) % 256)
+    let _b3: Boolean = bytes_try_set(buf, pos + 3, (val / 16777216) % 256)
+    return pos + 4
+
+fn ydb_inproc_write_i64_le(buf: Bytes, pos: Number, val: Number, tmp8: Bytes) -> Number:
+    let _s: Number = bytes_set_i64(tmp8, 0, val)
+    var k: Number = 0
+    while k < 8:
+        let _b: Boolean = bytes_try_set(buf, pos + k, bytes_get(tmp8, k))
+        set k = k + 1
+    return pos + 8
+
+fn ydb_inproc_write_f64_le(buf: Bytes, pos: Number, val: Float64, tmp8: Bytes) -> Number:
+    let _s: Number = bytes_set_f64(tmp8, 0, val)
+    var k: Number = 0
+    while k < 8:
+        let _b: Boolean = bytes_try_set(buf, pos + k, bytes_get(tmp8, k))
+        set k = k + 1
+    return pos + 8
+
+fn ydb_inproc_write_text_raw(buf: Bytes, pos: Number, s: Text) -> Number:
+    let n: Number = text_length(s)
+    var i: Number = 0
+    while i < n:
+        let _b: Boolean = bytes_try_set(buf, pos + i, text_byte(s, i))
+        set i = i + 1
+    return pos + n
+
+fn ydb_inproc_text_list_has(items: TextList, target: Text) -> Boolean:
+    var i: Number = 0
+    while i < list_count(items):
+        if list_get(items, i) == target:
+            return true
+        set i = i + 1
+    return false
+
+fn ydb_inproc_set_err(set_err_sym: FfiSym, mbox_ptr: Number, msg: Text) -> Unit:
+    arena_scope 1048576:
+        let b: Bytes = bytes_from_text(msg)
+        let _r: Number = ffi_call3(set_err_sym, mbox_ptr, ffi_bytes_addr(b), bytes_length(b))
+    return
+
+fn ydb_inproc_encode_and_send_result(set_result_sym: FfiSym, mbox_ptr: Number, qr: YazaSqlQueryResultV1) -> Boolean:
+    let col_count: Number = list_count(qr.columns)
+    let row_count: Number = list_count(qr.rows)
+    var total: Number = 8
+    var ci: Number = 0
+    while ci < col_count:
+        let cname: Text = list_get(qr.columns, ci).output_name
+        set total = total + 4 + text_length(cname)
+        set ci = ci + 1
+    var ri: Number = 0
+    while ri < row_count:
+        let row: List[YazaSqlValueV1] = list_get(qr.rows, ri)
+        var cj: Number = 0
+        while cj < col_count:
+            if cj >= list_count(row):
+                set total = total + 1
+            else:
+                let v: YazaSqlValueV1 = list_get(row, cj)
+                if v.is_null:
+                    set total = total + 1
+                elif v.type_id == 1 or v.type_id == 2 or v.type_id == 3 or v.type_id == 4:
+                    set total = total + 9
+                elif v.type_id == 6:
+                    set total = total + 9
+                elif v.type_id == 16:
+                    let blen: Number = bytes_length(v.bytes_value)
+                    set total = total + 5 + blen
+                else:
+                    set total = total + 5 + text_length(v.text_value)
+            set cj = cj + 1
+        set ri = ri + 1
+    let buf_res: Result[Bytes, Text] = bytes_try_new_zeroed(total)
+    if not result_is_ok(buf_res):
+        return false
+    let buf: Bytes = result_unwrap(buf_res)
+    let tmp8_res: Result[Bytes, Text] = bytes_try_new_zeroed(8)
+    if not result_is_ok(tmp8_res):
+        return false
+    let tmp8: Bytes = result_unwrap(tmp8_res)
+    var pos: Number = 0
+    set pos = ydb_inproc_write_u32_le(buf, pos, col_count)
+    set pos = ydb_inproc_write_u32_le(buf, pos, row_count)
+    set ci = 0
+    while ci < col_count:
+        let cname: Text = list_get(qr.columns, ci).output_name
+        set pos = ydb_inproc_write_u32_le(buf, pos, text_length(cname))
+        set pos = ydb_inproc_write_text_raw(buf, pos, cname)
+        set ci = ci + 1
+    set ri = 0
+    while ri < row_count:
+        let row: List[YazaSqlValueV1] = list_get(qr.rows, ri)
+        var cj: Number = 0
+        while cj < col_count:
+            if cj >= list_count(row):
+                let _b0: Boolean = bytes_try_set(buf, pos, 0)
+                set pos = pos + 1
+            else:
+                let v: YazaSqlValueV1 = list_get(row, cj)
+                if v.is_null:
+                    let _bn: Boolean = bytes_try_set(buf, pos, 0)
+                    set pos = pos + 1
+                elif v.type_id == 1:
+                    let _bt: Boolean = bytes_try_set(buf, pos, 1)
+                    set pos = pos + 1
+                    var bv: Number = 0
+                    if v.boolean_value: set bv = 1
+                    set pos = ydb_inproc_write_i64_le(buf, pos, bv, tmp8)
+                elif v.type_id == 2 or v.type_id == 3 or v.type_id == 4:
+                    let _bt: Boolean = bytes_try_set(buf, pos, 1)
+                    set pos = pos + 1
+                    set pos = ydb_inproc_write_i64_le(buf, pos, v.integer_value, tmp8)
+                elif v.type_id == 6:
+                    let _bt: Boolean = bytes_try_set(buf, pos, 2)
+                    set pos = pos + 1
+                    set pos = ydb_inproc_write_f64_le(buf, pos, v.float_value, tmp8)
+                elif v.type_id == 16:
+                    let _bt: Boolean = bytes_try_set(buf, pos, 3)
+                    set pos = pos + 1
+                    let blen: Number = bytes_length(v.bytes_value)
+                    set pos = ydb_inproc_write_u32_le(buf, pos, blen)
+                    var bi: Number = 0
+                    while bi < blen:
+                        let _bb: Boolean = bytes_try_set(buf, pos + bi, bytes_get(v.bytes_value, bi))
+                        set bi = bi + 1
+                    set pos = pos + blen
+                else:
+                    let _bt: Boolean = bytes_try_set(buf, pos, 3)
+                    set pos = pos + 1
+                    set pos = ydb_inproc_write_u32_le(buf, pos, text_length(v.text_value))
+                    set pos = ydb_inproc_write_text_raw(buf, pos, v.text_value)
+            set cj = cj + 1
+        set ri = ri + 1
+    let _sr: Number = ffi_call3(set_result_sym, mbox_ptr, ffi_bytes_addr(buf), total)
+    return true
+
+fn ydb_inproc_read_params(mbox_ptr: Number) -> Result[List[YazaSqlValueV1], Text]:
+    let out: List[YazaSqlValueV1] = List[YazaSqlValueV1]()
+    let count: Number = ffi_read_i64(mbox_ptr, 72)
+    if count <= 0:
+        return ok(out)
+    if count > 4096:
+        return err("YDBv1 inproc parameter count exceeds 4096")
+    let types_ptr: Number = ffi_read_i64(mbox_ptr, 80)
+    let i64_ptr: Number = ffi_read_i64(mbox_ptr, 88)
+    let f64_ptr: Number = ffi_read_i64(mbox_ptr, 96)
+    let str_ptr: Number = ffi_read_i64(mbox_ptr, 104)
+    var f64_bytes: Bytes = bytes_empty()
+    if f64_ptr != 0:
+        set f64_bytes = ffi_read_bytes(f64_ptr, count * 8)
+    var i: Number = 0
+    while i < count:
+        let kind: Number = ffi_read_i64(types_ptr, i * 8)
+        if kind == 0:
+            let nv: YazaSqlValueV1 = yaza_sql_value_null_v1(9)?
+            list_push(out, nv)
+        elif kind == 1:
+            let iv: Number = ffi_read_i64(i64_ptr, i * 8)
+            let sv: YazaSqlValueV1 = yaza_sql_value_integer_v1(4, iv)?
+            list_push(out, sv)
+        elif kind == 2:
+            let fv: Float64 = bytes_get_f64(f64_bytes, i)
+            list_push(out, yaza_sql_value_double_v1(fv))
+        elif kind == 3:
+            let sp: Number = ffi_read_i64(str_ptr, i * 8)
+            var txt: Text = ""
+            if sp != 0:
+                set txt = ffi_read_cstr(sp, 1048576)
+            list_push(out, yaza_sql_value_text_v1(txt))
+        else:
+            return err("YDBv1 inproc unknown parameter type")
+        set i = i + 1
+    return ok(out)
+
+fn ydb_inproc_exec_scoped_read(sess: YazaDbSessionV1, sql: Text, mbox_ptr: Number, set_result_sym: FfiSym, set_err_sym: FfiSym) -> Number:
+    # Returns 1 if executed + serialized completely inside bounded child arena (0 bytes retained).
+    var status: Number = 0
+    arena_scope 4194304:
+        let p_res: Result[List[YazaSqlValueV1], Text] = ydb_inproc_read_params(mbox_ptr)
+        if not result_is_ok(p_res):
+            ydb_inproc_set_err(set_err_sym, mbox_ptr, result_unwrap_error(p_res))
+            ffi_write_i64(mbox_ptr, 112, 1)
+            set status = 1
+        else:
+            let exec_res: YazaDbSessionExecutionV1 = yaza_db_session_execute_with_state_v1(sess, sql, result_unwrap(p_res))
+            if not exec_res.ok:
+                if not exec_res.session.is_open:
+                    set status = 0
+                else:
+                    ydb_inproc_set_err(set_err_sym, mbox_ptr, exec_res.error_message)
+                    ffi_write_i64(mbox_ptr, 112, 1)
+                    set status = 1
+            else:
+                let stmt: YazaDbSqlStatementResultV1 = option_unwrap(exec_res.statement)
+                ffi_write_i64(mbox_ptr, 128, 0)
+                if option_is_some(stmt.query_result):
+                    let enc_ok: Boolean = ydb_inproc_encode_and_send_result(set_result_sym, mbox_ptr, option_unwrap(stmt.query_result))
+                    if not enc_ok:
+                        ydb_inproc_set_err(set_err_sym, mbox_ptr, "YDBv1 inproc result allocation failed")
+                        ffi_write_i64(mbox_ptr, 112, 5)
+                    else:
+                        ffi_write_i64(mbox_ptr, 112, 0)
+                else:
+                    ffi_write_i64(mbox_ptr, 112, 0)
+                set status = 1
+    return status
+
+fn ydb_inproc_open_or_create(dir_path: Text, db_name: Text) -> Result[YazaDbSessionV1, Text]:
+    if not is_directory(dir_path):
+        let _dc: Number = directory_create(dir_path)
+    let root: Number = root_open(dir_path)?
+    let full_path: Text = dir_path + "/" + db_name
+    if file_exists(full_path):
+        let sr: Result[YazaDbSessionV1, Text] = yaza_db_session_open_v1(root, db_name)
+        if not result_is_ok(sr):
+            let _cr: Result[Boolean, Text] = close(root)
+            return err(result_unwrap_error(sr))
+        return ok(result_unwrap(sr))
+    let boot_res: Result[YazaDbCatalogBootstrapV1, Text] = yaza_db_catalog_create_v1(root, db_name)
+    if not result_is_ok(boot_res):
+        let _cr: Result[Boolean, Text] = close(root)
+        return err(result_unwrap_error(boot_res))
+    let boot: YazaDbCatalogBootstrapV1 = result_unwrap(boot_res)
+    let _wc: Result[Boolean, Text] = yaza_db_wal_log_close_v1(boot.wal)
+    let _sc: Result[Boolean, Text] = yaza_db_storage_close_v1(boot.storage)
+    let _rc: Result[Boolean, Text] = close(root)
+    let root2: Number = root_open(dir_path)?
+    let sr2: Result[YazaDbSessionV1, Text] = yaza_db_session_open_v1(root2, db_name)
+    if not result_is_ok(sr2):
+        let _cr2: Result[Boolean, Text] = close(root2)
+        return err(result_unwrap_error(sr2))
+    return ok(result_unwrap(sr2))
+
+fn ydb_inproc_engine_loop(mbox_ptr: Number) -> Number:
+    if mbox_ptr == 0:
+        return 1
+    let wait_sym: FfiSym = FfiSym(ffi_read_i64(mbox_ptr, 0))
+    let reply_sym: FfiSym = FfiSym(ffi_read_i64(mbox_ptr, 8))
+    let set_result_sym: FfiSym = FfiSym(ffi_read_i64(mbox_ptr, 16))
+    let set_err_sym: FfiSym = FfiSym(ffi_read_i64(mbox_ptr, 24))
+
+    let sessions: List[YazaDbSessionV1] = List[YazaDbSessionV1]()
+    let sess_alive: List[Boolean] = List[Boolean]()
+    let sess_warms: List[TextList] = List[TextList]()
+    let stmt_sids: List[Number] = List[Number]()
+    let stmt_sqls: List[Text] = List[Text]()
+    let stmt_alive: List[Boolean] = List[Boolean]()
+
+    var running: Boolean = true
+    while running:
+        let _w: Number = ffi_call1(wait_sym, mbox_ptr)
+        let op: Number = ffi_read_i64(mbox_ptr, 32)
+        ffi_write_i64(mbox_ptr, 112, 0)
+        ffi_write_i64(mbox_ptr, 120, 0)
+        ffi_write_i64(mbox_ptr, 128, 0)
+
+        if op == 99:
+            var ci: Number = 0
+            while ci < list_count(sessions):
+                if list_get(sess_alive, ci):
+                    let _cl: Result[Boolean, Text] = yaza_db_session_close_v1(list_get(sessions, ci))
+                    list_set(sess_alive, ci, false)
+                set ci = ci + 1
+            set running = false
+        elif op == 1:
+            let dir_ptr: Number = ffi_read_i64(mbox_ptr, 56)
+            let name_ptr: Number = ffi_read_i64(mbox_ptr, 64)
+            let dir_path: Text = ffi_read_cstr(dir_ptr, 4096)
+            let db_name: Text = ffi_read_cstr(name_ptr, 256)
+            let open_res: Result[YazaDbSessionV1, Text] = ydb_inproc_open_or_create(dir_path, db_name)
+            if not result_is_ok(open_res):
+                ydb_inproc_set_err(set_err_sym, mbox_ptr, result_unwrap_error(open_res))
+                ffi_write_i64(mbox_ptr, 112, 1)
+            else:
+                let sid: Number = list_count(sessions)
+                list_push(sessions, result_unwrap(open_res))
+                list_push(sess_alive, true)
+                list_push(sess_warms, text_list())
+                ffi_write_i64(mbox_ptr, 120, sid)
+                ffi_write_i64(mbox_ptr, 112, 0)
+        elif op == 2:
+            let sid: Number = ffi_read_i64(mbox_ptr, 40)
+            if sid < 0 or sid >= list_count(sessions) or not list_get(sess_alive, sid):
+                ffi_write_i64(mbox_ptr, 112, 0)
+            else:
+                let cl_res: Result[Boolean, Text] = yaza_db_session_close_v1(list_get(sessions, sid))
+                list_set(sess_alive, sid, false)
+                list_set(sess_warms, sid, text_list())
+                if not result_is_ok(cl_res):
+                    ydb_inproc_set_err(set_err_sym, mbox_ptr, result_unwrap_error(cl_res))
+                    ffi_write_i64(mbox_ptr, 112, 1)
+                else:
+                    ffi_write_i64(mbox_ptr, 112, 0)
+        elif op == 4:
+            let sid: Number = ffi_read_i64(mbox_ptr, 40)
+            let sql_ptr: Number = ffi_read_i64(mbox_ptr, 56)
+            if sid < 0 or sid >= list_count(sessions) or not list_get(sess_alive, sid):
+                ydb_inproc_set_err(set_err_sym, mbox_ptr, "invalid or closed database session")
+                ffi_write_i64(mbox_ptr, 112, 6)
+            else:
+                let sql: Text = ffi_read_cstr(sql_ptr, 4194304)
+                let stid: Number = list_count(stmt_sids)
+                list_push(stmt_sids, sid)
+                list_push(stmt_sqls, sql)
+                list_push(stmt_alive, true)
+                ffi_write_i64(mbox_ptr, 120, stid)
+                ffi_write_i64(mbox_ptr, 112, 0)
+        elif op == 6:
+            let stid: Number = ffi_read_i64(mbox_ptr, 48)
+            if stid >= 0 and stid < list_count(stmt_alive):
+                list_set(stmt_alive, stid, false)
+            ffi_write_i64(mbox_ptr, 112, 0)
+        elif op == 3 or op == 5:
+            var sid: Number = ffi_read_i64(mbox_ptr, 40)
+            var sql: Text = ""
+            var valid: Boolean = true
+            if op == 3:
+                let sql_ptr: Number = ffi_read_i64(mbox_ptr, 56)
+                set sql = ffi_read_cstr(sql_ptr, 4194304)
+            else:
+                let stid: Number = ffi_read_i64(mbox_ptr, 48)
+                if stid < 0 or stid >= list_count(stmt_alive) or not list_get(stmt_alive, stid):
+                    ydb_inproc_set_err(set_err_sym, mbox_ptr, "invalid or finalized statement")
+                    ffi_write_i64(mbox_ptr, 112, 6)
+                    set valid = false
+                else:
+                    set sid = list_get(stmt_sids, stid)
+                    set sql = list_get(stmt_sqls, stid)
+            if valid:
+                if sid < 0 or sid >= list_count(sessions) or not list_get(sess_alive, sid):
+                    ydb_inproc_set_err(set_err_sym, mbox_ptr, "invalid or closed database session")
+                    ffi_write_i64(mbox_ptr, 112, 6)
+                else:
+                    let sess: YazaDbSessionV1 = list_get(sessions, sid)
+                    let warms: TextList = list_get(sess_warms, sid)
+                    var fast_done: Number = 0
+                    if sess.is_open and not option_is_some(sess.explicit_tx) and not yaza_db_session_has_dirty_overlay_v1(sess) and option_is_some(sess.plan_cache) and option_is_some(sess.catalog_cache) and option_is_some(sess.index_rows_cache) and ydb_inproc_text_list_has(warms, sql):
+                        set fast_done = ydb_inproc_exec_scoped_read(sess, sql, mbox_ptr, set_result_sym, set_err_sym)
+                    if fast_done == 0:
+                        let p_res: Result[List[YazaSqlValueV1], Text] = ydb_inproc_read_params(mbox_ptr)
+                        if not result_is_ok(p_res):
+                            ydb_inproc_set_err(set_err_sym, mbox_ptr, result_unwrap_error(p_res))
+                            ffi_write_i64(mbox_ptr, 112, 1)
+                        else:
+                            let exec_res: YazaDbSessionExecutionV1 = yaza_db_session_execute_with_state_v1(sess, sql, result_unwrap(p_res))
+                            list_set(sessions, sid, exec_res.session)
+                            if not exec_res.session.is_open:
+                                list_set(sess_alive, sid, false)
+                                list_set(sess_warms, sid, text_list())
+                            if not exec_res.ok:
+                                ydb_inproc_set_err(set_err_sym, mbox_ptr, exec_res.error_message)
+                                ffi_write_i64(mbox_ptr, 112, 1)
+                            else:
+                                let stmt: YazaDbSqlStatementResultV1 = option_unwrap(exec_res.statement)
+                                if stmt.statement_kind == yaza_db_sql_statement_kind_select_v1() and not option_is_some(exec_res.session.explicit_tx):
+                                    if list_count(warms) < 64 and not ydb_inproc_text_list_has(warms, sql):
+                                        list_push(warms, sql)
+                                else:
+                                    list_set(sess_warms, sid, text_list())
+                                if option_is_some(stmt.write_commit):
+                                    ffi_write_i64(mbox_ptr, 128, option_unwrap(stmt.write_commit).affected_rows)
+                                if option_is_some(stmt.query_result):
+                                    var enc_ok: Boolean = false
+                                    arena_scope 4194304:
+                                        set enc_ok = ydb_inproc_encode_and_send_result(set_result_sym, mbox_ptr, option_unwrap(stmt.query_result))
+                                    if not enc_ok:
+                                        ydb_inproc_set_err(set_err_sym, mbox_ptr, "YDBv1 inproc result allocation failed")
+                                        ffi_write_i64(mbox_ptr, 112, 5)
+                                    else:
+                                        ffi_write_i64(mbox_ptr, 112, 0)
+                                else:
+                                    ffi_write_i64(mbox_ptr, 112, 0)
+        elif op == 7:
+            let sid: Number = ffi_read_i64(mbox_ptr, 40)
+            if sid < 0 or sid >= list_count(sessions) or not list_get(sess_alive, sid):
+                ydb_inproc_set_err(set_err_sym, mbox_ptr, "invalid or closed database session")
+                ffi_write_i64(mbox_ptr, 112, 6)
+            else:
+                let s0: YazaDbSessionV1 = list_get(sessions, sid)
+                let fl_res: Result[YazaDbSessionV1, Text] = yaza_db_session_flush_overlay_v1(s0)
+                if not result_is_ok(fl_res):
+                    ydb_inproc_set_err(set_err_sym, mbox_ptr, result_unwrap_error(fl_res))
+                    ffi_write_i64(mbox_ptr, 112, 1)
+                else:
+                    let s1: YazaDbSessionV1 = result_unwrap(fl_res)
+                    let ck_res: Result[YazaDbCheckpointResultV1, Text] = yaza_db_checkpoint_clean_v1(s1.storage, s1.wal, 0)
+                    if not result_is_ok(ck_res):
+                        ydb_inproc_set_err(set_err_sym, mbox_ptr, result_unwrap_error(ck_res))
+                        ffi_write_i64(mbox_ptr, 112, 1)
+                    else:
+                        let ck: YazaDbCheckpointResultV1 = result_unwrap(ck_res)
+                        let s2: YazaDbSessionV1 = YazaDbSessionV1(s1.root, ck.storage, ck.wal, s1.catalog_cache, s1.index_rows_cache, s1.buffer_pool, s1.explicit_tx, s1.is_open, s1.plan_cache, s1.dirty_overlay)
+                        list_set(sessions, sid, s2)
+                        ffi_write_i64(mbox_ptr, 112, 0)
+        elif op == 8:
+            let sid: Number = ffi_read_i64(mbox_ptr, 40)
+            let dest_ptr: Number = ffi_read_i64(mbox_ptr, 56)
+            if sid < 0 or sid >= list_count(sessions) or not list_get(sess_alive, sid):
+                ydb_inproc_set_err(set_err_sym, mbox_ptr, "invalid or closed database session")
+                ffi_write_i64(mbox_ptr, 112, 6)
+            else:
+                let dest_dir: Text = ffi_read_cstr(dest_ptr, 4096)
+                if not is_directory(dest_dir):
+                    let _dc2: Number = directory_create(dest_dir)
+                let dst_root_res: Result[Number, Text] = root_open(dest_dir)
+                if not result_is_ok(dst_root_res):
+                    ydb_inproc_set_err(set_err_sym, mbox_ptr, result_unwrap_error(dst_root_res))
+                    ffi_write_i64(mbox_ptr, 112, 1)
+                else:
+                    let dst_root: Number = result_unwrap(dst_root_res)
+                    let s0: YazaDbSessionV1 = list_get(sessions, sid)
+                    let fl_res: Result[YazaDbSessionV1, Text] = yaza_db_session_flush_overlay_v1(s0)
+                    if not result_is_ok(fl_res):
+                        let _cd: Result[Boolean, Text] = close(dst_root)
+                        ydb_inproc_set_err(set_err_sym, mbox_ptr, result_unwrap_error(fl_res))
+                        ffi_write_i64(mbox_ptr, 112, 1)
+                    else:
+                        let s1: YazaDbSessionV1 = result_unwrap(fl_res)
+                        let db_name_ptr: Number = ffi_read_i64(mbox_ptr, 64)
+                        let db_name: Text = ffi_read_cstr(db_name_ptr, 256)
+                        let ck_res: Result[YazaDbCheckpointResultV1, Text] = yaza_db_checkpoint_clean_v1(s1.storage, s1.wal, 0)
+                        if not result_is_ok(ck_res):
+                            let _cd: Result[Boolean, Text] = close(dst_root)
+                            ydb_inproc_set_err(set_err_sym, mbox_ptr, result_unwrap_error(ck_res))
+                            ffi_write_i64(mbox_ptr, 112, 1)
+                        else:
+                            let ck: YazaDbCheckpointResultV1 = result_unwrap(ck_res)
+                            let s2: YazaDbSessionV1 = YazaDbSessionV1(s1.root, ck.storage, ck.wal, s1.catalog_cache, s1.index_rows_cache, s1.buffer_pool, s1.explicit_tx, s1.is_open, s1.plan_cache, s1.dirty_overlay)
+                            list_set(sessions, sid, s2)
+                            let dlock_res: Result[Number, Text] = lock_exclusive(dst_root, db_name)
+                            if not result_is_ok(dlock_res):
+                                let _cd: Result[Boolean, Text] = close(dst_root)
+                                ydb_inproc_set_err(set_err_sym, mbox_ptr, result_unwrap_error(dlock_res))
+                                ffi_write_i64(mbox_ptr, 112, 1)
+                            else:
+                                let dlock: Number = result_unwrap(dlock_res)
+                                let bk_res: Result[YazaDbBackupReportV1, Text] = yaza_db_backup_copy_locked_v1(s2.root, s2.storage, dst_root, db_name)
+                                let _cul: Result[Boolean, Text] = close(dlock)
+                                let _cd2: Result[Boolean, Text] = close(dst_root)
+                                if not result_is_ok(bk_res):
+                                    ydb_inproc_set_err(set_err_sym, mbox_ptr, result_unwrap_error(bk_res))
+                                    ffi_write_i64(mbox_ptr, 112, 1)
+                                else:
+                                    ffi_write_i64(mbox_ptr, 128, result_unwrap(bk_res).bytes_copied)
+                                    ffi_write_i64(mbox_ptr, 112, 0)
+        else:
+            ydb_inproc_set_err(set_err_sym, mbox_ptr, "unknown inproc mailbox op")
+            ffi_write_i64(mbox_ptr, 112, 6)
+
+        let _rp: Number = ffi_call1(reply_sym, mbox_ptr)
+    return 0
+
+start:
+    if arg_count() < 0:
+        let _x: Number = ydb_inproc_engine_loop(0)

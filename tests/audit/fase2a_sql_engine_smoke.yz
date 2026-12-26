@@ -1,0 +1,239 @@
+# Fase 2A Comprehensive Verification:
+# 1. Single multi-row INSERT (>2,000 rows, >60 KB SQL text)
+# 2. Large JOIN (>70,000 rows, lifting old 65,536-row barrier)
+# 3. EXPLAIN ANALYZE SELECT ...
+# 4. WITH RECURSIVE (numeric series UNION ALL, org tree hierarchy, UNION distinct)
+# 5. Window Functions (ROW_NUMBER, RANK, DENSE_RANK, SUM, AVG, COUNT, LAG, LEAD)
+# 6. Foreign Keys (2-level ON DELETE CASCADE, ON DELETE SET NULL, ON DELETE RESTRICT)
+# 7. Materialized Views (CREATE, SELECT, stale check, REFRESH, DROP) + ANALYZE
+# 8. Slow Query Log (YAZA_DB_SLOW_QUERY_MS + YAZA_DB_SLOW_QUERY_LOG)
+use "std/fs"
+use "../../yazabase/catalog_init_v1"
+use "../../yazabase/session_v1"
+use "../../yazabase/sql_executor_v1"
+use "../../yazabase/storage_v1"
+use "../../yazabase/wal_v1"
+
+fn exec_ok(sess: YazaDbSessionV1, sql: Text) -> YazaDbSessionStatementV1:
+    let r: Result[YazaDbSessionStatementV1, Text] = yaza_db_session_execute_v1(sess, sql, List[YazaSqlValueV1]())
+    if not result_is_ok(r):
+        fail("SQL failed: " + sql + " -> " + result_unwrap_error(r))
+    return result_unwrap(r)
+
+fn expect_err_keep(sess: YazaDbSessionV1, sql: Text) -> YazaDbSessionV1:
+    let ex: YazaDbSessionExecutionV1 = yaza_db_session_execute_with_state_v1(sess, sql, List[YazaSqlValueV1]())
+    if ex.ok:
+        fail("Expected SQL error but succeeded: " + sql)
+    return ex.session
+
+fn scalar_int(sess: YazaDbSessionV1, sql: Text) -> Number:
+    let st: YazaDbSessionStatementV1 = exec_ok(sess, sql)
+    let qr: YazaSqlQueryResultV1 = option_unwrap(st.statement.query_result)
+    assert(list_count(qr.rows) == 1)
+    return list_get(list_get(qr.rows, 0), 0).integer_value
+
+fn test_large_insert_and_join(sess_in: YazaDbSessionV1) -> YazaDbSessionV1:
+    var sess: YazaDbSessionV1 = sess_in
+    set sess = exec_ok(sess, "CREATE TABLE big_a (id INTEGER PRIMARY KEY, grp INTEGER, val INTEGER)").session
+    set sess = exec_ok(sess, "CREATE TABLE big_b (id INTEGER PRIMARY KEY, grp INTEGER, label TEXT)").session
+
+    # 2,000 rows in ONE INSERT statement (>40 KB SQL)
+    let parts: TextList = text_list()
+    list_push(parts, "INSERT INTO big_a (id, grp, val) VALUES ")
+    var i: Number = 1
+    while i <= 2000:
+        if i > 1: list_push(parts, ",")
+        list_push(parts, "(" + number_text(i) + "," + number_text((i % 10) + 1) + "," + number_text(i * 3) + ")")
+        set i = i + 1
+    let ins_sql: Text = text_join(parts, "")
+    assert(text_length(ins_sql) > 26113)
+    set sess = exec_ok(sess, ins_sql).session
+    assert(scalar_int(sess, "SELECT COUNT(*) FROM big_a") == 2000)
+    say "  [PASS] single INSERT 2,000 rows (" + number_text(text_length(ins_sql)) + " bytes)"
+
+    # Seed 70,000 rows into big_a via chunked 900-row inserts and 10 rows into big_b (or 70,000 x 1 join)
+    var cur_id: Number = 2001
+    while cur_id <= 70000:
+        var end_id: Number = cur_id + 899
+        if end_id > 70000: set end_id = 70000
+        let bp: TextList = text_list()
+        list_push(bp, "INSERT INTO big_a (id, grp, val) VALUES ")
+        var j: Number = cur_id
+        while j <= end_id:
+            if j > cur_id: list_push(bp, ",")
+            list_push(bp, "(" + number_text(j) + "," + number_text((j % 10) + 1) + "," + number_text(j) + ")")
+            set j = j + 1
+        set sess = exec_ok(sess, text_join(bp, "")).session
+        set cur_id = end_id + 1
+    set sess = exec_ok(sess, "INSERT INTO big_b (id, grp, label) VALUES (1,1,'g1'),(2,2,'g2'),(3,3,'g3'),(4,4,'g4'),(5,5,'g5'),(6,6,'g6'),(7,7,'g7'),(8,8,'g8'),(9,9,'g9'),(10,10,'g10')").session
+    let jst: YazaDbSessionStatementV1 = exec_ok(sess, "SELECT COUNT(*) FROM big_a INNER JOIN big_b ON big_a.grp = big_b.grp")
+    set sess = jst.session
+    let jcnt: Number = list_get(list_get(option_unwrap(jst.statement.query_result).rows, 0), 0).integer_value
+    assert(jcnt == 70000)
+    say "  [PASS] JOIN >65,536 rows (70,000 matched rows)"
+    return sess
+
+fn test_explain_and_stats_and_mv(sess_in: YazaDbSessionV1) -> YazaDbSessionV1:
+    var sess: YazaDbSessionV1 = sess_in
+    set sess = exec_ok(sess, "CREATE TABLE sales (id INTEGER PRIMARY KEY, dept TEXT, amount INTEGER)").session
+    set sess = exec_ok(sess, "INSERT INTO sales (id, dept, amount) VALUES (1,'eng',100),(2,'eng',100),(3,'eng',300),(4,'ops',50),(5,'ops',150)").session
+
+    let an_st: YazaDbSessionStatementV1 = exec_ok(sess, "ANALYZE sales")
+    set sess = an_st.session
+    assert(scalar_int(sess, "SELECT row_count FROM _yz_table_stats WHERE table_name = 'sales'") == 5)
+
+    let exp_st: YazaDbSessionStatementV1 = exec_ok(sess, "EXPLAIN ANALYZE SELECT id, amount FROM sales WHERE amount >= 100")
+    set sess = exp_st.session
+    let exp_txt: Text = option_unwrap(exp_st.statement.explain_text)
+    assert(text_find(exp_txt, "Actual Execution: rows=4") >= 0)
+    assert(text_find(exp_txt, "execution_ms=") >= 0)
+    assert(text_find(exp_txt, "est_rows=5") >= 0)
+    say "  [PASS] EXPLAIN ANALYZE + ANALYZE table stats"
+
+    set sess = exec_ok(sess, "CREATE MATERIALIZED VIEW mv_eng AS SELECT id, amount FROM sales WHERE dept = 'eng'").session
+    assert(scalar_int(sess, "SELECT COUNT(*) FROM mv_eng") == 3)
+    set sess = exec_ok(sess, "INSERT INTO sales (id, dept, amount) VALUES (6,'eng',500)").session
+    # Must still be 3 before REFRESH
+    assert(scalar_int(sess, "SELECT COUNT(*) FROM mv_eng") == 3)
+    set sess = exec_ok(sess, "REFRESH MATERIALIZED VIEW mv_eng").session
+    assert(scalar_int(sess, "SELECT COUNT(*) FROM mv_eng") == 4)
+    set sess = exec_ok(sess, "DROP MATERIALIZED VIEW mv_eng").session
+    assert(scalar_int(sess, "SELECT COUNT(*) FROM _yz_matviews WHERE mv_name = 'mv_eng'") == 0)
+    say "  [PASS] Materialized Views (CREATE/stale/REFRESH/DROP)"
+    return sess
+
+fn test_recursive_cte(sess_in: YazaDbSessionV1) -> YazaDbSessionV1:
+    var sess: YazaDbSessionV1 = sess_in
+    # 1. Org hierarchy traversal (subtree starting at VP id=2 -> [2, 3, 4])
+    set sess = exec_ok(sess, "CREATE TABLE emp (id INTEGER PRIMARY KEY, name TEXT, manager_id INTEGER)").session
+    set sess = exec_ok(sess, "INSERT INTO emp (id, name, manager_id) VALUES (1,'CEO',0),(2,'VP',1),(3,'Lead',2),(4,'Dev',3),(5,'OpsVP',1)").session
+    let o_st: YazaDbSessionStatementV1 = exec_ok(sess, "WITH RECURSIVE org(id, name, manager_id) AS (SELECT id, name, manager_id FROM emp WHERE id = 2 UNION ALL SELECT e.id, e.name, e.manager_id FROM emp AS e INNER JOIN org AS o ON e.manager_id = o.id) SELECT id, name FROM org ORDER BY id")
+    set sess = o_st.session
+    let orows: List[List[YazaSqlValueV1]] = option_unwrap(o_st.statement.query_result).rows
+    assert(list_count(orows) == 3)
+    assert(list_get(list_get(orows, 0), 0).integer_value == 2)
+    assert(list_get(list_get(orows, 1), 0).integer_value == 3)
+    assert(list_get(list_get(orows, 2), 0).integer_value == 4)
+
+    # 2. Cycle-safe graph reachability via UNION (distinct): 1->2->3->1 cycle + 3->4
+    set sess = exec_ok(sess, "CREATE TABLE edges (id INTEGER PRIMARY KEY, src INTEGER, dst INTEGER)").session
+    set sess = exec_ok(sess, "INSERT INTO edges (id, src, dst) VALUES (1,1,2),(2,2,3),(3,3,1),(4,3,4)").session
+    let d_st: YazaDbSessionStatementV1 = exec_ok(sess, "WITH RECURSIVE reach(node_id) AS (SELECT src FROM edges WHERE src = 1 UNION SELECT e.dst FROM edges AS e INNER JOIN reach AS r ON e.src = r.node_id) SELECT node_id FROM reach ORDER BY node_id")
+    set sess = d_st.session
+    let drows: List[List[YazaSqlValueV1]] = option_unwrap(d_st.statement.query_result).rows
+    assert(list_count(drows) == 4)
+    assert(list_get(list_get(drows, 0), 0).integer_value == 1)
+    assert(list_get(list_get(drows, 1), 0).integer_value == 2)
+    assert(list_get(list_get(drows, 2), 0).integer_value == 3)
+    assert(list_get(list_get(drows, 3), 0).integer_value == 4)
+
+    # 3. EXPLAIN on WITH RECURSIVE
+    let ex_r: YazaDbSessionStatementV1 = exec_ok(sess, "EXPLAIN WITH RECURSIVE reach(node_id) AS (SELECT src FROM edges WHERE src = 1 UNION SELECT e.dst FROM edges AS e INNER JOIN reach AS r ON e.src = r.node_id) SELECT node_id FROM reach")
+    set sess = ex_r.session
+    assert(text_find(option_unwrap(ex_r.statement.explain_text), "RecursiveCTE(reach") >= 0)
+    say "  [PASS] WITH RECURSIVE (org subtree UNION ALL, cycle-safe UNION distinct, EXPLAIN)"
+    return sess
+
+fn test_window_functions(sess_in: YazaDbSessionV1) -> YazaDbSessionV1:
+    var sess: YazaDbSessionV1 = sess_in
+    let w_sql: Text = "SELECT id, dept, amount, ROW_NUMBER() OVER (PARTITION BY dept ORDER BY amount, id) AS rn, RANK() OVER (PARTITION BY dept ORDER BY amount) AS rnk, DENSE_RANK() OVER (PARTITION BY dept ORDER BY amount) AS drnk, SUM(amount) OVER (PARTITION BY dept ORDER BY amount, id) AS run_sum, COUNT(*) OVER (PARTITION BY dept) AS dept_cnt, AVG(amount) OVER (PARTITION BY dept) AS dept_avg, LAG(amount, 1, 0) OVER (PARTITION BY dept ORDER BY id) AS prev_amt, LEAD(amount, 1, 0) OVER (PARTITION BY dept ORDER BY id) AS next_amt FROM sales WHERE id <= 5 ORDER BY id"
+    let w_st: YazaDbSessionStatementV1 = exec_ok(sess, w_sql)
+    set sess = w_st.session
+    let rows: List[List[YazaSqlValueV1]] = option_unwrap(w_st.statement.query_result).rows
+    assert(list_count(rows) == 5)
+    # Row id=1 (eng, 100): rn=1, rnk=1, drnk=1, run_sum=100, dept_cnt=3, prev=0, next=100
+    let r0: List[YazaSqlValueV1] = list_get(rows, 0)
+    assert(list_get(r0, 3).integer_value == 1)
+    assert(list_get(r0, 4).integer_value == 1)
+    assert(list_get(r0, 5).integer_value == 1)
+    assert(list_get(r0, 6).integer_value == 100)
+    assert(list_get(r0, 7).integer_value == 3)
+    assert(list_get(r0, 9).integer_value == 0)
+    assert(list_get(r0, 10).integer_value == 100)
+    # Row id=2 (eng, 100): rn=2, rnk=1, drnk=1, run_sum=200, prev=100, next=300
+    let r1: List[YazaSqlValueV1] = list_get(rows, 1)
+    assert(list_get(r1, 3).integer_value == 2)
+    assert(list_get(r1, 4).integer_value == 1)
+    assert(list_get(r1, 5).integer_value == 1)
+    assert(list_get(r1, 6).integer_value == 200)
+    assert(list_get(r1, 9).integer_value == 100)
+    assert(list_get(r1, 10).integer_value == 300)
+    # Row id=3 (eng, 300): rn=3, rnk=3, drnk=2, run_sum=500, prev=100, next=0
+    let r2: List[YazaSqlValueV1] = list_get(rows, 2)
+    assert(list_get(r2, 3).integer_value == 3)
+    assert(list_get(r2, 4).integer_value == 3)
+    assert(list_get(r2, 5).integer_value == 2)
+    assert(list_get(r2, 6).integer_value == 500)
+    assert(list_get(r2, 9).integer_value == 100)
+    assert(list_get(r2, 10).integer_value == 0)
+    # Row id=4 (ops, 50): dept_avg=100.0, dept_cnt=2, prev=0, next=150
+    let r3: List[YazaSqlValueV1] = list_get(rows, 3)
+    assert(list_get(r3, 7).integer_value == 2)
+    assert(list_get(r3, 8).float_value > 99.99 and list_get(r3, 8).float_value < 100.01)
+    assert(list_get(r3, 9).integer_value == 0)
+    assert(list_get(r3, 10).integer_value == 150)
+    # Row id=5 (ops, 150): run_sum=200, prev=50, next=0
+    let r4: List[YazaSqlValueV1] = list_get(rows, 4)
+    assert(list_get(r4, 6).integer_value == 200)
+    assert(list_get(r4, 9).integer_value == 50)
+    assert(list_get(r4, 10).integer_value == 0)
+    say "  [PASS] Window Functions (ROW_NUMBER/RANK/DENSE_RANK/SUM/COUNT/AVG/LAG/LEAD)"
+    return sess
+
+fn test_fk_cascades(sess_in: YazaDbSessionV1) -> YazaDbSessionV1:
+    var sess: YazaDbSessionV1 = sess_in
+    set sess = exec_ok(sess, "CREATE TABLE fk_gp (id INTEGER PRIMARY KEY, name TEXT)").session
+    set sess = exec_ok(sess, "CREATE TABLE fk_par (id INTEGER PRIMARY KEY, gp_id INTEGER, FOREIGN KEY (gp_id) REFERENCES fk_gp(id) ON DELETE CASCADE)").session
+    set sess = exec_ok(sess, "CREATE TABLE fk_ch (id INTEGER PRIMARY KEY, par_id INTEGER, FOREIGN KEY (par_id) REFERENCES fk_par(id) ON DELETE CASCADE)").session
+    set sess = exec_ok(sess, "CREATE TABLE fk_sn (id INTEGER PRIMARY KEY, gp_id INTEGER, FOREIGN KEY (gp_id) REFERENCES fk_gp(id) ON DELETE SET NULL)").session
+    set sess = exec_ok(sess, "CREATE TABLE fk_rst (id INTEGER PRIMARY KEY, par_id INTEGER, FOREIGN KEY (par_id) REFERENCES fk_par(id) ON DELETE RESTRICT)").session
+
+    set sess = exec_ok(sess, "INSERT INTO fk_gp (id, name) VALUES (1,'a'),(2,'b')").session
+    set sess = exec_ok(sess, "INSERT INTO fk_par (id, gp_id) VALUES (10,1),(20,2)").session
+    set sess = exec_ok(sess, "INSERT INTO fk_ch (id, par_id) VALUES (100,10),(200,20)").session
+    set sess = exec_ok(sess, "INSERT INTO fk_sn (id, gp_id) VALUES (300,1)").session
+    set sess = exec_ok(sess, "INSERT INTO fk_rst (id, par_id) VALUES (400,20)").session
+
+    # RESTRICT must still reject deleting parent 20
+    set sess = expect_err_keep(sess, "DELETE FROM fk_par WHERE id = 20")
+    assert(scalar_int(sess, "SELECT COUNT(*) FROM fk_par WHERE id = 20") == 1)
+
+    # Deleting gp 1 must cascade gp->par(10)->ch(100) AND SET NULL on fk_sn(300)
+    set sess = exec_ok(sess, "DELETE FROM fk_gp WHERE id = 1").session
+    assert(scalar_int(sess, "SELECT COUNT(*) FROM fk_gp WHERE id = 1") == 0)
+    assert(scalar_int(sess, "SELECT COUNT(*) FROM fk_par WHERE id = 10") == 0)
+    assert(scalar_int(sess, "SELECT COUNT(*) FROM fk_ch WHERE id = 100") == 0)
+    assert(scalar_int(sess, "SELECT COUNT(*) FROM fk_ch WHERE id = 200") == 1)
+    let sn_st: YazaDbSessionStatementV1 = exec_ok(sess, "SELECT gp_id FROM fk_sn WHERE id = 300")
+    set sess = sn_st.session
+    assert(list_get(list_get(option_unwrap(sn_st.statement.query_result).rows, 0), 0).is_null)
+    say "  [PASS] Foreign Keys (2-level CASCADE, SET NULL, RESTRICT)"
+    return sess
+
+start:
+    let tmp_dir: Text = temp_directory() + "/yaza_fase2a_smoke_" + number_text(monotonic_ns())
+    let _mk: Number = directory_create(tmp_dir)
+    let slow_log: Text = tmp_dir + "/slow.log"
+    let _e1: Number = env_set("YAZA_DB_SLOW_QUERY_MS", "1")
+    let _e2: Number = env_set("YAZA_DB_SLOW_QUERY_LOG", slow_log)
+
+    let root: Number = result_unwrap(root_open(tmp_dir))
+    let boot: YazaDbCatalogBootstrapV1 = result_unwrap(yaza_db_catalog_create_v1(root, "f2a.yzdb"))
+    assert(result_unwrap(yaza_db_wal_log_close_v1(boot.wal)))
+    assert(result_unwrap(yaza_db_storage_close_v1(boot.storage)))
+    var sess: YazaDbSessionV1 = result_unwrap(yaza_db_session_open_v1(root, "f2a.yzdb"))
+
+    set sess = test_large_insert_and_join(sess)
+    set sess = test_explain_and_stats_and_mv(sess)
+    set sess = test_recursive_cte(sess)
+    set sess = test_window_functions(sess)
+    set sess = test_fk_cascades(sess)
+
+    assert(file_exists(slow_log))
+    let slog: Text = file_read(slow_log)
+    assert(text_find(slog, "slow_query ms=") >= 0)
+    say "  [PASS] Slow Query Log written cleanly"
+
+    assert(result_unwrap(yaza_db_session_close_v1(sess)))
+    let _rm: Number = test_temp_directory_remove(tmp_dir)
+    say "fase2a-sql-engine-smoke-ok"

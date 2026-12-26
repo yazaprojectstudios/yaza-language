@@ -1,0 +1,126 @@
+# Live TCP MySQL v10 Client built on std/mysql/protocol + std/mysql/auth + std/net.
+use "std/mysql/auth"
+use "std/mysql/protocol"
+use "std/net"
+use "std/time"
+
+shape MysqlConn:
+    fd: Number
+    server_version: Text
+    timeout_ms: Number
+
+shape MysqlQueryResult:
+    affected_rows: Number
+    columns: List[MysqlColumnDefinition]
+    rows: List[MysqlRow]
+
+fn mysql_cli_write_all(fd: Number, data: Bytes, timeout_ms: Number) -> Result[Boolean, Text]:
+    let total: Number = bytes_length(data)
+    var sent: Number = 0
+    let deadline: Number = monotonic_ms() + timeout_ms
+    while sent < total:
+        let rem: Number = deadline - monotonic_ms()
+        if rem <= 0: return err("mysql: write timeout")
+        let n: Number = tcp_write(fd, bytes_slice(data, sent, total - sent), rem)?
+        if n <= 0: return err("mysql: closed on write")
+        set sent = sent + n
+    return ok(true)
+
+fn mysql_cli_read_exact(fd: Number, count: Number, timeout_ms: Number) -> Result[Bytes, Text]:
+    if count <= 0: return ok(bytes_empty())
+    let chunks: List[Bytes] = List[Bytes]()
+    var got: Number = 0
+    let deadline: Number = monotonic_ms() + timeout_ms
+    while got < count:
+        let rem: Number = deadline - monotonic_ms()
+        if rem <= 0: return err("mysql: read timeout")
+        let part: Bytes = tcp_read(fd, count - got, rem)?
+        if bytes_length(part) == 0: return err("mysql: unexpected EOF")
+        list_push(chunks, part)
+        set got = got + bytes_length(part)
+    return bytes_join(chunks)
+
+fn mysql_cli_read_packet(fd: Number, timeout_ms: Number) -> Result[Bytes, Text]:
+    let hdr_b: Bytes = mysql_cli_read_exact(fd, 4, timeout_ms)?
+    let hdr: MysqlPacketHeader = mysql_parse_packet_header(hdr_b, 0)?
+    if hdr.payload_length < 0 or hdr.payload_length > 16777215:
+        return err("mysql: invalid packet payload length")
+    return mysql_cli_read_exact(fd, hdr.payload_length, timeout_ms)
+
+fn mysql_connect(host: Text, port: Number, user: Text, password: Text, database: Text, timeout_ms: Number) -> Result[MysqlConn, Text]:
+    let fd: Number = tcp_connect(host, port, timeout_ms)?
+    let hs_raw: Result[Bytes, Text] = mysql_cli_read_packet(fd, timeout_ms)
+    if not result_is_ok(hs_raw):
+        let _c: Result[Boolean, Text] = tcp_close(fd)
+        return err(result_unwrap_error(hs_raw))
+    let hs_res: Result[MysqlHandshakeV10, Text] = mysql_parse_handshake_v10(result_unwrap(hs_raw))
+    if not result_is_ok(hs_res):
+        let _c2: Result[Boolean, Text] = tcp_close(fd)
+        return err(result_unwrap_error(hs_res))
+    let hs: MysqlHandshakeV10 = result_unwrap(hs_res)
+    let auth_bytes: Bytes = mysql_scramble_caching_sha2(password, hs.auth_plugin_data)?
+    var db_opt: Option[Text] = none
+    if database != "":
+        set db_opt = some(database)
+    let resp_pkt: Bytes = mysql_handshake_response_41(user, auth_bytes, db_opt, "caching_sha2_password", 1)?
+    let _wr: Boolean = mysql_cli_write_all(fd, resp_pkt, timeout_ms)?
+    let ack: Bytes = mysql_cli_read_packet(fd, timeout_ms)?
+    let kind: MysqlPacketKind = mysql_response_packet_kind(ack)
+    match kind:
+        PacketOk:
+            return ok(MysqlConn(fd, hs.server_version, timeout_ms))
+        PacketErr:
+            let ep: MysqlErrPacket = mysql_parse_err_packet(ack)?
+            let _c3: Result[Boolean, Text] = tcp_close(fd)
+            return err("mysql auth failed (" + number_text(ep.error_code) + "): " + ep.error_message)
+        PacketEof:
+            return ok(MysqlConn(fd, hs.server_version, timeout_ms))
+        PacketData:
+            return ok(MysqlConn(fd, hs.server_version, timeout_ms))
+
+fn mysql_query(conn: MysqlConn, sql: Text) -> Result[MysqlQueryResult, Text]:
+    let pkt: Bytes = mysql_com_query(sql, 0)?
+    let _w: Boolean = mysql_cli_write_all(conn.fd, pkt, conn.timeout_ms)?
+    let first: Bytes = mysql_cli_read_packet(conn.fd, conn.timeout_ms)?
+    let kind: MysqlPacketKind = mysql_response_packet_kind(first)
+    match kind:
+        PacketOk:
+            let okp: MysqlOkPacket = mysql_parse_ok_packet(first)?
+            return ok(MysqlQueryResult(okp.affected_rows, List[MysqlColumnDefinition](), List[MysqlRow]()))
+        PacketErr:
+            let ep: MysqlErrPacket = mysql_parse_err_packet(first)?
+            return err("mysql query error (" + number_text(ep.error_code) + "): " + ep.error_message)
+        PacketEof:
+            return err("mysql: unexpected EOF response to query")
+        PacketData:
+            let col_cnt_info: MysqlLenencInt = mysql_read_lenenc_int(first, 0)?
+            let col_count: Number = col_cnt_info.value
+            let cols: List[MysqlColumnDefinition] = List[MysqlColumnDefinition]()
+            var ci: Number = 0
+            while ci < col_count:
+                let craw: Bytes = mysql_cli_read_packet(conn.fd, conn.timeout_ms)?
+                list_push(cols, mysql_parse_column_definition(craw)?)
+                set ci = ci + 1
+            let _eof1: Bytes = mysql_cli_read_packet(conn.fd, conn.timeout_ms)?
+            let rows: List[MysqlRow] = List[MysqlRow]()
+            while true:
+                let rraw: Bytes = mysql_cli_read_packet(conn.fd, conn.timeout_ms)?
+                let rkind: MysqlPacketKind = mysql_response_packet_kind(rraw)
+                var is_done: Boolean = false
+                match rkind:
+                    PacketEof:
+                        set is_done = true
+                    PacketErr:
+                        let ep2: MysqlErrPacket = mysql_parse_err_packet(rraw)?
+                        return err("mysql row error (" + number_text(ep2.error_code) + "): " + ep2.error_message)
+                    PacketOk:
+                        set is_done = true
+                    PacketData:
+                        list_push(rows, mysql_parse_text_row(rraw, col_count)?)
+                if is_done:
+                    break
+            return ok(MysqlQueryResult(0, cols, rows))
+
+fn mysql_close(conn: MysqlConn) -> Result[Boolean, Text]:
+    let _q: Result[Boolean, Text] = mysql_cli_write_all(conn.fd, result_unwrap(mysql_com_quit(0)), conn.timeout_ms)
+    return tcp_close(conn.fd)

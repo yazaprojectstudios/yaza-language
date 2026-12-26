@@ -1,0 +1,296 @@
+# Pure-YAZA distributed systems & resilience primitives:
+# Consistent Hashing Ring (virtual nodes), Vector Clocks, CRDTs (GCounter, PNCounter, LwwRegister),
+# Circuit Breaker, Exponential Backoff + Jitter, and Snowflake 64-bit ID generator.
+
+# ---- Consistent Hash Ring ----
+
+shape ConsistentHashRing:
+    node_names: TextList
+    vnode_hashes: List[Number]
+    vnode_owners: List[Number]
+
+fn dist_hash32(s: Text) -> Number:
+    var h: Number = 2166136261
+    let n: Number = text_length(s)
+    var i: Number = 0
+    while i < n:
+        set h = (h * 16777619 + text_byte(s, i) + 17) % 2147483647
+        if h < 0: set h = h + 2147483647
+        set i = i + 1
+    return h
+
+fn chash_new() -> ConsistentHashRing:
+    return ConsistentHashRing(node_names = text_list(), vnode_hashes = List[Number](), vnode_owners = List[Number]())
+
+fn chash_add_node(ring: ConsistentHashRing, node_name: Text, vnodes: Number) -> Result[Number, Text]:
+    if text_length(node_name) == 0 or vnodes <= 0 or vnodes > 256:
+        return err("dist: invalid node_name or vnodes count (1..256)")
+    let owner_id: Number = list_count(ring.node_names)
+    list_push(ring.node_names, node_name)
+    var v: Number = 0
+    while v < vnodes:
+        let h: Number = dist_hash32(node_name + "#" + number_text(v))
+        list_push(ring.vnode_hashes, h)
+        list_push(ring.vnode_owners, owner_id)
+        # Keep ring sorted by hash using insertion swap
+        var pos: Number = list_count(ring.vnode_hashes) - 1
+        while pos > 0 and list_get(ring.vnode_hashes, pos - 1) > list_get(ring.vnode_hashes, pos):
+            let th: Number = list_get(ring.vnode_hashes, pos - 1)
+            let to: Number = list_get(ring.vnode_owners, pos - 1)
+            list_set(ring.vnode_hashes, pos - 1, list_get(ring.vnode_hashes, pos))
+            list_set(ring.vnode_owners, pos - 1, list_get(ring.vnode_owners, pos))
+            list_set(ring.vnode_hashes, pos, th)
+            list_set(ring.vnode_owners, pos, to)
+            set pos = pos - 1
+        set v = v + 1
+    return ok(list_count(ring.vnode_hashes))
+
+fn chash_route_key(ring: ConsistentHashRing, key: Text) -> Result[Text, Text]:
+    let n: Number = list_count(ring.vnode_hashes)
+    if n == 0:
+        return err("dist: hash ring is empty")
+    let h: Number = dist_hash32(key)
+    var lo: Number = 0
+    var hi: Number = n
+    while lo < hi:
+        let mid: Number = lo + (hi - lo) / 2
+        if list_get(ring.vnode_hashes, mid) < h:
+            set lo = mid + 1
+        else:
+            set hi = mid
+    if lo >= n:
+        set lo = 0
+    let owner: Number = list_get(ring.vnode_owners, lo)
+    return ok(list_get(ring.node_names, owner))
+
+# ---- Vector Clock ----
+
+shape VectorClock:
+    clocks: List[Number]
+
+fn vclock_new(node_count: Number) -> Result[VectorClock, Text]:
+    if node_count <= 0 or node_count > 1024:
+        return err("dist: vclock node_count out of range")
+    let c: List[Number] = List[Number]()
+    var i: Number = 0
+    while i < node_count:
+        list_push(c, 0)
+        set i = i + 1
+    return ok(VectorClock(clocks = c))
+
+fn vclock_tick(vc: VectorClock, node_id: Number) -> Result[Number, Text]:
+    if node_id < 0 or node_id >= list_count(vc.clocks):
+        return err("dist: vclock node_id out of bounds")
+    let next: Number = list_get(vc.clocks, node_id) + 1
+    list_set(vc.clocks, node_id, next)
+    return ok(next)
+
+fn vclock_merge(a: VectorClock, b: VectorClock) -> Result[VectorClock, Text]:
+    let n: Number = list_count(a.clocks)
+    if n != list_count(b.clocks):
+        return err("dist: vclock size mismatch")
+    let out: List[Number] = List[Number]()
+    var i: Number = 0
+    while i < n:
+        var v: Number = list_get(a.clocks, i)
+        if list_get(b.clocks, i) > v:
+            set v = list_get(b.clocks, i)
+        list_push(out, v)
+        set i = i + 1
+    return ok(VectorClock(clocks = out))
+
+fn vclock_compare(a: VectorClock, b: VectorClock) -> Result[Number, Text]:
+    # Returns: -1 (a < b), 1 (a > b), 0 (equal), 2 (concurrent)
+    let n: Number = list_count(a.clocks)
+    if n != list_count(b.clocks):
+        return err("dist: vclock size mismatch")
+    var less: Boolean = false
+    var greater: Boolean = false
+    var i: Number = 0
+    while i < n:
+        let va: Number = list_get(a.clocks, i)
+        let vb: Number = list_get(b.clocks, i)
+        if va < vb: set less = true
+        if va > vb: set greater = true
+        set i = i + 1
+    if less and greater: return ok(2)
+    if less: return ok(-1)
+    if greater: return ok(1)
+    return ok(0)
+
+# ---- CRDTs: GCounter, PNCounter, LwwRegister ----
+
+shape GCounter:
+    counts: List[Number]
+
+fn gcounter_new(nodes: Number) -> Result[GCounter, Text]:
+    if nodes <= 0 or nodes > 1024:
+        return err("crdt: invalid nodes count")
+    let c: List[Number] = List[Number]()
+    var i: Number = 0
+    while i < nodes:
+        list_push(c, 0)
+        set i = i + 1
+    return ok(GCounter(counts = c))
+
+fn gcounter_inc(gc: GCounter, node_id: Number, delta: Number) -> Result[Number, Text]:
+    if node_id < 0 or node_id >= list_count(gc.counts) or delta < 0:
+        return err("crdt: invalid GCounter increment")
+    let next: Number = list_get(gc.counts, node_id) + delta
+    list_set(gc.counts, node_id, next)
+    return ok(next)
+
+fn gcounter_value(gc: GCounter) -> Number:
+    var total: Number = 0
+    var i: Number = 0
+    while i < list_count(gc.counts):
+        set total = total + list_get(gc.counts, i)
+        set i = i + 1
+    return total
+
+fn gcounter_merge(a: GCounter, b: GCounter) -> Result[GCounter, Text]:
+    let n: Number = list_count(a.counts)
+    if n != list_count(b.counts):
+        return err("crdt: GCounter size mismatch")
+    let out: List[Number] = List[Number]()
+    var i: Number = 0
+    while i < n:
+        var v: Number = list_get(a.counts, i)
+        if list_get(b.counts, i) > v:
+            set v = list_get(b.counts, i)
+        list_push(out, v)
+        set i = i + 1
+    return ok(GCounter(counts = out))
+
+shape PNCounter:
+    pos: GCounter
+    neg: GCounter
+
+fn pncounter_new(nodes: Number) -> Result[PNCounter, Text]:
+    let p: Result[GCounter, Text] = gcounter_new(nodes)
+    let n: Result[GCounter, Text] = gcounter_new(nodes)
+    if not result_is_ok(p) or not result_is_ok(n):
+        return err("crdt: invalid PNCounter size")
+    return ok(PNCounter(pos = result_unwrap(p), neg = result_unwrap(n)))
+
+fn pncounter_value(pn: PNCounter) -> Number:
+    return gcounter_value(pn.pos) - gcounter_value(pn.neg)
+
+fn pncounter_merge(a: PNCounter, b: PNCounter) -> Result[PNCounter, Text]:
+    let pm: Result[GCounter, Text] = gcounter_merge(a.pos, b.pos)
+    let nm: Result[GCounter, Text] = gcounter_merge(a.neg, b.neg)
+    if not result_is_ok(pm) or not result_is_ok(nm):
+        return err("crdt: PNCounter merge mismatch")
+    return ok(PNCounter(pos = result_unwrap(pm), neg = result_unwrap(nm)))
+
+shape LwwRegister:
+    value: Text
+    timestamp: Number
+    node_id: Number
+
+fn lww_merge(a: LwwRegister, b: LwwRegister) -> LwwRegister:
+    if b.timestamp > a.timestamp:
+        return b
+    if b.timestamp == a.timestamp and b.node_id > a.node_id:
+        return b
+    return a
+
+# ---- Circuit Breaker (0=Closed, 1=Open, 2=HalfOpen) ----
+
+shape CircuitBreaker:
+    meta: List[Number]
+    failure_threshold: Number
+    cooldown_ms: Number
+
+fn cb_new(failure_threshold: Number, cooldown_ms: Number) -> Result[CircuitBreaker, Text]:
+    if failure_threshold <= 0 or cooldown_ms < 0:
+        return err("dist: invalid circuit breaker config")
+    let m: List[Number] = List[Number]()
+    list_push(m, 0)
+    list_push(m, 0)
+    list_push(m, 0)
+    return ok(CircuitBreaker(meta = m, failure_threshold = failure_threshold, cooldown_ms = cooldown_ms))
+
+fn cb_allow_request(cb: CircuitBreaker, now_ms: Number) -> Boolean:
+    let st: Number = list_get(cb.meta, 0)
+    if st == 0:
+        return true
+    if st == 1 and now_ms >= list_get(cb.meta, 2):
+        list_set(cb.meta, 0, 2)
+        return true
+    if st == 2:
+        return true
+    return false
+
+fn cb_record_success(cb: CircuitBreaker) -> Number:
+    list_set(cb.meta, 1, 0)
+    list_set(cb.meta, 0, 0)
+    return 0
+
+fn cb_record_failure(cb: CircuitBreaker, now_ms: Number) -> Number:
+    let fc: Number = list_get(cb.meta, 1) + 1
+    list_set(cb.meta, 1, fc)
+    let st: Number = list_get(cb.meta, 0)
+    if st == 2 or fc >= cb.failure_threshold:
+        list_set(cb.meta, 0, 1)
+        list_set(cb.meta, 2, now_ms + cb.cooldown_ms)
+        return 1
+    return st
+
+# ---- Exponential Backoff with Deterministic Jitter ----
+
+fn backoff_delay_ms(base_ms: Number, cap_ms: Number, attempt: Number, jitter_seed: Number) -> Number:
+    if base_ms <= 0 or cap_ms <= 0:
+        return 0
+    var d: Number = base_ms
+    var a: Number = attempt
+    if a < 0: set a = 0
+    if a > 30: set a = 30
+    var i: Number = 0
+    while i < a and d < cap_ms:
+        if d > cap_ms / 2:
+            set d = cap_ms
+        else:
+            set d = d * 2
+        set i = i + 1
+    let jitter_pct: Number = ((jitter_seed * 1103515245 + 12345) % 2147483647)
+    var jp: Number = jitter_pct
+    if jp < 0: set jp = 0 - jp
+    let scaled: Number = (d * (50 + (jp % 51))) / 100
+    if scaled > cap_ms:
+        return cap_ms
+    return scaled
+
+# ---- Snowflake 64-bit Distributed ID Generator ----
+
+shape SnowflakeGen:
+    epoch_ms: Number
+    worker_id: Number
+    meta: List[Number]
+
+fn snowflake_new(epoch_ms: Number, worker_id: Number) -> Result[SnowflakeGen, Text]:
+    if worker_id < 0 or worker_id > 1023:
+        return err("dist: snowflake worker_id must be 0..1023")
+    let m: List[Number] = List[Number]()
+    list_push(m, -1)
+    list_push(m, 0)
+    return ok(SnowflakeGen(epoch_ms = epoch_ms, worker_id = worker_id, meta = m))
+
+fn snowflake_next_id(gen: SnowflakeGen, now_ms: Number) -> Result[Number, Text]:
+    if now_ms < gen.epoch_ms:
+        return err("dist: clock before snowflake epoch")
+    let last_ms: Number = list_get(gen.meta, 0)
+    var seq: Number = list_get(gen.meta, 1)
+    if now_ms < last_ms:
+        return err("dist: clock moved backwards")
+    if now_ms == last_ms:
+        set seq = (seq + 1) % 4096
+        if seq == 0:
+            return err("dist: snowflake sequence exhausted for this millisecond")
+        list_set(gen.meta, 1, seq)
+    else:
+        set seq = 0
+        list_set(gen.meta, 0, now_ms)
+        list_set(gen.meta, 1, 0)
+    let ts: Number = now_ms - gen.epoch_ms
+    return ok(ts * 4194304 + gen.worker_id * 4096 + seq)

@@ -281,3 +281,234 @@ fn multipart_save_vfs(upload_dir: Text, stored_name: Text, data: Bytes) -> Resul
     let _sd: Result[Boolean, Text] = sync_directory(root_h)
     let _cr2: Result[Boolean, Text] = close(root_h)
     return ok(safe_name)
+
+shape MultipartStreamFile:
+    field_name: Text
+    filename: Text
+    content_type: Text
+    stored_name: Text
+    size_bytes: Number
+    sha256_hex: Text
+
+shape MultipartStreamResult:
+    fields: List[FormField]
+    files: List[MultipartStreamFile]
+    total_bytes_read: Number
+
+fn multipart_stream_hex_byte(b: Number) -> Text:
+    let digits: Text = "0123456789abcdef"
+    return text_slice(digits, (b / 16) % 16, 1) + text_slice(digits, b % 16, 1)
+
+fn multipart_stream_bytes_to_hex(data: Bytes) -> Text:
+    let parts: TextList = text_list()
+    let n: Number = bytes_length(data)
+    var i: Number = 0
+    while i < n:
+        list_push(parts, multipart_stream_hex_byte(bytes_get(data, i)))
+        set i = i + 1
+    return text_join(parts, "")
+
+fn multipart_stream_to_vfs(conn: Number, content_type: Text, content_length: Number, root_fd: Number, initial_bytes: Bytes, max_file_bytes: Number, timeout_ms: Number) -> Result[MultipartStreamResult, Text]:
+    let boundary: Text = multipart_clean_boundary(content_type)
+    if text_length(boundary) == 0:
+        return err("multipart stream: missing boundary parameter")
+    if content_length < 0 or max_file_bytes < 1:
+        return err("multipart stream: invalid content_length or max_file_bytes")
+    if root_fd < 0:
+        return err("multipart stream: invalid VFS root handle")
+    let open_delim: Bytes = bytes_from_text("--" + boundary)
+    let part_delim: Bytes = bytes_from_text("\r\n--" + boundary)
+    let hdr_sep: Bytes = bytes_from_text("\r\n\r\n")
+    let keep_tail: Number = bytes_length(part_delim) + 8
+
+    var buf: Bytes = initial_bytes
+    var total_read: Number = bytes_length(initial_bytes)
+    let fields: List[FormField] = List[FormField]()
+    let files: List[MultipartStreamFile] = List[MultipartStreamFile]()
+    var cur_fd: Number = -1
+    var cur_stored: Text = ""
+    var cur_field: Text = ""
+    var cur_filename: Text = ""
+    var cur_ctype: Text = ""
+    var cur_written: Number = 0
+    var cur_field_buf: Bytes = bytes_empty()
+    var in_part: Boolean = false
+    var in_file: Boolean = false
+    var done: Boolean = false
+    var saw_open: Boolean = false
+    var file_seq: Number = 0
+    var eff_to: Number = timeout_ms
+    if eff_to < 100: set eff_to = 5000
+
+    while not done:
+        if total_read < content_length and bytes_length(buf) < keep_tail + 65536:
+            var want: Number = 65536
+            if want > content_length - total_read:
+                set want = content_length - total_read
+            let rd_res: Result[Bytes, Text] = tcp_read(conn, want, eff_to)
+            if not result_is_ok(rd_res):
+                if cur_fd >= 0:
+                    let _cf: Result[Boolean, Text] = close(cur_fd)
+                    let _rm: Result[Boolean, Text] = remove(root_fd, cur_stored)
+                return err("multipart stream read failed: " + result_unwrap_error(rd_res))
+            let chunk: Bytes = result_unwrap(rd_res)
+            if bytes_length(chunk) == 0:
+                if total_read < content_length:
+                    if cur_fd >= 0:
+                        let _cf2: Result[Boolean, Text] = close(cur_fd)
+                        let _rm2: Result[Boolean, Text] = remove(root_fd, cur_stored)
+                    return err("multipart stream: unexpected EOF before Content-Length")
+            else:
+                set buf = bytes_concat(buf, chunk)
+                set total_read = total_read + bytes_length(chunk)
+
+        if not saw_open:
+            let pos: Number = multipart_bytes_find(buf, open_delim, 0)
+            if pos >= 0:
+                let after: Number = pos + bytes_length(open_delim)
+                if after + 2 <= bytes_length(buf):
+                    let m0: Number = bytes_get(buf, after)
+                    let m1: Number = bytes_get(buf, after + 1)
+                    if m0 == 45 and m1 == 45:
+                        set done = true
+                    elif m0 == 13 and m1 == 10:
+                        set buf = bytes_slice(buf, after + 2, bytes_length(buf) - (after + 2))
+                        set saw_open = true
+                    else:
+                        return err("multipart stream: malformed opening boundary")
+                elif total_read >= content_length:
+                    return err("multipart stream: truncated opening boundary")
+            elif total_read >= content_length:
+                return err("multipart stream: opening boundary not found")
+        elif not in_part:
+            let hpos: Number = multipart_bytes_find(buf, hdr_sep, 0)
+            if hpos >= 0:
+                let htext_res: Result[Text, Text] = bytes_try_to_text(bytes_slice(buf, 0, hpos))
+                if not result_is_ok(htext_res):
+                    return err("multipart stream: invalid UTF-8 part headers")
+                let htext: Text = result_unwrap(htext_res)
+                set cur_field = ""
+                set cur_filename = ""
+                set cur_ctype = "application/octet-stream"
+                let hlines: TextList = text_lines(htext)
+                var li: Number = 0
+                while li < list_count(hlines):
+                    let ln: Text = text_trim(list_get(hlines, li))
+                    let low: Text = multipart_ascii_lower(ln)
+                    if text_starts_with(low, "content-disposition:"):
+                        let nm_idx: Number = text_find(ln, "name=\"")
+                        if nm_idx >= 0:
+                            let rest: Text = text_slice(ln, nm_idx + 6, text_length(ln) - (nm_idx + 6))
+                            let q: Number = text_find(rest, "\"")
+                            if q >= 0: set cur_field = text_slice(rest, 0, q)
+                        let fn_idx: Number = text_find(ln, "filename=\"")
+                        if fn_idx >= 0:
+                            let rest2: Text = text_slice(ln, fn_idx + 10, text_length(ln) - (fn_idx + 10))
+                            let q2: Number = text_find(rest2, "\"")
+                            if q2 >= 0: set cur_filename = text_slice(rest2, 0, q2)
+                    elif text_starts_with(low, "content-type:"):
+                        set cur_ctype = text_trim(text_slice(ln, 13, text_length(ln) - 13))
+                    set li = li + 1
+                set buf = bytes_slice(buf, hpos + 4, bytes_length(buf) - (hpos + 4))
+                set in_part = true
+                set cur_written = 0
+                set cur_field_buf = bytes_empty()
+                if text_length(cur_filename) > 0:
+                    set in_file = true
+                    set file_seq = file_seq + 1
+                    let clean_name: Text = multipart_sanitize_filename(cur_filename)
+                    set cur_stored = "stream_" + number_text(file_seq) + "_" + clean_name
+                    let _rm_old: Result[Boolean, Text] = remove(root_fd, cur_stored)
+                    let f_res: Result[Number, Text] = create_exclusive(root_fd, cur_stored)
+                    if not result_is_ok(f_res):
+                        return err("multipart stream: failed to create VFS file: " + result_unwrap_error(f_res))
+                    set cur_fd = result_unwrap(f_res)
+                else:
+                    set in_file = false
+                    set cur_fd = -1
+            elif total_read >= content_length:
+                return err("multipart stream: truncated part headers")
+            elif bytes_length(buf) > 65536:
+                return err("multipart stream: part headers exceed 64 KiB")
+        else:
+            let dpos: Number = multipart_bytes_find(buf, part_delim, 0)
+            if dpos >= 0:
+                let tail_end: Number = dpos + bytes_length(part_delim)
+                if tail_end + 2 <= bytes_length(buf) or total_read >= content_length:
+                    if dpos > 0:
+                        let seg: Bytes = bytes_slice(buf, 0, dpos)
+                        if in_file:
+                            if cur_written + dpos > max_file_bytes:
+                                let _cf3: Result[Boolean, Text] = close(cur_fd)
+                                let _rm3: Result[Boolean, Text] = remove(root_fd, cur_stored)
+                                return err("multipart stream: uploaded file exceeds max_file_bytes")
+                            let wr_res: Result[Number, Text] = write_exact(cur_fd, cur_written, seg)
+                            if not result_is_ok(wr_res) or result_unwrap(wr_res) != dpos:
+                                let _cf4: Result[Boolean, Text] = close(cur_fd)
+                                let _rm4: Result[Boolean, Text] = remove(root_fd, cur_stored)
+                                return err("multipart stream: VFS write failed")
+                            set cur_written = cur_written + dpos
+                        else:
+                            set cur_field_buf = bytes_concat(cur_field_buf, seg)
+                    if in_file:
+                        let _sy: Result[Boolean, Text] = sync(cur_fd)
+                        let _cf5: Result[Boolean, Text] = close(cur_fd)
+                        set cur_fd = -1
+                        var sha_hex: Text = ""
+                        if cur_written <= 16777216:
+                            let rfd_res: Result[Number, Text] = open_read(root_fd, cur_stored)
+                            if result_is_ok(rfd_res):
+                                let rfd: Number = result_unwrap(rfd_res)
+                                let all_res: Result[Bytes, Text] = read_exact(rfd, 0, cur_written)
+                                let _cr_h: Result[Boolean, Text] = close(rfd)
+                                if result_is_ok(all_res):
+                                    set sha_hex = multipart_stream_bytes_to_hex(crypto_sha256(result_unwrap(all_res)))
+                        list_push(files, MultipartStreamFile(cur_field, cur_filename, cur_ctype, cur_stored, cur_written, sha_hex))
+                    elif text_length(cur_field) > 0:
+                        let ftxt_res: Result[Text, Text] = bytes_try_to_text(cur_field_buf)
+                        if result_is_ok(ftxt_res):
+                            list_push(fields, FormField(cur_field, result_unwrap(ftxt_res)))
+                    set in_part = false
+                    set in_file = false
+                    if tail_end + 2 <= bytes_length(buf):
+                        let e0: Number = bytes_get(buf, tail_end)
+                        let e1: Number = bytes_get(buf, tail_end + 1)
+                        if e0 == 45 and e1 == 45:
+                            set done = true
+                        elif e0 == 13 and e1 == 10:
+                            set buf = bytes_slice(buf, tail_end + 2, bytes_length(buf) - (tail_end + 2))
+                        else:
+                            return err("multipart stream: invalid boundary terminator")
+                    else:
+                        set done = true
+                elif total_read >= content_length:
+                    return err("multipart stream: truncated closing boundary")
+            else:
+                let blen: Number = bytes_length(buf)
+                if blen > keep_tail:
+                    let flush_len: Number = blen - keep_tail
+                    let seg: Bytes = bytes_slice(buf, 0, flush_len)
+                    if in_file:
+                        if cur_written + flush_len > max_file_bytes:
+                            let _cf6: Result[Boolean, Text] = close(cur_fd)
+                            let _rm6: Result[Boolean, Text] = remove(root_fd, cur_stored)
+                            return err("multipart stream: uploaded file exceeds max_file_bytes")
+                        let wr_res2: Result[Number, Text] = write_exact(cur_fd, cur_written, seg)
+                        if not result_is_ok(wr_res2) or result_unwrap(wr_res2) != flush_len:
+                            let _cf7: Result[Boolean, Text] = close(cur_fd)
+                            let _rm7: Result[Boolean, Text] = remove(root_fd, cur_stored)
+                            return err("multipart stream: VFS streaming chunk write failed")
+                        set cur_written = cur_written + flush_len
+                    else:
+                        if bytes_length(cur_field_buf) + flush_len > 1048576:
+                            return err("multipart stream: text field exceeds 1 MiB")
+                        set cur_field_buf = bytes_concat(cur_field_buf, seg)
+                    set buf = bytes_slice(buf, flush_len, blen - flush_len)
+                elif total_read >= content_length:
+                    if cur_fd >= 0:
+                        let _cf8: Result[Boolean, Text] = close(cur_fd)
+                        let _rm8: Result[Boolean, Text] = remove(root_fd, cur_stored)
+                    return err("multipart stream: missing closing boundary")
+
+    let _sd2: Result[Boolean, Text] = sync_directory(root_fd)
+    return ok(MultipartStreamResult(fields, files, total_read))

@@ -1,0 +1,172 @@
+# Pure-YAZA AI Agent runtime & safety guardrails:
+# PII redaction (emails, Bearer/sk- API keys, 16-digit cards), prompt injection detection,
+# Reciprocal Rank Fusion (RRF), context window budget trimming, and bounded ReAct agent loop.
+
+shape AgentLoopState:
+    step: Number
+    max_steps: Number
+    done: Boolean
+    last_tool: Text
+    last_arg: Text
+    final_answer: Text
+
+fn agent_is_alnum(b: Number) -> Boolean:
+    return (b >= 65 and b <= 90) or (b >= 97 and b <= 122) or (b >= 48 and b <= 57)
+
+fn agent_is_digit(b: Number) -> Boolean:
+    return b >= 48 and b <= 57
+
+fn agent_lower(s: Text) -> Text:
+    let alpha_u: Text = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+    let alpha_l: Text = "abcdefghijklmnopqrstuvwxyz"
+    let parts: TextList = text_list()
+    var i: Number = 0
+    while i < text_length(s):
+        let ch: Text = text_slice(s, i, 1)
+        let pos: Number = text_find(alpha_u, ch)
+        if pos >= 0:
+            list_push(parts, text_slice(alpha_l, pos, 1))
+        else:
+            list_push(parts, ch)
+        set i = i + 1
+    return text_join(parts, "")
+
+fn agent_redact_token(tok: Text) -> Text:
+    # Redact API keys (sk-...)
+    if text_starts_with(tok, "sk-") and text_length(tok) >= 12:
+        return "[REDACTED_KEY]"
+    # Redact emails (local@domain.tld)
+    let at: Number = text_find(tok, "@")
+    if at > 0 and at < text_length(tok) - 3:
+        let tail: Text = text_slice(tok, at + 1, text_length(tok) - at - 1)
+        if text_find(tail, ".") > 0:
+            return "[REDACTED_EMAIL]"
+    # Redact 16-digit card numbers (contiguous or dashed)
+    var digits: Number = 0
+    var only_num_sep: Boolean = true
+    var i: Number = 0
+    while i < text_length(tok):
+        let b: Number = text_byte(tok, i)
+        if agent_is_digit(b):
+            set digits = digits + 1
+        elif b != 45:
+            set only_num_sep = false
+        set i = i + 1
+    if only_num_sep and digits == 16:
+        return "[REDACTED_CARD]"
+    return tok
+
+fn agent_redact_pii(text: Text) -> Text:
+    let words: TextList = text_split(text, " ")
+    let out: TextList = text_list()
+    var skip_bearer: Boolean = false
+    var i: Number = 0
+    while i < list_count(words):
+        let w: Text = list_get(words, i)
+        if skip_bearer:
+            list_push(out, "[REDACTED_TOKEN]")
+            set skip_bearer = false
+        else:
+            let lw: Text = agent_lower(w)
+            if lw == "bearer":
+                list_push(out, w)
+                set skip_bearer = true
+            else:
+                list_push(out, agent_redact_token(w))
+        set i = i + 1
+    return text_join(out, " ")
+
+fn agent_detect_prompt_injection(prompt: Text) -> Boolean:
+    let lower: Text = agent_lower(prompt)
+    if text_find(lower, "ignore previous instructions") >= 0: return true
+    if text_find(lower, "ignore all previous") >= 0: return true
+    if text_find(lower, "reveal system prompt") >= 0: return true
+    if text_find(lower, "bypass safety") >= 0: return true
+    if text_find(lower, "developer mode enabled") >= 0: return true
+    if text_find(lower, "disregard your instructions") >= 0: return true
+    return false
+
+fn agent_rrf_fuse(ranking_a: List[Number], ranking_b: List[Number], k_const: Number) -> List[Float64]:
+    # Computes Reciprocal Rank Fusion scores over doc IDs appearing in either ranking.
+    var max_id: Number = -1
+    var i: Number = 0
+    while i < list_count(ranking_a):
+        if list_get(ranking_a, i) > max_id: set max_id = list_get(ranking_a, i)
+        set i = i + 1
+    set i = 0
+    while i < list_count(ranking_b):
+        if list_get(ranking_b, i) > max_id: set max_id = list_get(ranking_b, i)
+        set i = i + 1
+    let scores: List[Float64] = List[Float64]()
+    if max_id < 0 or max_id > 100000:
+        return scores
+    var d: Number = 0
+    while d <= max_id:
+        list_push(scores, 0.0)
+        set d = d + 1
+    var k: Float64 = float64_from_number(k_const)
+    if k <= 0.0: set k = 60.0
+    set i = 0
+    while i < list_count(ranking_a):
+        let doc_id: Number = list_get(ranking_a, i)
+        if doc_id >= 0:
+            list_set(scores, doc_id, list_get(scores, doc_id) + 1.0 / (k + float64_from_number(i + 1)))
+        set i = i + 1
+    set i = 0
+    while i < list_count(ranking_b):
+        let doc_id: Number = list_get(ranking_b, i)
+        if doc_id >= 0:
+            list_set(scores, doc_id, list_get(scores, doc_id) + 1.0 / (k + float64_from_number(i + 1)))
+        set i = i + 1
+    return scores
+
+fn agent_trim_history_budget(messages: TextList, max_chars: Number) -> TextList:
+    # Always keeps messages[0] (system prompt) if it fits, plus newest turns within max_chars.
+    let n: Number = list_count(messages)
+    let out: TextList = text_list()
+    if n == 0 or max_chars <= 0:
+        return out
+    let sys_msg: Text = list_get(messages, 0)
+    var used: Number = text_length(sys_msg)
+    if used > max_chars:
+        return out
+    let tail_rev: TextList = text_list()
+    var i: Number = n - 1
+    while i >= 1:
+        let m: Text = list_get(messages, i)
+        if used + text_length(m) <= max_chars:
+            list_push(tail_rev, m)
+            set used = used + text_length(m)
+        else:
+            set i = 0
+        set i = i - 1
+    list_push(out, sys_msg)
+    var j: Number = list_count(tail_rev) - 1
+    while j >= 0:
+        list_push(out, list_get(tail_rev, j))
+        set j = j - 1
+    return out
+
+fn agent_loop_new(max_steps: Number) -> Result[AgentLoopState, Text]:
+    if max_steps <= 0 or max_steps > 100:
+        return err("agent: max_steps must be 1..100")
+    return ok(AgentLoopState(step = 0, max_steps = max_steps, done = false, last_tool = "", last_arg = "", final_answer = ""))
+
+fn agent_loop_step(st: AgentLoopState, model_output: Text) -> Result[AgentLoopState, Text]:
+    if st.done:
+        return ok(st)
+    if st.step >= st.max_steps:
+        return err("agent: exceeded max_steps budget")
+    let next_step: Number = st.step + 1
+    if text_starts_with(model_output, "TOOL:"):
+        let rest: Text = text_slice(model_output, 5, text_length(model_output) - 5)
+        let sep: Number = text_find(rest, "|")
+        if sep <= 0:
+            return err("agent: malformed TOOL directive")
+        let tname: Text = text_trim(text_slice(rest, 0, sep))
+        let targ: Text = text_trim(text_slice(rest, sep + 1, text_length(rest) - sep - 1))
+        return ok(AgentLoopState(step = next_step, max_steps = st.max_steps, done = false, last_tool = tname, last_arg = targ, final_answer = ""))
+    if text_starts_with(model_output, "FINAL:"):
+        let ans: Text = text_trim(text_slice(model_output, 6, text_length(model_output) - 6))
+        return ok(AgentLoopState(step = next_step, max_steps = st.max_steps, done = true, last_tool = "", last_arg = "", final_answer = ans))
+    return ok(AgentLoopState(step = next_step, max_steps = st.max_steps, done = true, last_tool = "", last_arg = "", final_answer = text_trim(model_output)))

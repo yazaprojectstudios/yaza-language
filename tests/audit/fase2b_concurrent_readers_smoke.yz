@@ -1,0 +1,85 @@
+# Concurrent readonly reader clone smoke + TSan safety verification (Fase 2B.2)
+use "std/async"
+use "std/fs"
+use "std/time"
+use "../../yazabase/catalog_init_v1"
+use "../../yazabase/session_v1"
+use "../../yazabase/storage_v1"
+use "../../yazabase/wal_v1"
+
+async fn reader_worker(sess: YazaDbSessionV1, worker_id: Number, iters: Number) -> Number:
+    var sum: Number = 0
+    var i: Number = 0
+    let sql: Text = "SELECT price_cents FROM catalog WHERE id = $1"
+    while i < iters:
+        let rid: Number = ((worker_id * 131 + i * 7) % 1000) + 1
+        var val: Number = 0
+        arena_scope 1048576:
+            let p: YazaSqlValueV1 = YazaSqlValueV1(3, rid, 0.0, false, "", bytes_empty(), false, -1, -1, false)
+            let rr: Result[YazaDbSessionStatementV1, Text] = yaza_db_session_execute_v1(sess, sql, [p])
+            if not result_is_ok(rr):
+                fail("reader_worker failed: " + result_unwrap_error(rr))
+            let qr: YazaSqlQueryResultV1 = option_unwrap(result_unwrap(rr).statement.query_result)
+            set val = list_get(list_get(qr.rows, 0), 0).integer_value
+        set sum = sum + val
+        set i = i + 1
+    return sum
+
+start:
+    let dir: Text = "/tmp/fase2b_conc_readers_" + number_text(monotonic_ns())
+    let _dc: Number = directory_create(dir)
+    let root: Number = result_unwrap(root_open(dir))
+    let boot: YazaDbCatalogBootstrapV1 = result_unwrap(yaza_db_catalog_create_v1(root, "conc.ydb"))
+    let _wc: Boolean = result_unwrap(yaza_db_wal_log_close_v1(boot.wal))
+    let _sc: Boolean = result_unwrap(yaza_db_storage_close_v1(boot.storage))
+    var sess: YazaDbSessionV1 = result_unwrap(yaza_db_session_open_v1(root, "conc.ydb"))
+    let empty_p: List[YazaSqlValueV1] = List[YazaSqlValueV1]()
+    set sess = result_unwrap(yaza_db_session_execute_v1(sess, "CREATE TABLE catalog (id INTEGER PRIMARY KEY, price_cents INTEGER, title TEXT)", empty_p)).session
+    var b: Number = 0
+    while b < 10:
+        let parts: TextList = text_list()
+        list_push(parts, "INSERT INTO catalog (id, price_cents, title) VALUES ")
+        var r: Number = 0
+        while r < 100:
+            let rid: Number = b * 100 + r + 1
+            if r > 0: list_push(parts, ",")
+            list_push(parts, "(" + number_text(rid) + "," + number_text(rid * 10) + ",'item-" + number_text(rid) + "')")
+            set r = r + 1
+        set sess = result_unwrap(yaza_db_session_execute_v1(sess, text_join(parts, ""), empty_p)).session
+        set b = b + 1
+
+    set sess = result_unwrap(yaza_db_session_warm_buffer_pool_v1(sess))
+    let wp: YazaSqlValueV1 = YazaSqlValueV1(3, 500, 0.0, false, "", bytes_empty(), false, -1, -1, false)
+    set sess = result_unwrap(yaza_db_session_execute_v1(sess, "SELECT price_cents FROM catalog WHERE id = $1", [wp])).session
+
+    var expected_total: Number = 0
+    var wi: Number = 0
+    while wi < 8:
+        var i: Number = 0
+        while i < 1000:
+            let rid: Number = ((wi * 131 + i * 7) % 1000) + 1
+            set expected_total = expected_total + rid * 10
+            set i = i + 1
+        set wi = wi + 1
+
+    let tasks: List[Task[Number]] = List[Task[Number]]()
+    let t0: Number = monotonic_ns()
+    set wi = 0
+    while wi < 8:
+        let reader: YazaDbSessionV1 = result_unwrap(yaza_db_session_clone_readonly_reader_v1(sess))
+        list_push(tasks, spawn reader_worker(reader, wi, 1000))
+        set wi = wi + 1
+
+    var got_total: Number = 0
+    set wi = 0
+    while wi < 8:
+        set got_total = got_total + await list_get(tasks, wi)
+        set wi = wi + 1
+    let t1: Number = monotonic_ns()
+    let elapsed_ms: Float64 = float64_from_number(t1 - t0) / 1000000.0
+    if got_total != expected_total:
+        fail("checksum mismatch: got " + number_text(got_total) + " expected " + number_text(expected_total))
+
+    let _cl: Boolean = result_unwrap(yaza_db_session_close_v1(sess))
+    let _rm: Number = test_temp_directory_remove(dir)
+    say "fase2b_concurrent_readers_smoke: PASS (8x1000=8000 reads in " + float64_text(elapsed_ms) + " ms, checksum=" + number_text(got_total) + ")"

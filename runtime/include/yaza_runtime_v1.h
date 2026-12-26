@@ -234,6 +234,8 @@ int32_t yaza_net_v1_peer_is_loopback(int64_t connection, char **out_error);
 int32_t yaza_net_v1_peer_ip_bytes(int64_t connection, YazaBytesV1 *out_bytes, char **out_error);
 int32_t yaza_net_v1_tls_is_active(int64_t connection, char **out_error);
 int32_t yaza_net_v1_tls_client_with_ca(int64_t connection, const YazaTextV1 *host, const YazaTextV1 *root_cert, int64_t timeout_ms, char **out_error);
+int32_t yaza_net_v1_tls_server_upgrade(int64_t connection, const YazaTextV1 *cert_path, const YazaTextV1 *key_path, const YazaTextV1 *client_ca_path, int64_t timeout_ms, char **out_error);
+int32_t yaza_net_v1_tls_client_mtls(int64_t connection, const YazaTextV1 *host, const YazaTextV1 *root_cert, const YazaTextV1 *client_cert, const YazaTextV1 *client_key, int64_t timeout_ms, char **out_error);
 int32_t yaza_net_v1_pg_set_cancel_key(int64_t connection, int64_t pid, int64_t secret, char **out_error);
 int32_t yaza_net_v1_pg_cancel(int64_t connection, int64_t timeout_ms, char **out_error);
 /* Non-blocking Multi-Reactor HTTP/1.1 Server Engine (SO_REUSEPORT + kqueue/epoll). */
@@ -481,6 +483,8 @@ int64_t yaza_bytes_v1_zeroize(unsigned char *data, uint64_t length);
 /* CRC32C (Castagnoli), reflected polynomial 0x82f63b78, init/final XOR 0xffffffff. */
 uint64_t yaza_bytes_v1_crc32c(const unsigned char *data, uint64_t length);
 uint64_t yaza_bytes_v1_crc32c_zeroed_range(const unsigned char *data, uint64_t length, int64_t zero_offset, int64_t zero_length);
+/* CRC32 (IEEE 802.3), reflected polynomial 0xedb88320, slicing-by-8. */
+uint64_t yaza_bytes_v1_crc32_ieee(const unsigned char *data, uint64_t length);
 uint64_t yaza_bytes_v1_ydbv1_checksum(const unsigned char *data, uint64_t length);
 uint64_t yaza_bytes_v1_ydbv1_checksum_zeroed_range(const unsigned char *data, uint64_t length, int64_t zero_offset, int64_t zero_length);
 int64_t yaza_bytes_v1_ydbv1_leaf_direct_agg(const unsigned char *page, uint64_t page_len, unsigned char *state, uint64_t state_len);
@@ -626,6 +630,35 @@ int32_t yaza_list_v1_try_get_typed(void *list, int64_t index, const char *collec
 int64_t yaza_list_v1_set_typed(void *list, int64_t index, const void *value, const char *collection_type, uint64_t element_size);
 /* Returns 0 for an invalid index or when copy-on-write/Text storage cannot be allocated. */
 int32_t yaza_list_v1_try_set_typed(void *list, int64_t index, const void *value, const char *collection_type, uint64_t element_size);
+
+/* Hardware compute accelerator v1 (Apple Metal GPU / Accelerate AMX / dynamic CUDA / C11 tiled CPU) */
+YazaTextV1 *yaza_accel_v1_backend_info(void);
+int64_t yaza_accel_v1_matmul_f64(void *a_list_ptr, void *b_list_ptr, void *out_list_ptr, void *meta_list_ptr);
+int64_t yaza_accel_v1_matmul_f32_bytes(const unsigned char *a_data, uint64_t a_len,
+                                       const unsigned char *b_data, uint64_t b_len,
+                                       unsigned char *out_data, uint64_t out_len,
+                                       void *meta_list_ptr);
+
+/* Dynamic C-FFI v1 extensions */
+int64_t yaza_ffi_v1_register_c_callback(void *fn_ptr);
+int64_t yaza_ffi_v1_sym_addr(int64_t sym_handle);
+int64_t yaza_ffi_v1_call_ptr_list(int64_t fn_ptr, const void *args_list_ptr);
+int64_t yaza_ffi_v1_mem_write_bytes(int64_t ptr, int64_t offset, const unsigned char *data, uint64_t len);
+
+/* Hardware I/O v1 (POSIX Serial/RS-485 + Linux SocketCAN/I2C/SPI/GPIO) */
+int32_t yaza_hw_v1_open(int64_t kind, const YazaTextV1 *path,
+                        int64_t a0, int64_t a1, int64_t a2,
+                        int64_t *out_handle, char **out_error);
+int32_t yaza_hw_v1_xfer(int64_t handle, int64_t op,
+                        const unsigned char *tx, uint64_t tx_len,
+                        int64_t rx_len, int64_t timeout_ms,
+                        YazaBytesV1 *out_bytes, char **out_error);
+int32_t yaza_hw_v1_close(int64_t handle);
+
+/* Soft-RT / Linux RT-PREEMPT v1 */
+int32_t yaza_rt_preempt_v1_configure(int64_t priority, int64_t mlock_flag, int64_t cpu_pin,
+                                     YazaTextV1 **out_info, char **out_error);
+int64_t yaza_rt_preempt_v1_sleep_until_ns(int64_t target_monotonic_ns);
 
 #if defined(__cplusplus)
 }

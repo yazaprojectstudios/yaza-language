@@ -1,0 +1,138 @@
+# YAZA Standard Library — Lightweight Neural Network & Transformer Inference Layers (Zero External Dependencies).
+# Built directly on std/ai/tensor for Linear, 2-layer MLP, RMSNorm, SwiGLU FFN, Scaled Dot-Product Attention,
+# Conv2D (valid), MaxPool2D, and Softmax classification.
+
+use "std/ai/tensor"
+
+shape LinearLayer:
+    in_features: Number
+    out_features: Number
+    weight: Tensor
+    bias: Tensor
+
+shape NnPrediction:
+    class_index: Number
+    confidence: Float64
+
+fn nn_linear_new(in_features: Number, out_features: Number, weights_row_major: List[Float64], bias_values: List[Float64]) -> Result[LinearLayer, Text]:
+    if in_features <= 0 or out_features <= 0:
+        return err("nn_linear_new requires positive feature dimensions")
+    let w_dims: List[Number] = [in_features, out_features]
+    let b_dims: List[Number] = [out_features]
+    let w: Tensor = tensor_from_list(w_dims, weights_row_major)?
+    let b: Tensor = tensor_from_list(b_dims, bias_values)?
+    return ok(LinearLayer(in_features, out_features, w, b))
+
+fn nn_linear_forward(layer: LinearLayer, x: Tensor) -> Result[Tensor, Text]:
+    let mm: Tensor = tensor_matmul(x, layer.weight)?
+    return tensor_add_bias_2d(mm, layer.bias)
+
+fn nn_mlp_2layer_forward(l1: LinearLayer, l2: LinearLayer, x: Tensor) -> Result[Tensor, Text]:
+    let h1: Tensor = nn_linear_forward(l1, x)?
+    let a1: Tensor = tensor_relu(h1)
+    let h2: Tensor = nn_linear_forward(l2, a1)?
+    return ok(tensor_softmax(h2))
+
+# RMSNorm layer with learned per-feature scale weights
+fn nn_rmsnorm_forward(input: Tensor, weight: List[Float64], eps: Float64) -> Result[Tensor, Text]:
+    let normed: Tensor = tensor_rms_norm(input, eps)?
+    let rank: Number = list_count(normed.dims)
+    var rows: Number = 1
+    var cols: Number = list_get(normed.dims, 0)
+    if rank == 2:
+        set rows = list_get(normed.dims, 0)
+        set cols = list_get(normed.dims, 1)
+    if list_count(weight) != cols:
+        return err("nn_rmsnorm_forward weight length must match last dimension")
+    let out: List[Float64] = List[Float64]()
+    let _res: Boolean = list_try_reserve(out, rows * cols)
+    var r: Number = 0
+    while r < rows:
+        let off: Number = r * cols
+        var c: Number = 0
+        while c < cols:
+            list_push(out, list_get(normed.data, off + c) * list_get(weight, c))
+            set c = c + 1
+        set r = r + 1
+    return ok(Tensor(normed.dims, out))
+
+# Modern LLM SwiGLU FFN block: w_down(silu(w_gate(x)) * w_up(x))
+fn nn_swiglu_forward(x: Tensor, w_gate: LinearLayer, w_up: LinearLayer, w_down: LinearLayer) -> Result[Tensor, Text]:
+    let gated: Tensor = tensor_silu(nn_linear_forward(w_gate, x)?)
+    let up: Tensor = nn_linear_forward(w_up, x)?
+    let hidden: Tensor = tensor_mul(gated, up)?
+    return nn_linear_forward(w_down, hidden)
+
+# Transformer Scaled Dot-Product Self/Cross Attention wrapper
+fn nn_attention_forward(q: Tensor, k: Tensor, v: Tensor) -> Result[Tensor, Text]:
+    return tensor_scaled_dot_product_attention(q, k, v)
+
+fn nn_predict_class(probs: Tensor) -> NnPrediction:
+    let idx: Number = tensor_argmax(probs)
+    if idx < 0:
+        return NnPrediction(-1, 0.0)
+    return NnPrediction(idx, list_get(probs.data, idx))
+
+# 2D valid convolution over single-channel 2D input and 2D kernel
+fn nn_conv2d_valid(input: Tensor, kernel: Tensor) -> Result[Tensor, Text]:
+    if list_count(input.dims) != 2 or list_count(kernel.dims) != 2:
+        return err("nn_conv2d_valid requires 2D input and 2D kernel tensors")
+    let ih: Number = list_get(input.dims, 0)
+    let iw: Number = list_get(input.dims, 1)
+    let kh: Number = list_get(kernel.dims, 0)
+    let kw: Number = list_get(kernel.dims, 1)
+    if kh > ih or kw > iw:
+        return err("nn_conv2d_valid kernel exceeds input size")
+    let oh: Number = ih - kh + 1
+    let ow: Number = iw - kw + 1
+    let out_dims: List[Number] = [oh, ow]
+    let out: Tensor = tensor_zeros(out_dims)?
+    var y: Number = 0
+    while y < oh:
+        var x: Number = 0
+        while x < ow:
+            var acc: Float64 = 0.0
+            var ky: Number = 0
+            while ky < kh:
+                var kx: Number = 0
+                while kx < kw:
+                    set acc = acc + tensor_get_2d(input, y + ky, x + kx) * tensor_get_2d(kernel, ky, kx)
+                    set kx = kx + 1
+                set ky = ky + 1
+            let _s: Boolean = tensor_set_2d(out, y, x, acc)
+            set x = x + 1
+        set y = y + 1
+    return ok(out)
+
+# 2D MaxPool with square window pool_size and non-overlapping stride = pool_size
+fn nn_maxpool2d(input: Tensor, pool_size: Number) -> Result[Tensor, Text]:
+    if list_count(input.dims) != 2:
+        return err("nn_maxpool2d requires a 2D tensor")
+    if pool_size <= 0:
+        return err("nn_maxpool2d pool_size must be positive")
+    let ih: Number = list_get(input.dims, 0)
+    let iw: Number = list_get(input.dims, 1)
+    let oh: Number = ih / pool_size
+    let ow: Number = iw / pool_size
+    if oh <= 0 or ow <= 0:
+        return err("nn_maxpool2d pool_size exceeds input dimensions")
+    let out_dims: List[Number] = [oh, ow]
+    let out: Tensor = tensor_zeros(out_dims)?
+    var y: Number = 0
+    while y < oh:
+        var x: Number = 0
+        while x < ow:
+            var max_v: Float64 = tensor_get_2d(input, y * pool_size, x * pool_size)
+            var py: Number = 0
+            while py < pool_size:
+                var px: Number = 0
+                while px < pool_size:
+                    let v: Float64 = tensor_get_2d(input, y * pool_size + py, x * pool_size + px)
+                    if v > max_v:
+                        set max_v = v
+                    set px = px + 1
+                set py = py + 1
+            let _s: Boolean = tensor_set_2d(out, y, x, max_v)
+            set x = x + 1
+        set y = y + 1
+    return ok(out)

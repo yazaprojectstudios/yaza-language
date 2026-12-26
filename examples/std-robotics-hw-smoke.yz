@@ -1,0 +1,251 @@
+use "std/math"
+use "std/robotics/kinematics"
+use "std/robotics/control"
+use "std/robotics/filter"
+use "std/robotics/path"
+use "std/hw/nmea"
+use "std/hw/modbus"
+use "std/hw/can"
+use "std/hw/mavlink"
+use "std/hw/hal"
+
+fn test_kinematics_control_filter_path() -> Result[Boolean, Text]:
+    # 1. Vec3 & Quaternion Euler round-trip + rotation
+    let v1: Vec3 = Vec3(1.0, 2.0, 3.0)
+    let v2: Vec3 = Vec3(4.0, 5.0, 6.0)
+    assert(vec3_dot(v1, v2) == 32.0)
+    let cross: Vec3 = vec3_cross(Vec3(1.0, 0.0, 0.0), Vec3(0.0, 1.0, 0.0))
+    assert(math_abs_float64(cross.z - 1.0) < 0.0001)
+    let q: Quaternion = quat_from_euler(0.2, -0.3, 0.5)
+    assert(math_abs_float64(quat_norm(q) - 1.0) < 0.0001)
+    let e: Vec3 = quat_to_euler(q)
+    assert(math_abs_float64(e.x - 0.2) < 0.001)
+    assert(math_abs_float64(e.y + 0.3) < 0.001)
+    assert(math_abs_float64(e.z - 0.5) < 0.001)
+    let q_yaw90: Quaternion = quat_from_euler(0.0, 0.0, math_pi() * 0.5)
+    let rot_v: Vec3 = quat_rotate_vec3(q_yaw90, Vec3(1.0, 0.0, 0.0))
+    assert(math_abs_float64(rot_v.x) < 0.0001 and math_abs_float64(rot_v.y - 1.0) < 0.0001)
+
+    # Pose2D/3D + Diff-drive odometry
+    let p0: Pose2D = Pose2D(0.0, 0.0, 0.0)
+    let p1: Pose2D = diff_drive_odometry(p0, 1.0, 1.0, 0.5, 2.0)?
+    assert(math_abs_float64(p1.x - 2.0) < 0.0001 and math_abs_float64(p1.y) < 0.0001)
+    let p3: Pose3D = Pose3D(Vec3(1.0, 2.0, 3.0), q_yaw90)
+    let pt3: Vec3 = pose3d_transform_point(p3, Vec3(1.0, 0.0, 0.0))
+    assert(math_abs_float64(pt3.x - 1.0) < 0.0001 and math_abs_float64(pt3.y - 3.0) < 0.0001)
+
+    # 2-link planar arm FK/IK round-trip + unreachable check
+    let ik: Vec3 = planar2_ik(1.0, 1.0, 1.0, 1.0, false)?
+    let fk: Vec3 = planar2_fk(1.0, 1.0, ik.x, ik.y)
+    assert(math_abs_float64(fk.x - 1.0) < 0.001 and math_abs_float64(fk.y - 1.0) < 0.001)
+    assert(not result_is_ok(planar2_ik(1.0, 1.0, 5.0, 5.0, false)))
+
+    # 2. PID convergence + trapezoid profile + pure pursuit
+    var pid: PidController = pid_new(2.0, 0.1, 0.05, -10.0, 10.0, 2.0)
+    var pos: Float64 = 0.0
+    var s: Number = 0
+    while s < 160:
+        let step_r: PidStepResult = pid_step(pid, 10.0, pos, 0.05)?
+        set pid = step_r.controller
+        set pos = pos + step_r.output * 0.05
+        set s = s + 1
+    assert(math_abs_float64(pos - 10.0) < 0.2)
+    assert(not result_is_ok(pid_step(pid, 1.0, 0.0, 0.0)))
+    let ms: MotionSample = trapezoid_profile_sample(10.0, 2.0, 1.0, 3.0)?
+    assert(math_abs_float64(ms.velocity - 2.0) < 0.0001)
+    let kappa: Float64 = pure_pursuit_curvature(Pose2D(0.0, 0.0, 0.0), 1.0, 1.0, 2.0)?
+    assert(math_abs_float64(kappa - 0.5) < 0.0001)
+
+    # 3. Filters: Kalman1D, Complementary IMU, Madgwick 6-DOF IMU, EMA/MA/Median3
+    var kf: Kalman1D = kalman1d_new(0.0, 1.0, 0.01, 0.25)
+    let p_init: Float64 = kf.p
+    var k: Number = 0
+    while k < 15:
+        set kf = kalman1d_predict(kf, 0.0)
+        set kf = kalman1d_update(kf, 5.0)
+        set k = k + 1
+    assert(kf.p < p_init and math_abs_float64(kf.x - 5.0) < 0.5)
+
+    var comp: ComplementaryImu = complementary_imu_new(0.9)
+    set comp = complementary_imu_update(comp, 0.0, 0.0, 9.81, 0.0, 0.0, 0.01)?
+    assert(math_abs_float64(comp.roll) < 0.01 and math_abs_float64(comp.pitch) < 0.01)
+
+    var mad: MadgwickState = madgwick_new(0.1)
+    set k = 0
+    while k < 20:
+        set mad = madgwick_imu_update(mad, 0.0, 0.0, 0.1, 0.0, 0.0, 9.81, 0.01)?
+        set k = k + 1
+    assert(math_abs_float64(quat_norm(mad.q) - 1.0) < 0.0001)
+
+    let noisy: List[Float64] = [1.0, 100.0, 1.0, 1.0, 1.0]
+    let med: List[Float64] = filter_median3(noisy)
+    assert(list_get(med, 1) == 1.0)
+    let ema: List[Float64] = filter_ema(noisy, 0.5)
+    assert(list_count(ema) == 5)
+    let ma: List[Float64] = filter_moving_average(noisy, 3)
+    assert(list_count(ma) == 5)
+
+    # 4. A* path planning around a wall + unreachable grid
+    let grid: GridMap2D = grid_new(10, 10)?
+    var wy: Number = 0
+    while wy < 7:
+        let _ob: Boolean = grid_set_obstacle(grid, 4, wy, true)
+        set wy = wy + 1
+    let path: List[GridPoint] = astar_plan_2d(grid, 1, 1, 8, 1, false)?
+    assert(list_count(path) > 10)
+    let last_pt: GridPoint = list_get(path, list_count(path) - 1)
+    assert(last_pt.x == 8 and last_pt.y == 1)
+    # Seal wall completely -> must return err
+    set wy = 7
+    while wy < 10:
+        let _ob2: Boolean = grid_set_obstacle(grid, 4, wy, true)
+        set wy = wy + 1
+    assert(not result_is_ok(astar_plan_2d(grid, 1, 1, 8, 1, false)))
+    return ok(true)
+
+fn test_hw_protocols_and_hal() -> Result[Boolean, Text]:
+    # 1. NMEA-0183 golden GGA + RMC sentences
+    let gga: Text = "$GPGGA,123519,4807.038,N,01131.000,E,1,08,0.9,545.4,M,46.9,M,,*47"
+    assert(nmea_verify(gga))
+    let fix: GpsFix = nmea_parse_gga(gga)?
+    assert(fix.valid and fix.satellites == 8)
+    assert(math_abs_float64(fix.lat_deg - 48.1173) < 0.001)
+    assert(math_abs_float64(fix.lon_deg - 11.5167) < 0.001)
+    assert(math_abs_float64(fix.alt_m - 545.4) < 0.1)
+    let rmc: Text = "$GPRMC,123519,A,4807.038,N,01131.000,E,022.4,084.4,230394,003.1,W*6A"
+    let rfix: GpsFix = nmea_parse_rmc(rmc)?
+    assert(rfix.valid and math_abs_float64(rfix.speed_knots - 22.4) < 0.1)
+    # Corrupted checksum must fail
+    let bad_gga: Text = "$GPGGA,123519,4807.038,N,01131.000,E,1,08,0.9,545.4,M,46.9,M,,*00"
+    assert(not nmea_verify(bad_gga))
+    assert(not result_is_ok(nmea_parse_gga(bad_gga)))
+
+    # 2. Modbus RTU FC 0x03 & 0x06 + response parse
+    let req03: Bytes = modbus_build_read_holding(1, 0, 2)?
+    assert(bytes_length(req03) == 8 and modbus_verify_frame(req03))
+    let req06: Bytes = modbus_build_write_single(1, 10, 1234)?
+    assert(bytes_length(req06) == 8 and modbus_verify_frame(req06))
+    # Build valid FC 0x03 response with 2 registers: 0x0123 (291), 0x0456 (1110)
+    let resp: Bytes = bytes_try_new_zeroed(9)?
+    let _r0: Boolean = bytes_try_set(resp, 0, 1)
+    let _r1: Boolean = bytes_try_set(resp, 1, 3)
+    let _r2: Boolean = bytes_try_set(resp, 2, 4)
+    let _r3: Boolean = bytes_try_set(resp, 3, 1)
+    let _r4: Boolean = bytes_try_set(resp, 4, 35)
+    let _r5: Boolean = bytes_try_set(resp, 5, 4)
+    let _r6: Boolean = bytes_try_set(resp, 6, 86)
+    let crc: Number = modbus_crc16(resp, 7)
+    let _c0: Boolean = bytes_try_set(resp, 7, crc % 256)
+    let _c1: Boolean = bytes_try_set(resp, 8, (crc / 256) % 256)
+    let regs: List[Number] = modbus_parse_read_holding_response(resp)?
+    assert(list_count(regs) == 2 and list_get(regs, 0) == 291 and list_get(regs, 1) == 1110)
+    # Flip a byte -> CRC mismatch rejected
+    let _corrupt: Boolean = bytes_try_set(resp, 4, 36)
+    assert(not result_is_ok(modbus_parse_read_holding_response(resp)))
+
+    # 3. CAN 2.0A & 2.0B SocketCAN 16-byte round-trip
+    let payload: Bytes = bytes_try_new_zeroed(4)?
+    let _p0: Boolean = bytes_try_set(payload, 0, 17)
+    let _p3: Boolean = bytes_try_set(payload, 3, 99)
+    let cf_std: CanFrame = can_frame_new(291, false, payload)?
+    let raw_std: Bytes = can_encode_socketcan(cf_std)?
+    let dec_std: CanFrame = can_decode_socketcan(raw_std)?
+    assert(not dec_std.is_extended and dec_std.id == 291 and dec_std.dlc == 4)
+    assert(bytes_get(dec_std.data, 0) == 17 and bytes_get(dec_std.data, 3) == 99)
+    let cf_ext: CanFrame = can_frame_new(400000001, true, payload)?
+    let raw_ext: Bytes = can_encode_socketcan(cf_ext)?
+    let dec_ext: CanFrame = can_decode_socketcan(raw_ext)?
+    assert(dec_ext.is_extended and dec_ext.id == 400000001)
+    assert(not result_is_ok(can_frame_new(3000, false, payload)))
+
+    # 4. MAVLink v1 encode/decode + CRC mismatch rejection
+    let hb_payload: Bytes = bytes_try_new_zeroed(9)?
+    let _hb0: Boolean = bytes_try_set(hb_payload, 4, 2)
+    let pkt: MavlinkPacket = MavlinkPacket(7, 1, 1, 0, hb_payload)
+    let encoded_mav: Bytes = mavlink_encode_v1(pkt, 50)? # HEARTBEAT crc_extra = 50
+    let decoded_mav: MavlinkPacket = mavlink_decode_v1(encoded_mav, 50)?
+    assert(decoded_mav.seq == 7 and decoded_mav.msg_id == 0 and bytes_get(decoded_mav.payload, 4) == 2)
+    assert(not result_is_ok(mavlink_decode_v1(encoded_mav, 51)))
+
+    # 5. Virtual HAL (GPIO, PWM, I2C, UART loopback) + Linux path helpers
+    let hal: VirtualHal = hal_virtual_new()?
+    let _gw: Boolean = hal_gpio_write(hal, 13, true)?
+    assert(hal_gpio_read(hal, 13)?)
+    let _pw: Boolean = hal_pwm_set_duty(hal, 2, 0.65)?
+    assert(math_abs_float64(hal_pwm_get_duty(hal, 2)? - 0.65) < 0.0001)
+    let _iw: Boolean = hal_i2c_write_reg(hal, 104, 15, 171)?
+    assert(hal_i2c_read_reg(hal, 104, 15)? == 171)
+    let _uw: Number = hal_uart_write(hal, raw_std)
+    let ur: Bytes = hal_uart_read_all(hal)?
+    assert(bytes_length(ur) == 16)
+    assert(hal_linux_i2c_path(1) == "/dev/i2c-1")
+    assert(hal_linux_spi_path(0, 1) == "/dev/spidev0.1")
+    assert(hal_linux_uart_path("ttyUSB0") == "/dev/ttyUSB0")
+    return ok(true)
+
+fn run_one_robotics_soak_cycle() -> Result[Boolean, Text]:
+    let q: Quaternion = quat_from_euler(0.1, 0.2, 0.3)
+    let _e: Vec3 = quat_to_euler(q)
+    let grid: GridMap2D = grid_new(6, 6)?
+    let _ob: Boolean = grid_set_obstacle(grid, 2, 2, true)
+    let path: List[GridPoint] = astar_plan_2d(grid, 0, 0, 5, 5, true)?
+    assert(list_count(path) > 0)
+    let m: Bytes = modbus_build_read_holding(1, 0, 4)?
+    assert(modbus_verify_frame(m))
+    let p: Bytes = bytes_try_new_zeroed(4)?
+    let cf: CanFrame = can_frame_new(100, false, p)?
+    let _cd: CanFrame = can_decode_socketcan(can_encode_socketcan(cf)?)?
+    let mp: Bytes = mavlink_encode_v1(MavlinkPacket(1, 1, 1, 0, p), 50)?
+    let _md: MavlinkPacket = mavlink_decode_v1(mp, 50)?
+    return ok(true)
+
+fn test_soak_and_truncation_fuzz() -> Result[Boolean, Text]:
+    # 500-iter arena_scope soak verifying exact 0 leaked scopes and 0 leaked bytes
+    let scopes_before: Number = arena_live_scopes()
+    let used_before: Number = arena_used()
+    var iter: Number = 0
+    while iter < 500:
+        var ok_flag: Boolean = false
+        arena_scope 8388608:
+            let cr: Result[Boolean, Text] = run_one_robotics_soak_cycle()
+            set ok_flag = result_is_ok(cr)
+        assert(ok_flag)
+        set iter = iter + 1
+    assert(arena_live_scopes() == scopes_before)
+    assert(arena_used() == used_before)
+
+    # Byte-by-byte truncation fuzz for Modbus, SocketCAN, and MAVLink v1
+    let mb: Bytes = modbus_build_read_holding(1, 0, 2)?
+    var cut: Number = 0
+    while cut < bytes_length(mb):
+        assert(not result_is_ok(modbus_parse_read_holding_response(bytes_slice(mb, 0, cut))))
+        set cut = cut + 1
+
+    let pl: Bytes = bytes_try_new_zeroed(4)?
+    let raw_can: Bytes = can_encode_socketcan(can_frame_new(42, false, pl)?)?
+    set cut = 0
+    while cut < bytes_length(raw_can):
+        assert(not result_is_ok(can_decode_socketcan(bytes_slice(raw_can, 0, cut))))
+        set cut = cut + 1
+
+    let raw_mav: Bytes = mavlink_encode_v1(MavlinkPacket(1, 1, 1, 0, pl), 50)?
+    set cut = 0
+    while cut < bytes_length(raw_mav):
+        assert(not result_is_ok(mavlink_decode_v1(bytes_slice(raw_mav, 0, cut), 50)))
+        set cut = cut + 1
+    return ok(true)
+
+start:
+    let r1: Result[Boolean, Text] = test_kinematics_control_filter_path()
+    if not result_is_ok(r1):
+        say "FAIL r1: " + result_unwrap_error(r1)
+        exit(1)
+    let r2: Result[Boolean, Text] = test_hw_protocols_and_hal()
+    if not result_is_ok(r2):
+        say "FAIL r2: " + result_unwrap_error(r2)
+        exit(1)
+    let r3: Result[Boolean, Text] = test_soak_and_truncation_fuzz()
+    if not result_is_ok(r3):
+        say "FAIL r3: " + result_unwrap_error(r3)
+        exit(1)
+    say "YAZA_STD_ROBOTICS_HW_SMOKE: PASS"

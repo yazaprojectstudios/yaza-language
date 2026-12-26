@@ -1,0 +1,700 @@
+# SQL Window Functions engine for YazaBase (ROW_NUMBER, RANK, DENSE_RANK,
+# SUM, COUNT, AVG, MIN, MAX, LAG, LEAD over PARTITION BY / ORDER BY).
+# Activated only when a top-level SELECT contains keyword OVER; zero overhead
+# on non-window queries.
+use "./sql_lexer_v1"
+use "./sql_parser_v2"
+use "./sql_executor_v1"
+use "./query_v1"
+
+shape YazaSqlWinOrderKeyV1:
+    col_name: Text
+    desc: Boolean
+
+shape YazaSqlWinItemV1:
+    is_window: Boolean
+    output_name: Text
+    func_name: Text
+    arg_col: Text
+    is_star: Boolean
+    nav_offset: Number
+    has_default: Boolean
+    default_is_null: Boolean
+    default_int: Number
+    default_float: Float64
+    default_text: Text
+    partition_cols: TextList
+    order_keys: List[YazaSqlWinOrderKeyV1]
+
+shape YazaSqlWinParsedV1:
+    items: List[YazaSqlWinItemV1]
+    from_where_sql: Text
+    outer_order: List[YazaSqlWinOrderKeyV1]
+    has_limit: Boolean
+    limit_val: Number
+    offset_val: Number
+
+fn yaza_sql_has_window_over_v1(source: Text, tokens: List[YazaSqlTokenV1]) -> Boolean:
+    var i: Number = 0
+    let n: Number = list_count(tokens)
+    while i < n:
+        if yaza_sql_v2_is_keyword(source, tokens, i, "OVER"):
+            return true
+        set i = i + 1
+    return false
+
+fn yaza_sql_win_tok_text_v1(source: Text, tok: YazaSqlTokenV1) -> Text:
+    if tok.start_byte < 0 or tok.end_byte <= tok.start_byte or tok.end_byte > text_length(source):
+        return ""
+    return text_slice(source, tok.start_byte, tok.end_byte - tok.start_byte)
+
+fn yaza_sql_win_ascii_upper_v1(s: Text) -> Text:
+    let n: Number = text_length(s)
+    if n == 0: return ""
+    let buf_res: Result[Bytes, Text] = bytes_try_new_zeroed(n)
+    if not result_is_ok(buf_res): return s
+    let buf: Bytes = result_unwrap(buf_res)
+    var i: Number = 0
+    while i < n:
+        var b: Number = text_byte(s, i)
+        if b >= 97 and b <= 122:
+            set b = b - 32
+        let _s: Boolean = bytes_try_set(buf, i, b)
+        set i = i + 1
+    let tr: Result[Text, Text] = bytes_try_to_text(buf)
+    if result_is_ok(tr): return result_unwrap(tr)
+    return s
+
+fn yaza_sql_win_ascii_lower_v1(s: Text) -> Text:
+    let n: Number = text_length(s)
+    if n == 0: return ""
+    let buf_res: Result[Bytes, Text] = bytes_try_new_zeroed(n)
+    if not result_is_ok(buf_res): return s
+    let buf: Bytes = result_unwrap(buf_res)
+    var i: Number = 0
+    while i < n:
+        var b: Number = text_byte(s, i)
+        if b >= 65 and b <= 90:
+            set b = b + 32
+        let _s: Boolean = bytes_try_set(buf, i, b)
+        set i = i + 1
+    let tr: Result[Text, Text] = bytes_try_to_text(buf)
+    if result_is_ok(tr): return result_unwrap(tr)
+    return s
+
+fn yaza_sql_win_ident_name_v1(source: Text, tok: YazaSqlTokenV1) -> Text:
+    let raw: Text = yaza_sql_win_tok_text_v1(source, tok)
+    if tok.kind == 2 and text_length(raw) >= 2:
+        return text_slice(raw, 1, text_length(raw) - 2)
+    return yaza_sql_win_ascii_lower_v1(raw)
+
+fn yaza_sql_win_push_unique_col_v1(cols: TextList, col: Text) -> Number:
+    let key: Text = yaza_sql_win_ascii_lower_v1(col)
+    var i: Number = 0
+    while i < list_count(cols):
+        if yaza_sql_win_ascii_lower_v1(list_get(cols, i)) == key:
+            return i
+        set i = i + 1
+    let _p: Boolean = list_try_push(cols, col)
+    return list_count(cols) - 1
+
+fn yaza_sql_win_find_col_v1(cols: TextList, col: Text) -> Number:
+    let key: Text = yaza_sql_win_ascii_lower_v1(col)
+    var i: Number = 0
+    while i < list_count(cols):
+        if yaza_sql_win_ascii_lower_v1(list_get(cols, i)) == key:
+            return i
+        set i = i + 1
+    return -1
+
+fn yaza_sql_win_find_out_col_v1(items: List[YazaSqlWinItemV1], name: Text) -> Number:
+    let key: Text = yaza_sql_win_ascii_lower_v1(name)
+    var i: Number = 0
+    while i < list_count(items):
+        if yaza_sql_win_ascii_lower_v1(list_get(items, i).output_name) == key:
+            return i
+        set i = i + 1
+    return -1
+
+fn yaza_sql_win_parse_order_keys_v1(source: Text, tokens: List[YazaSqlTokenV1], start_idx: Number, end_idx: Number) -> Result[List[YazaSqlWinOrderKeyV1], Text]:
+    let keys: List[YazaSqlWinOrderKeyV1] = List[YazaSqlWinOrderKeyV1]()
+    var cur: Number = start_idx
+    while cur < end_idx:
+        let tok: YazaSqlTokenV1 = list_get(tokens, cur)
+        if tok.kind != 1 and tok.kind != 2:
+            return err("SQL window ORDER BY expected column identifier")
+        let cname: Text = yaza_sql_win_ident_name_v1(source, tok)
+        set cur = cur + 1
+        var is_desc: Boolean = false
+        if cur < end_idx and yaza_sql_v2_is_keyword(source, tokens, cur, "DESC"):
+            set is_desc = true
+            set cur = cur + 1
+        elif cur < end_idx and yaza_sql_v2_is_keyword(source, tokens, cur, "ASC"):
+            set cur = cur + 1
+        list_push(keys, YazaSqlWinOrderKeyV1(cname, is_desc))
+        if cur < end_idx and yaza_sql_v2_is_symbol(source, tokens, cur, 44):
+            set cur = cur + 1
+        else:
+            break
+    return ok(keys)
+
+fn yaza_sql_win_parse_item_v1(source: Text, tokens: List[YazaSqlTokenV1], start_idx: Number, end_idx: Number) -> Result[YazaSqlWinItemV1, Text]:
+    if start_idx >= end_idx:
+        return err("SQL window SELECT contains an empty projection item")
+    var over_idx: Number = -1
+    var k: Number = start_idx
+    while k < end_idx:
+        if yaza_sql_v2_is_keyword(source, tokens, k, "OVER"):
+            set over_idx = k
+            break
+        set k = k + 1
+    if over_idx < 0:
+        let col_tok: YazaSqlTokenV1 = list_get(tokens, start_idx)
+        let col_name: Text = yaza_sql_win_ident_name_v1(source, col_tok)
+        var out_name: Text = col_name
+        if start_idx + 2 < end_idx and yaza_sql_v2_is_keyword(source, tokens, start_idx + 1, "AS"):
+            set out_name = yaza_sql_win_ident_name_v1(source, list_get(tokens, start_idx + 2))
+        elif start_idx + 1 < end_idx and (list_get(tokens, start_idx + 1).kind == 1 or list_get(tokens, start_idx + 1).kind == 2):
+            set out_name = yaza_sql_win_ident_name_v1(source, list_get(tokens, start_idx + 1))
+        return ok(YazaSqlWinItemV1(false, out_name, "", col_name, false, 0, false, true, 0, 0.0, "", text_list(), List[YazaSqlWinOrderKeyV1]()))
+
+    let fn_name: Text = yaza_sql_win_ascii_upper_v1(yaza_sql_win_tok_text_v1(source, list_get(tokens, start_idx)))
+    if fn_name != "ROW_NUMBER" and fn_name != "RANK" and fn_name != "DENSE_RANK" and fn_name != "SUM" and fn_name != "COUNT" and fn_name != "AVG" and fn_name != "MIN" and fn_name != "MAX" and fn_name != "LAG" and fn_name != "LEAD":
+        return err("SQL window function not supported: " + fn_name)
+    if not yaza_sql_v2_is_symbol(source, tokens, start_idx + 1, 40):
+        return err("SQL window function expected '(' after name")
+    let fn_close: Number = over_idx - 1
+    if fn_close < start_idx + 2 or not yaza_sql_v2_is_symbol(source, tokens, fn_close, 41):
+        return err("SQL window function expected ')' before OVER")
+
+    var arg_col: Text = ""
+    var is_star: Boolean = false
+    var nav_offset: Number = 1
+    var has_default: Boolean = false
+    var default_is_null: Boolean = true
+    var default_int: Number = 0
+    var default_float: Float64 = 0.0
+    var default_text: Text = ""
+
+    var arg_idx: Number = start_idx + 2
+    if arg_idx < fn_close:
+        if yaza_sql_v2_is_symbol(source, tokens, arg_idx, 42):
+            set is_star = true
+            set arg_idx = arg_idx + 1
+        else:
+            set arg_col = yaza_sql_win_ident_name_v1(source, list_get(tokens, arg_idx))
+            set arg_idx = arg_idx + 1
+        if arg_idx < fn_close and yaza_sql_v2_is_symbol(source, tokens, arg_idx, 44):
+            set arg_idx = arg_idx + 1
+            if arg_idx < fn_close:
+                let off_tok: YazaSqlTokenV1 = list_get(tokens, arg_idx)
+                let off_res: Result[Number, Text] = number_try_parse(yaza_sql_win_tok_text_v1(source, off_tok))
+                if not result_is_ok(off_res): return err("SQL LAG/LEAD offset must be a non-negative integer")
+                set nav_offset = result_unwrap(off_res)
+                if nav_offset < 0: return err("SQL LAG/LEAD offset must be non-negative")
+                set arg_idx = arg_idx + 1
+        if arg_idx < fn_close and yaza_sql_v2_is_symbol(source, tokens, arg_idx, 44):
+            set arg_idx = arg_idx + 1
+            if arg_idx < fn_close:
+                set has_default = true
+                let def_tok: YazaSqlTokenV1 = list_get(tokens, arg_idx)
+                if yaza_sql_v2_is_keyword(source, tokens, arg_idx, "NULL"):
+                    set default_is_null = true
+                    set arg_idx = arg_idx + 1
+                elif yaza_sql_v2_is_symbol(source, tokens, arg_idx, 45) and arg_idx + 1 < fn_close:
+                    let num_txt: Text = "-" + yaza_sql_win_tok_text_v1(source, list_get(tokens, arg_idx + 1))
+                    set default_is_null = false
+                    let ir: Result[Number, Text] = number_try_parse(num_txt)
+                    if result_is_ok(ir): set default_int = result_unwrap(ir)
+                    let fr: Result[Float64, Text] = float64_try_parse(num_txt)
+                    if result_is_ok(fr): set default_float = result_unwrap(fr)
+                    set arg_idx = arg_idx + 2
+                elif def_tok.kind == 3:
+                    let num_txt: Text = yaza_sql_win_tok_text_v1(source, def_tok)
+                    set default_is_null = false
+                    let ir: Result[Number, Text] = number_try_parse(num_txt)
+                    if result_is_ok(ir): set default_int = result_unwrap(ir)
+                    let fr: Result[Float64, Text] = float64_try_parse(num_txt)
+                    if result_is_ok(fr): set default_float = result_unwrap(fr)
+                    set arg_idx = arg_idx + 1
+                elif def_tok.kind == 4:
+                    let sraw: Text = yaza_sql_win_tok_text_v1(source, def_tok)
+                    set default_is_null = false
+                    if text_length(sraw) >= 2:
+                        set default_text = text_slice(sraw, 1, text_length(sraw) - 2)
+                    set arg_idx = arg_idx + 1
+
+    if over_idx + 1 >= end_idx or not yaza_sql_v2_is_symbol(source, tokens, over_idx + 1, 40):
+        return err("SQL window OVER expected '('")
+    var ov_depth: Number = 1
+    var ov_close: Number = over_idx + 2
+    while ov_close < end_idx and ov_depth > 0:
+        if yaza_sql_v2_is_symbol(source, tokens, ov_close, 40): set ov_depth = ov_depth + 1
+        elif yaza_sql_v2_is_symbol(source, tokens, ov_close, 41): set ov_depth = ov_depth - 1
+        if ov_depth > 0: set ov_close = ov_close + 1
+    if ov_depth != 0:
+        return err("SQL window OVER clause has unmatched '('")
+
+    let partition_cols: TextList = text_list()
+    var order_keys: List[YazaSqlWinOrderKeyV1] = List[YazaSqlWinOrderKeyV1]()
+    var cur: Number = over_idx + 2
+    if cur < ov_close and yaza_sql_v2_is_keyword(source, tokens, cur, "PARTITION"):
+        if cur + 1 >= ov_close or not yaza_sql_v2_is_keyword(source, tokens, cur + 1, "BY"):
+            return err("SQL window expected BY after PARTITION")
+        set cur = cur + 2
+        while cur < ov_close:
+            if yaza_sql_v2_is_keyword(source, tokens, cur, "ORDER"):
+                break
+            let ptok: YazaSqlTokenV1 = list_get(tokens, cur)
+            if ptok.kind != 1 and ptok.kind != 2:
+                return err("SQL window PARTITION BY expected column identifier")
+            list_push(partition_cols, yaza_sql_win_ident_name_v1(source, ptok))
+            set cur = cur + 1
+            if cur < ov_close and yaza_sql_v2_is_symbol(source, tokens, cur, 44):
+                set cur = cur + 1
+            else:
+                break
+    if cur < ov_close and yaza_sql_v2_is_keyword(source, tokens, cur, "ORDER"):
+        if cur + 1 >= ov_close or not yaza_sql_v2_is_keyword(source, tokens, cur + 1, "BY"):
+            return err("SQL window expected BY after ORDER")
+        set order_keys = yaza_sql_win_parse_order_keys_v1(source, tokens, cur + 2, ov_close)?
+
+    var out_name: Text = yaza_sql_win_ascii_lower_v1(fn_name)
+    if ov_close + 2 < end_idx and yaza_sql_v2_is_keyword(source, tokens, ov_close + 1, "AS"):
+        set out_name = yaza_sql_win_ident_name_v1(source, list_get(tokens, ov_close + 2))
+    elif ov_close + 1 < end_idx and (list_get(tokens, ov_close + 1).kind == 1 or list_get(tokens, ov_close + 1).kind == 2):
+        set out_name = yaza_sql_win_ident_name_v1(source, list_get(tokens, ov_close + 1))
+
+    return ok(YazaSqlWinItemV1(true, out_name, fn_name, arg_col, is_star, nav_offset, has_default, default_is_null, default_int, default_float, default_text, partition_cols, order_keys))
+
+fn yaza_sql_win_parse_v1(source: Text, tokens: List[YazaSqlTokenV1]) -> Result[YazaSqlWinParsedV1, Text]:
+    let n: Number = list_count(tokens)
+    if n < 4 or not yaza_sql_v2_is_keyword(source, tokens, 0, "SELECT"):
+        return err("SQL window functions require a top-level SELECT statement")
+    var depth: Number = 0
+    var from_idx: Number = -1
+    var i: Number = 1
+    while i < n:
+        if yaza_sql_v2_is_symbol(source, tokens, i, 40): set depth = depth + 1
+        elif yaza_sql_v2_is_symbol(source, tokens, i, 41):
+            if depth > 0: set depth = depth - 1
+        elif depth == 0 and yaza_sql_v2_is_keyword(source, tokens, i, "FROM"):
+            set from_idx = i
+            break
+        set i = i + 1
+    if from_idx < 2:
+        return err("SQL window SELECT requires a FROM clause")
+
+    let items: List[YazaSqlWinItemV1] = List[YazaSqlWinItemV1]()
+    var item_start: Number = 1
+    set depth = 0
+    set i = 1
+    while i < from_idx:
+        if yaza_sql_v2_is_symbol(source, tokens, i, 40): set depth = depth + 1
+        elif yaza_sql_v2_is_symbol(source, tokens, i, 41):
+            if depth > 0: set depth = depth - 1
+        elif depth == 0 and yaza_sql_v2_is_symbol(source, tokens, i, 44):
+            list_push(items, yaza_sql_win_parse_item_v1(source, tokens, item_start, i)?)
+            set item_start = i + 1
+        set i = i + 1
+    list_push(items, yaza_sql_win_parse_item_v1(source, tokens, item_start, from_idx)?)
+
+    var stmt_end: Number = n - 1
+    while stmt_end > from_idx and (list_get(tokens, stmt_end).kind == 0 or yaza_sql_v2_is_symbol(source, tokens, stmt_end, 59)):
+        set stmt_end = stmt_end - 1
+    set stmt_end = stmt_end + 1
+
+    var outer_order_idx: Number = -1
+    var outer_limit_idx: Number = -1
+    var outer_offset_idx: Number = -1
+    set depth = 0
+    set i = from_idx + 1
+    while i < stmt_end:
+        if yaza_sql_v2_is_symbol(source, tokens, i, 40): set depth = depth + 1
+        elif yaza_sql_v2_is_symbol(source, tokens, i, 41):
+            if depth > 0: set depth = depth - 1
+        elif depth == 0:
+            if outer_order_idx < 0 and yaza_sql_v2_is_keyword(source, tokens, i, "ORDER"):
+                set outer_order_idx = i
+            elif outer_limit_idx < 0 and yaza_sql_v2_is_keyword(source, tokens, i, "LIMIT"):
+                set outer_limit_idx = i
+            elif outer_offset_idx < 0 and yaza_sql_v2_is_keyword(source, tokens, i, "OFFSET"):
+                set outer_offset_idx = i
+        set i = i + 1
+
+    var tail_end_tok: Number = stmt_end
+    if outer_order_idx >= 0 and outer_order_idx < tail_end_tok: set tail_end_tok = outer_order_idx
+    if outer_limit_idx >= 0 and outer_limit_idx < tail_end_tok: set tail_end_tok = outer_limit_idx
+    if outer_offset_idx >= 0 and outer_offset_idx < tail_end_tok: set tail_end_tok = outer_offset_idx
+    let fw_start: Number = list_get(tokens, from_idx).start_byte
+    let fw_end: Number = list_get(tokens, tail_end_tok - 1).end_byte
+    let from_where_sql: Text = text_slice(source, fw_start, fw_end - fw_start)
+
+    var outer_order: List[YazaSqlWinOrderKeyV1] = List[YazaSqlWinOrderKeyV1]()
+    if outer_order_idx >= 0:
+        var oe: Number = stmt_end
+        if outer_limit_idx > outer_order_idx and outer_limit_idx < oe: set oe = outer_limit_idx
+        if outer_offset_idx > outer_order_idx and outer_offset_idx < oe: set oe = outer_offset_idx
+        if outer_order_idx + 1 < oe and yaza_sql_v2_is_keyword(source, tokens, outer_order_idx + 1, "BY"):
+            set outer_order = yaza_sql_win_parse_order_keys_v1(source, tokens, outer_order_idx + 2, oe)?
+
+    var has_limit: Boolean = false
+    var limit_val: Number = 0
+    if outer_limit_idx >= 0 and outer_limit_idx + 1 < stmt_end:
+        let lr: Result[Number, Text] = number_try_parse(yaza_sql_win_tok_text_v1(source, list_get(tokens, outer_limit_idx + 1)))
+        if result_is_ok(lr):
+            set has_limit = true
+            set limit_val = result_unwrap(lr)
+    var offset_val: Number = 0
+    if outer_offset_idx >= 0 and outer_offset_idx + 1 < stmt_end:
+        let or_res: Result[Number, Text] = number_try_parse(yaza_sql_win_tok_text_v1(source, list_get(tokens, outer_offset_idx + 1)))
+        if result_is_ok(or_res):
+            set offset_val = result_unwrap(or_res)
+    return ok(YazaSqlWinParsedV1(items, from_where_sql, outer_order, has_limit, limit_val, offset_val))
+
+fn yaza_sql_win_compare_row_keys_v1(source: Text, r1: List[YazaSqlValueV1], r2: List[YazaSqlValueV1], key_idxs: List[Number], key_descs: List[Boolean]) -> Number:
+    var ki: Number = 0
+    let kn: Number = list_count(key_idxs)
+    while ki < kn:
+        let cidx: Number = list_get(key_idxs, ki)
+        let v1: YazaSqlValueV1 = list_get(r1, cidx)
+        let v2: YazaSqlValueV1 = list_get(r2, cidx)
+        var cmp: Number = 0
+        if v1.is_null and v2.is_null:
+            set cmp = 0
+        elif v1.is_null:
+            set cmp = 1
+        elif v2.is_null:
+            set cmp = -1
+        else:
+            set cmp = yaza_sql_executor_compare_values_v1(source, v1, v2)
+        if cmp != 0:
+            if ki < list_count(key_descs) and list_get(key_descs, ki):
+                return 0 - cmp
+            return cmp
+        set ki = ki + 1
+    return 0
+
+fn yaza_sql_win_sort_indices_v1(source: Text, rows: List[List[YazaSqlValueV1]], idxs: List[Number], key_idxs: List[Number], key_descs: List[Boolean]) -> Number:
+    let n: Number = list_count(idxs)
+    if n <= 1 or list_count(key_idxs) == 0:
+        return 0
+    let tmp: List[Number] = List[Number]()
+    var ti: Number = 0
+    while ti < n:
+        list_push(tmp, list_get(idxs, ti))
+        set ti = ti + 1
+    var width: Number = 1
+    while width < n:
+        var left: Number = 0
+        while left < n:
+            var mid: Number = left + width
+            if mid > n: set mid = n
+            var right: Number = left + width * 2
+            if right > n: set right = n
+            var l: Number = left
+            var r: Number = mid
+            var out_p: Number = left
+            while l < mid and r < right:
+                let li: Number = list_get(idxs, l)
+                let ri: Number = list_get(idxs, r)
+                if yaza_sql_win_compare_row_keys_v1(source, list_get(rows, li), list_get(rows, ri), key_idxs, key_descs) <= 0:
+                    let _s: Boolean = list_try_set(tmp, out_p, li)
+                    set l = l + 1
+                else:
+                    let _s: Boolean = list_try_set(tmp, out_p, ri)
+                    set r = r + 1
+                set out_p = out_p + 1
+            while l < mid:
+                let _s: Boolean = list_try_set(tmp, out_p, list_get(idxs, l))
+                set l = l + 1
+                set out_p = out_p + 1
+            while r < right:
+                let _s: Boolean = list_try_set(tmp, out_p, list_get(idxs, r))
+                set r = r + 1
+                set out_p = out_p + 1
+            set left = left + width * 2
+        var ci: Number = 0
+        while ci < n:
+            let _s: Boolean = list_try_set(idxs, ci, list_get(tmp, ci))
+            set ci = ci + 1
+        set width = width * 2
+    return 0
+
+fn yaza_sql_win_value_to_float_v1(v: YazaSqlValueV1) -> Float64:
+    if v.type_id == 6: return v.float_value
+    return float64_from_number(v.integer_value)
+
+fn yaza_sql_win_make_default_val_v1(item: YazaSqlWinItemV1, col_type: Number) -> Result[YazaSqlValueV1, Text]:
+    if not item.has_default or item.default_is_null:
+        return yaza_sql_value_null_v1(col_type)
+    if col_type == 6:
+        return ok(yaza_sql_value_double_v1(item.default_float))
+    if col_type == 2 or col_type == 3 or col_type == 4:
+        return yaza_sql_value_integer_v1(col_type, item.default_int)
+    if col_type == 9:
+        return ok(yaza_sql_value_text_v1(item.default_text))
+    return yaza_sql_value_null_v1(col_type)
+
+fn yaza_sql_explain_window_select_v1(source: Text, tokens: List[YazaSqlTokenV1]) -> Result[Text, Text]:
+    let parsed: YazaSqlWinParsedV1 = yaza_sql_win_parse_v1(source, tokens)?
+    var out: Text = "YazaBase Window logical plan v1\n"
+    var i: Number = 0
+    while i < list_count(parsed.items):
+        let it: YazaSqlWinItemV1 = list_get(parsed.items, i)
+        if it.is_window:
+            set out = out + "  Window(" + it.func_name + " AS " + it.output_name + ")\n"
+        set i = i + 1
+    set out = out + "  BaseScan: SELECT ... " + parsed.from_where_sql + "\n"
+    return ok(out)
+
+fn yaza_db_execute_window_select_v1(file: Number, file_header: YazaDbFileHeaderV1, source: Text, tokens: List[YazaSqlTokenV1], parameters: List[YazaSqlValueV1]) -> Result[YazaSqlQueryResultV1, Text]:
+    let parsed: YazaSqlWinParsedV1 = yaza_sql_win_parse_v1(source, tokens)?
+    let base_cols: TextList = text_list()
+    var i: Number = 0
+    while i < list_count(parsed.items):
+        let it: YazaSqlWinItemV1 = list_get(parsed.items, i)
+        if not it.is_window:
+            let _x: Number = yaza_sql_win_push_unique_col_v1(base_cols, it.arg_col)
+        else:
+            if not it.is_star and text_length(it.arg_col) > 0:
+                let _x: Number = yaza_sql_win_push_unique_col_v1(base_cols, it.arg_col)
+            var pi: Number = 0
+            while pi < list_count(it.partition_cols):
+                let _x: Number = yaza_sql_win_push_unique_col_v1(base_cols, list_get(it.partition_cols, pi))
+                set pi = pi + 1
+            var oi: Number = 0
+            while oi < list_count(it.order_keys):
+                let _x: Number = yaza_sql_win_push_unique_col_v1(base_cols, list_get(it.order_keys, oi).col_name)
+                set oi = oi + 1
+        set i = i + 1
+    if list_count(base_cols) == 0:
+        return err("SQL window query requires at least one referenced column or plain projection")
+    let base_sql: Text = "SELECT " + text_join(base_cols, ", ") + " " + parsed.from_where_sql
+    let base_res: YazaSqlQueryResultV1 = yaza_db_execute_select_v1(file, file_header, base_sql, parameters)?
+    let row_count: Number = list_count(base_res.rows)
+    let item_count: Number = list_count(parsed.items)
+
+    let out_cols: List[YazaSqlBoundProjectionV1] = List[YazaSqlBoundProjectionV1]()
+    let col_vals_matrix: List[List[YazaSqlValueV1]] = List[List[YazaSqlValueV1]]()
+    set i = 0
+    while i < item_count:
+        let it: YazaSqlWinItemV1 = list_get(parsed.items, i)
+        let vals: List[YazaSqlValueV1] = List[YazaSqlValueV1]()
+        var ri: Number = 0
+        while ri < row_count:
+            list_push(vals, yaza_sql_value_null_v1(4)?)
+            set ri = ri + 1
+        var out_type: Number = 4
+        if not it.is_window:
+            let bi: Number = yaza_sql_win_find_col_v1(base_cols, it.arg_col)
+            if bi < 0: return err("SQL window column not found: " + it.arg_col)
+            let bproj: YazaSqlBoundProjectionV1 = list_get(base_res.columns, bi)
+            set out_type = bproj.type_id
+            set ri = 0
+            while ri < row_count:
+                let _s: Boolean = list_try_set(vals, ri, list_get(list_get(base_res.rows, ri), bi))
+                set ri = ri + 1
+        else:
+            var arg_idx: Number = -1
+            var arg_type: Number = 4
+            if not it.is_star and text_length(it.arg_col) > 0:
+                set arg_idx = yaza_sql_win_find_col_v1(base_cols, it.arg_col)
+                if arg_idx < 0: return err("SQL window argument column not found: " + it.arg_col)
+                set arg_type = list_get(base_res.columns, arg_idx).type_id
+            if it.func_name == "ROW_NUMBER" or it.func_name == "RANK" or it.func_name == "DENSE_RANK" or it.func_name == "COUNT":
+                set out_type = 4
+            elif it.func_name == "AVG":
+                set out_type = 6
+            elif it.func_name == "SUM":
+                if arg_type == 6: set out_type = 6
+                else: set out_type = 4
+            else:
+                set out_type = arg_type
+
+            let part_idxs: List[Number] = List[Number]()
+            var pi: Number = 0
+            while pi < list_count(it.partition_cols):
+                list_push(part_idxs, yaza_sql_win_find_col_v1(base_cols, list_get(it.partition_cols, pi)))
+                set pi = pi + 1
+            let ord_idxs: List[Number] = List[Number]()
+            let ord_descs: List[Boolean] = List[Boolean]()
+            var oi: Number = 0
+            while oi < list_count(it.order_keys):
+                let ok_item: YazaSqlWinOrderKeyV1 = list_get(it.order_keys, oi)
+                list_push(ord_idxs, yaza_sql_win_find_col_v1(base_cols, ok_item.col_name))
+                list_push(ord_descs, ok_item.desc)
+                set oi = oi + 1
+
+            let part_groups: List[List[Number]] = List[List[Number]]()
+            set ri = 0
+            while ri < row_count:
+                let cur_row: List[YazaSqlValueV1] = list_get(base_res.rows, ri)
+                var found_g: Number = -1
+                if list_count(part_idxs) == 0:
+                    if list_count(part_groups) > 0: set found_g = 0
+                else:
+                    var gi: Number = 0
+                    while gi < list_count(part_groups):
+                        let rep_row: List[YazaSqlValueV1] = list_get(base_res.rows, list_get(list_get(part_groups, gi), 0))
+                        if yaza_sql_win_compare_row_keys_v1(source, cur_row, rep_row, part_idxs, List[Boolean]()) == 0:
+                            set found_g = gi
+                            break
+                        set gi = gi + 1
+                if found_g < 0:
+                    let ng: List[Number] = List[Number]()
+                    list_push(ng, ri)
+                    list_push(part_groups, ng)
+                else:
+                    list_push(list_get(part_groups, found_g), ri)
+                set ri = ri + 1
+
+            var gi: Number = 0
+            while gi < list_count(part_groups):
+                let g: List[Number] = list_get(part_groups, gi)
+                let gn: Number = list_count(g)
+                if list_count(ord_idxs) > 0:
+                    let _st: Number = yaza_sql_win_sort_indices_v1(source, base_res.rows, g, ord_idxs, ord_descs)
+                var rank_val: Number = 1
+                var dense_rank_val: Number = 1
+                var pos: Number = 0
+                while pos < gn:
+                    let orig_idx: Number = list_get(g, pos)
+                    if pos > 0 and list_count(ord_idxs) > 0:
+                        let prev_row: List[YazaSqlValueV1] = list_get(base_res.rows, list_get(g, pos - 1))
+                        let curr_row: List[YazaSqlValueV1] = list_get(base_res.rows, orig_idx)
+                        if yaza_sql_win_compare_row_keys_v1(source, prev_row, curr_row, ord_idxs, ord_descs) != 0:
+                            set rank_val = pos + 1
+                            set dense_rank_val = dense_rank_val + 1
+                    var frame_end: Number = gn
+                    if list_count(ord_idxs) > 0:
+                        set frame_end = pos + 1
+                        while frame_end < gn:
+                            if yaza_sql_win_compare_row_keys_v1(source, list_get(base_res.rows, orig_idx), list_get(base_res.rows, list_get(g, frame_end)), ord_idxs, ord_descs) == 0:
+                                set frame_end = frame_end + 1
+                            else:
+                                break
+                    if it.func_name == "ROW_NUMBER":
+                        let _s: Boolean = list_try_set(vals, orig_idx, yaza_sql_value_integer_v1(4, pos + 1)?)
+                    elif it.func_name == "RANK":
+                        let _s: Boolean = list_try_set(vals, orig_idx, yaza_sql_value_integer_v1(4, rank_val)?)
+                    elif it.func_name == "DENSE_RANK":
+                        let _s: Boolean = list_try_set(vals, orig_idx, yaza_sql_value_integer_v1(4, dense_rank_val)?)
+                    elif it.func_name == "LAG":
+                        let src_pos: Number = pos - it.nav_offset
+                        if src_pos >= 0 and src_pos < gn:
+                            let _s: Boolean = list_try_set(vals, orig_idx, list_get(list_get(base_res.rows, list_get(g, src_pos)), arg_idx))
+                        else:
+                            let _s: Boolean = list_try_set(vals, orig_idx, yaza_sql_win_make_default_val_v1(it, arg_type)?)
+                    elif it.func_name == "LEAD":
+                        let src_pos: Number = pos + it.nav_offset
+                        if src_pos >= 0 and src_pos < gn:
+                            let _s: Boolean = list_try_set(vals, orig_idx, list_get(list_get(base_res.rows, list_get(g, src_pos)), arg_idx))
+                        else:
+                            let _s: Boolean = list_try_set(vals, orig_idx, yaza_sql_win_make_default_val_v1(it, arg_type)?)
+                    elif it.func_name == "COUNT":
+                        var cnt: Number = 0
+                        var fp: Number = 0
+                        while fp < frame_end:
+                            if it.is_star:
+                                set cnt = cnt + 1
+                            else:
+                                let fv: YazaSqlValueV1 = list_get(list_get(base_res.rows, list_get(g, fp)), arg_idx)
+                                if not fv.is_null: set cnt = cnt + 1
+                            set fp = fp + 1
+                        let _s: Boolean = list_try_set(vals, orig_idx, yaza_sql_value_integer_v1(4, cnt)?)
+                    elif it.func_name == "SUM":
+                        var has_any: Boolean = false
+                        var isum: Number = 0
+                        var fsum: Float64 = 0.0
+                        var fp: Number = 0
+                        while fp < frame_end:
+                            let fv: YazaSqlValueV1 = list_get(list_get(base_res.rows, list_get(g, fp)), arg_idx)
+                            if not fv.is_null:
+                                set has_any = true
+                                if out_type == 6: set fsum = fsum + yaza_sql_win_value_to_float_v1(fv)
+                                else: set isum = isum + fv.integer_value
+                            set fp = fp + 1
+                        if not has_any:
+                            let _s: Boolean = list_try_set(vals, orig_idx, yaza_sql_value_null_v1(out_type)?)
+                        elif out_type == 6:
+                            let _s: Boolean = list_try_set(vals, orig_idx, yaza_sql_value_double_v1(fsum))
+                        else:
+                            let _s: Boolean = list_try_set(vals, orig_idx, yaza_sql_value_integer_v1(4, isum)?)
+                    elif it.func_name == "AVG":
+                        var cnt: Number = 0
+                        var fsum: Float64 = 0.0
+                        var fp: Number = 0
+                        while fp < frame_end:
+                            let fv: YazaSqlValueV1 = list_get(list_get(base_res.rows, list_get(g, fp)), arg_idx)
+                            if not fv.is_null:
+                                set cnt = cnt + 1
+                                set fsum = fsum + yaza_sql_win_value_to_float_v1(fv)
+                            set fp = fp + 1
+                        if cnt == 0:
+                            let _s: Boolean = list_try_set(vals, orig_idx, yaza_sql_value_null_v1(6)?)
+                        else:
+                            let _s: Boolean = list_try_set(vals, orig_idx, yaza_sql_value_double_v1(fsum / float64_from_number(cnt)))
+                    elif it.func_name == "MIN" or it.func_name == "MAX":
+                        var has_best: Boolean = false
+                        var best_val: YazaSqlValueV1 = yaza_sql_value_null_v1(out_type)?
+                        var fp: Number = 0
+                        while fp < frame_end:
+                            let fv: YazaSqlValueV1 = list_get(list_get(base_res.rows, list_get(g, fp)), arg_idx)
+                            if not fv.is_null:
+                                if not has_best:
+                                    set best_val = fv
+                                    set has_best = true
+                                else:
+                                    let cmp: Number = yaza_sql_executor_compare_values_v1(source, fv, best_val)
+                                    if (it.func_name == "MIN" and cmp < 0) or (it.func_name == "MAX" and cmp > 0):
+                                        set best_val = fv
+                            set fp = fp + 1
+                        let _s: Boolean = list_try_set(vals, orig_idx, best_val)
+                    set pos = pos + 1
+                set gi = gi + 1
+        list_push(out_cols, YazaSqlBoundProjectionV1(i, out_type, true, it.output_name, 0, 0, 0, 0, 0))
+        list_push(col_vals_matrix, vals)
+        set i = i + 1
+
+    let assembled: List[List[YazaSqlValueV1]] = List[List[YazaSqlValueV1]]()
+    var ri: Number = 0
+    while ri < row_count:
+        let out_row: List[YazaSqlValueV1] = List[YazaSqlValueV1]()
+        var ci: Number = 0
+        while ci < item_count:
+            list_push(out_row, list_get(list_get(col_vals_matrix, ci), ri))
+            set ci = ci + 1
+        list_push(assembled, out_row)
+        set ri = ri + 1
+
+    let order_perm: List[Number] = List[Number]()
+    set ri = 0
+    while ri < row_count:
+        list_push(order_perm, ri)
+        set ri = ri + 1
+    if list_count(parsed.outer_order) > 0:
+        let ok_idxs: List[Number] = List[Number]()
+        let ok_descs: List[Boolean] = List[Boolean]()
+        var oi: Number = 0
+        while oi < list_count(parsed.outer_order):
+            let ok_it: YazaSqlWinOrderKeyV1 = list_get(parsed.outer_order, oi)
+            var found_idx: Number = yaza_sql_win_find_out_col_v1(parsed.items, ok_it.col_name)
+            if found_idx < 0: return err("SQL window outer ORDER BY column not found: " + ok_it.col_name)
+            list_push(ok_idxs, found_idx)
+            list_push(ok_descs, ok_it.desc)
+            set oi = oi + 1
+        let _st: Number = yaza_sql_win_sort_indices_v1(source, assembled, order_perm, ok_idxs, ok_descs)
+
+    var start_r: Number = parsed.offset_val
+    if start_r < 0: set start_r = 0
+    if start_r > row_count: set start_r = row_count
+    var end_r: Number = row_count
+    if parsed.has_limit and start_r + parsed.limit_val < end_r:
+        set end_r = start_r + parsed.limit_val
+    let final_rows: List[List[YazaSqlValueV1]] = List[List[YazaSqlValueV1]]()
+    var pr: Number = start_r
+    while pr < end_r:
+        list_push(final_rows, list_get(assembled, list_get(order_perm, pr)))
+        set pr = pr + 1
+    return ok(YazaSqlQueryResultV1(out_cols, final_rows, base_res.work_units + row_count * item_count, 0, 0, 0))

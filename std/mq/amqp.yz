@@ -1,0 +1,136 @@
+# Live AMQP 0-9-1 (RabbitMQ) Binary TCP Wire Client.
+use "std/encoding/codec"
+use "std/net"
+use "std/time"
+
+shape AmqpConn:
+    fd: Number
+    timeout_ms: Number
+
+shape AmqpFrame:
+    frame_type: Number
+    channel: Number
+    payload: Bytes
+
+fn amqp_write_all(fd: Number, data: Bytes, timeout_ms: Number) -> Result[Boolean, Text]:
+    let total: Number = bytes_length(data)
+    var sent: Number = 0
+    let deadline: Number = monotonic_ms() + timeout_ms
+    while sent < total:
+        let rem: Number = deadline - monotonic_ms()
+        if rem <= 0: return err("amqp: write timeout")
+        let n: Number = tcp_write(fd, bytes_slice(data, sent, total - sent), rem)?
+        if n <= 0: return err("amqp: closed on write")
+        set sent = sent + n
+    return ok(true)
+
+fn amqp_read_exact(fd: Number, count: Number, timeout_ms: Number) -> Result[Bytes, Text]:
+    if count <= 0: return ok(bytes_empty())
+    let chunks: List[Bytes] = List[Bytes]()
+    var got: Number = 0
+    let deadline: Number = monotonic_ms() + timeout_ms
+    while got < count:
+        let rem: Number = deadline - monotonic_ms()
+        if rem <= 0: return err("amqp: read timeout")
+        let part: Bytes = tcp_read(fd, count - got, rem)?
+        if bytes_length(part) == 0: return err("amqp: unexpected EOF")
+        list_push(chunks, part)
+        set got = got + bytes_length(part)
+    return bytes_join(chunks)
+
+fn amqp_encode_frame(frame_type: Number, channel: Number, payload: Bytes) -> Bytes:
+    let hdr: Bytes = bytes_concat(
+        bytes_concat(bytes_from_number(frame_type % 256), pack_u16_be(channel)),
+        pack_u32_be(bytes_length(payload))
+    )
+    return bytes_concat(bytes_concat(hdr, payload), bytes_from_number(206))
+
+fn amqp_write_frame(conn: AmqpConn, frame_type: Number, channel: Number, payload: Bytes) -> Result[Boolean, Text]:
+    return amqp_write_all(conn.fd, amqp_encode_frame(frame_type, channel, payload), conn.timeout_ms)
+
+fn amqp_read_frame(conn: AmqpConn) -> Result[AmqpFrame, Text]:
+    let hdr: Bytes = amqp_read_exact(conn.fd, 7, conn.timeout_ms)?
+    let ftype: Number = bytes_get(hdr, 0)
+    let chan: Number = unpack_u16_be(hdr, 1)?
+    let plen: Number = unpack_u32_be(hdr, 3)?
+    if plen > 16777216:
+        return err("amqp: frame payload exceeds 16 MiB cap")
+    let raw: Bytes = amqp_read_exact(conn.fd, plen + 1, conn.timeout_ms)?
+    if bytes_get(raw, plen) != 206:
+        return err("amqp: invalid frame-end byte (expected 0xCE)")
+    return ok(AmqpFrame(ftype, chan, bytes_slice(raw, 0, plen)))
+
+fn amqp_shortstr(s: Text) -> Bytes:
+    let b: Bytes = bytes_from_text(s)
+    return bytes_concat(bytes_from_number(bytes_length(b) % 256), b)
+
+fn amqp_longstr(b: Bytes) -> Bytes:
+    return bytes_concat(pack_u32_be(bytes_length(b)), b)
+
+fn amqp_connect_plain(host: Text, port: Number, user: Text, password: Text, vhost: Text, timeout_ms: Number) -> Result[AmqpConn, Text]:
+    let fd: Number = tcp_connect(host, port, timeout_ms)?
+    let conn: AmqpConn = AmqpConn(fd, timeout_ms)
+    # Protocol Header "AMQP\x00\x00\x09\x01"
+    let proto: Bytes = bytes_concat(bytes_from_text("AMQP"), bytes_concat(pack_u16_be(0), pack_u16_be(2305)))
+    let w: Result[Boolean, Text] = amqp_write_all(fd, proto, timeout_ms)
+    if not result_is_ok(w):
+        let _cl: Result[Boolean, Text] = tcp_close(fd)
+        return err(result_unwrap_error(w))
+    let start_f: Result[AmqpFrame, Text] = amqp_read_frame(conn)
+    if not result_is_ok(start_f):
+        let _cl2: Result[Boolean, Text] = tcp_close(fd)
+        return err(result_unwrap_error(start_f))
+    # Connection.Start-Ok (class=10, method=11) with PLAIN SASL
+    let sasl: Bytes = bytes_concat(bytes_from_number(0), bytes_concat(bytes_from_text(user), bytes_concat(bytes_from_number(0), bytes_from_text(password))))
+    let start_ok: Bytes = bytes_concat(
+        bytes_concat(pack_u16_be(10), pack_u16_be(11)),
+        bytes_concat(
+            bytes_concat(pack_u32_be(0), amqp_shortstr("PLAIN")),
+            bytes_concat(amqp_longstr(sasl), amqp_shortstr("en_US"))
+        )
+    )
+    let _sok: Boolean = amqp_write_frame(conn, 1, 0, start_ok)?
+    let tune_f: AmqpFrame = amqp_read_frame(conn)?
+    if tune_f.frame_type != 1:
+        let _cl3: Result[Boolean, Text] = tcp_close(fd)
+        return err("amqp: expected Connection.Tune")
+    # Connection.Tune-Ok (10, 31)
+    let tune_ok: Bytes = bytes_concat(bytes_concat(pack_u16_be(10), pack_u16_be(31)), bytes_concat(pack_u16_be(2047), bytes_concat(pack_u32_be(131072), pack_u16_be(60))))
+    let _tok: Boolean = amqp_write_frame(conn, 1, 0, tune_ok)?
+    # Connection.Open (10, 40)
+    let open_p: Bytes = bytes_concat(bytes_concat(pack_u16_be(10), pack_u16_be(40)), bytes_concat(amqp_shortstr(vhost), pack_u16_be(0)))
+    let _op: Boolean = amqp_write_frame(conn, 1, 0, open_p)?
+    let open_ok: AmqpFrame = amqp_read_frame(conn)?
+    if open_ok.frame_type != 1:
+        let _cl4: Result[Boolean, Text] = tcp_close(fd)
+        return err("amqp: expected Connection.Open-Ok")
+    return ok(conn)
+
+fn amqp_channel_open(conn: AmqpConn, channel: Number) -> Result[Boolean, Text]:
+    let p: Bytes = bytes_concat(bytes_concat(pack_u16_be(20), pack_u16_be(10)), bytes_from_number(0))
+    let _w: Boolean = amqp_write_frame(conn, 1, channel, p)?
+    let ok_f: AmqpFrame = amqp_read_frame(conn)?
+    if ok_f.frame_type == 1:
+        return ok(true)
+    return err("amqp: expected Channel.Open-Ok")
+
+fn amqp_basic_publish(conn: AmqpConn, channel: Number, exchange: Text, routing_key: Text, body: Bytes) -> Result[Boolean, Text]:
+    let m: Bytes = bytes_concat(
+        bytes_concat(pack_u16_be(60), pack_u16_be(40)),
+        bytes_concat(pack_u16_be(0), bytes_concat(amqp_shortstr(exchange), bytes_concat(amqp_shortstr(routing_key), bytes_from_number(0))))
+    )
+    let _wm: Boolean = amqp_write_frame(conn, 1, channel, m)?
+    let blen: Number = bytes_length(body)
+    let chdr: Bytes = bytes_concat(
+        bytes_concat(pack_u16_be(60), pack_u16_be(0)),
+        bytes_concat(pack_u32_be(blen / 4294967296), bytes_concat(pack_u32_be(blen % 4294967296), pack_u16_be(0)))
+    )
+    let _wh: Boolean = amqp_write_frame(conn, 2, channel, chdr)?
+    if blen > 0:
+        let _wb: Boolean = amqp_write_frame(conn, 3, channel, body)?
+    return ok(true)
+
+fn amqp_close(conn: AmqpConn) -> Result[Boolean, Text]:
+    let p: Bytes = bytes_concat(bytes_concat(pack_u16_be(10), pack_u16_be(50)), bytes_concat(pack_u16_be(200), bytes_concat(amqp_shortstr("bye"), bytes_concat(pack_u16_be(0), pack_u16_be(0)))))
+    let _wc: Result[Boolean, Text] = amqp_write_frame(conn, 1, 0, p)
+    return tcp_close(conn.fd)

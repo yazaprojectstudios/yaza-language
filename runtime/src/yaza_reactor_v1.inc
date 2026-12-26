@@ -1900,16 +1900,32 @@ int32_t yaza_reactor_v1_server_create(const YazaTextV1 *host, int64_t port, int6
         lp->index = i;
         lp->listen_fd = YAZA_NET_INVALID_SOCKET;
         lp->wake_fd = -1;
+#if defined(YAZA_REACTOR_USE_EPOLL)
+        lp->event_fd = -1;
+#elif !defined(YAZA_REACTOR_USE_KQUEUE) && !defined(_WIN32)
+        lp->pipe_fds[0] = -1;
+        lp->pipe_fds[1] = -1;
+#endif
         lp->conns_cap = 256;
         lp->conns = (YazaReactorConn *)calloc(lp->conns_cap, sizeof(YazaReactorConn));
         lp->conn_free_cap = lp->conns_cap;
         lp->conn_free_stack = (int32_t *)malloc(lp->conn_free_cap * sizeof(int32_t));
-        if (lp->conns == NULL || lp->conn_free_stack == NULL || pthread_mutex_init(&lp->resp_mutex, NULL) != 0) {
+        int resp_mutex_ok = 0;
+        if (lp->conns != NULL && lp->conn_free_stack != NULL) {
+            resp_mutex_ok = (pthread_mutex_init(&lp->resp_mutex, NULL) == 0);
+        }
+        if (lp->conns == NULL || lp->conn_free_stack == NULL || !resp_mutex_ok) {
             *out_error = (char *)"out of memory allocating reactor loop connections";
-            for (uint32_t j = 0; j <= i; j++) {
+            for (uint32_t j = 0; j < i; j++) {
+                (void)pthread_mutex_destroy(&srv->loops[j].resp_mutex);
                 free(srv->loops[j].conn_free_stack);
                 free(srv->loops[j].conns);
             }
+            free(srv->loops[i].conn_free_stack);
+            free(srv->loops[i].conns);
+            (void)pthread_cond_destroy(&srv->req_not_empty);
+            (void)pthread_cond_destroy(&srv->req_drained);
+            (void)pthread_mutex_destroy(&srv->req_mutex);
             free(srv->loops);
             free(srv->req_free_stack);
             free(srv->req_slots);
@@ -1934,9 +1950,14 @@ int32_t yaza_reactor_v1_server_create(const YazaTextV1 *host, int64_t port, int6
         pthread_mutex_unlock(&yaza_reactor_srv_table_lock);
         for (uint32_t i = 0; i < rcount; i++) {
             (void)pthread_mutex_destroy(&srv->loops[i].resp_mutex);
+            free(srv->loops[i].conn_free_stack);
             free(srv->loops[i].conns);
         }
+        (void)pthread_cond_destroy(&srv->req_not_empty);
+        (void)pthread_cond_destroy(&srv->req_drained);
+        (void)pthread_mutex_destroy(&srv->req_mutex);
         free(srv->loops);
+        free(srv->req_free_stack);
         free(srv->req_slots);
         free(srv);
         *out_error = (char *)"reactor server table exhausted";
@@ -1980,12 +2001,20 @@ int32_t yaza_reactor_v1_server_set_limits(int64_t srv_handle, int64_t max_body_b
     if (max_in_flight > 0) {
         srv->max_in_flight = max_in_flight > 65536 ? 65536 : max_in_flight;
         if ((size_t)srv->max_in_flight * 2U + 64U > srv->req_slots_cap) {
+            size_t old_cap = srv->req_slots_cap;
             size_t new_cap = (size_t)srv->max_in_flight * 2U + 64U;
             YazaReactorReqSlot *ns = (YazaReactorReqSlot *)realloc(srv->req_slots, new_cap * sizeof(YazaReactorReqSlot));
             if (ns != NULL) {
-                memset(ns + srv->req_slots_cap, 0, (new_cap - srv->req_slots_cap) * sizeof(YazaReactorReqSlot));
                 srv->req_slots = ns;
-                srv->req_slots_cap = new_cap;
+                uint32_t *nfs = (uint32_t *)realloc(srv->req_free_stack, new_cap * sizeof(uint32_t));
+                if (nfs != NULL) {
+                    srv->req_free_stack = nfs;
+                    memset(srv->req_slots + old_cap, 0, (new_cap - old_cap) * sizeof(YazaReactorReqSlot));
+                    for (size_t si = new_cap; si > old_cap; si--) {
+                        srv->req_free_stack[srv->req_free_top++] = (uint32_t)(si - 1U);
+                    }
+                    srv->req_slots_cap = new_cap;
+                }
             }
         }
     }
@@ -2225,6 +2254,47 @@ int32_t yaza_reactor_v1_server_set_direct(int64_t srv_handle, int64_t enable, ch
     return 1;
 }
 
+static void yaza_reactor_v1_rollback_start(YazaReactorServerV1 *srv, uint32_t up_to_inclusive) {
+    atomic_store_explicit(&srv->stopping, 1, memory_order_release);
+    for (uint32_t j = 0; j <= up_to_inclusive && j < srv->reactor_count; j++) {
+        YazaReactorLoop *lp = &srv->loops[j];
+        if (lp->thread_started) {
+            yaza_reactor_loop_wakeup(lp);
+            (void)pthread_join(lp->thread, NULL);
+            lp->thread_started = 0;
+        }
+        if (lp->listen_fd != YAZA_NET_INVALID_SOCKET) {
+            (void)yaza_net_v1_close_sock(lp->listen_fd);
+            lp->listen_fd = YAZA_NET_INVALID_SOCKET;
+        }
+        if (lp->wake_fd >= 0) {
+            close(lp->wake_fd);
+            lp->wake_fd = -1;
+        }
+#if defined(YAZA_REACTOR_USE_EPOLL)
+        if (lp->event_fd >= 0) {
+            close(lp->event_fd);
+            lp->event_fd = -1;
+        }
+#elif !defined(YAZA_REACTOR_USE_KQUEUE) && !defined(_WIN32)
+        if (lp->pipe_fds[0] >= 0) {
+            close(lp->pipe_fds[0]);
+            lp->pipe_fds[0] = -1;
+        }
+        if (lp->pipe_fds[1] >= 0) {
+            close(lp->pipe_fds[1]);
+            lp->pipe_fds[1] = -1;
+        }
+#endif
+        free(lp->direct_free_stack);
+        lp->direct_free_stack = NULL;
+        lp->direct_free_cap = 0;
+        lp->direct_free_top = 0;
+    }
+    atomic_store_explicit(&srv->stopping, 0, memory_order_release);
+    atomic_store_explicit(&srv->started, 0, memory_order_release);
+}
+
 int32_t yaza_reactor_v1_server_start(int64_t srv_handle, char **out_error) {
     if (out_error == NULL) return 0;
     *out_error = NULL;
@@ -2242,14 +2312,7 @@ int32_t yaza_reactor_v1_server_start(int64_t srv_handle, char **out_error) {
         lp->last_sweep_ms = yaza_rt_v1_monotonic_ms();
         int64_t bound = 0;
         if (!yaza_reactor_open_listener(srv->host, target_port, srv->backlog, &lp->listen_fd, &bound, out_error)) {
-            atomic_store_explicit(&srv->stopping, 1, memory_order_release);
-            for (uint32_t j = 0; j < i; j++) {
-                yaza_reactor_loop_wakeup(&srv->loops[j]);
-                if (srv->loops[j].thread_started) (void)pthread_join(srv->loops[j].thread, NULL);
-                if (srv->loops[j].listen_fd != YAZA_NET_INVALID_SOCKET) (void)yaza_net_v1_close_sock(srv->loops[j].listen_fd);
-                if (srv->loops[j].wake_fd >= 0) close(srv->loops[j].wake_fd);
-            }
-            atomic_store_explicit(&srv->started, 0, memory_order_release);
+            yaza_reactor_v1_rollback_start(srv, i);
             return 0;
         }
         if (i == 0) {
@@ -2260,6 +2323,7 @@ int32_t yaza_reactor_v1_server_start(int64_t srv_handle, char **out_error) {
         lp->wake_fd = kqueue();
         if (lp->wake_fd < 0) {
             *out_error = (char *)"kqueue creation failed";
+            yaza_reactor_v1_rollback_start(srv, i);
             return 0;
         }
         struct kevent evs[2];
@@ -2267,6 +2331,7 @@ int32_t yaza_reactor_v1_server_start(int64_t srv_handle, char **out_error) {
         EV_SET(&evs[1], (uintptr_t)lp->listen_fd, EVFILT_READ, EV_ADD | EV_ENABLE, 0, 0, (void *)(intptr_t)-1);
         if (kevent(lp->wake_fd, evs, 2, NULL, 0, NULL) != 0) {
             *out_error = (char *)"kqueue registration failed";
+            yaza_reactor_v1_rollback_start(srv, i);
             return 0;
         }
 #elif defined(YAZA_REACTOR_USE_EPOLL)
@@ -2274,6 +2339,7 @@ int32_t yaza_reactor_v1_server_start(int64_t srv_handle, char **out_error) {
         lp->event_fd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
         if (lp->wake_fd < 0 || lp->event_fd < 0) {
             *out_error = (char *)"epoll creation failed";
+            yaza_reactor_v1_rollback_start(srv, i);
             return 0;
         }
         struct epoll_event ev;
@@ -2292,6 +2358,7 @@ int32_t yaza_reactor_v1_server_start(int64_t srv_handle, char **out_error) {
             lp->direct_free_stack = (uint32_t *)malloc(lp->direct_free_cap * sizeof(uint32_t));
             if (lp->direct_free_stack == NULL) {
                 *out_error = (char *)"out of memory allocating direct reactor slots";
+                yaza_reactor_v1_rollback_start(srv, i);
                 return 0;
             }
             for (size_t si = 0; si < lp->direct_free_cap; si++) {
@@ -2306,6 +2373,7 @@ int32_t yaza_reactor_v1_server_start(int64_t srv_handle, char **out_error) {
             if (has_attr) (void)pthread_attr_destroy(&attr);
             if (rc != 0) {
                 *out_error = (char *)"failed to spawn reactor I/O thread";
+                yaza_reactor_v1_rollback_start(srv, i);
                 return 0;
             }
             lp->thread_started = 1;

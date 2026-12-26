@@ -1,0 +1,303 @@
+# Materialized Views (CREATE/REFRESH/DROP MATERIALIZED VIEW) and ANALYZE
+# table statistics persisted in _yz_matviews and _yz_table_stats.
+use "./catalog_snapshot_v1"
+use "./query_v1"
+use "./sql_create_table_v1"
+use "./sql_create_table_write_v1"
+use "./sql_delete_query_v1"
+use "./sql_drop_table_v1"
+use "./sql_executor_v1"
+use "./sql_insert_query_v1"
+use "./sql_lexer_v1"
+use "./sql_parser_v2"
+use "./sql_update_query_v1"
+use "./storage_v1"
+use "./transaction_v1"
+use "./wal_v1"
+
+shape YazaDbMvCommitV1:
+    storage: YazaDbStorageHandleV1
+    wal: YazaDbWalLogV1
+    affected_rows: Number
+    txn_id: Number
+    commit_ts: Number
+    query_result: Option[YazaSqlQueryResultV1]
+
+fn yaza_db_mv_tok_text_v1(source: Text, tok: YazaSqlTokenV1) -> Text:
+    if tok.start_byte < 0 or tok.end_byte <= tok.start_byte or tok.end_byte > text_length(source): return ""
+    return text_slice(source, tok.start_byte, tok.end_byte - tok.start_byte)
+
+fn yaza_db_mv_ident_v1(source: Text, tok: YazaSqlTokenV1) -> Text:
+    let raw: Text = yaza_db_mv_tok_text_v1(source, tok)
+    if tok.kind == 2 and text_length(raw) >= 2:
+        return text_slice(raw, 1, text_length(raw) - 2)
+    return raw
+
+fn yaza_db_mv_escape_sql_text_v1(val: Text) -> Text:
+    let parts: TextList = text_list()
+    var i: Number = 0
+    let n: Number = text_length(val)
+    while i < n:
+        let b: Number = text_byte(val, i)
+        if b == 39:
+            let _p: Boolean = list_try_push(parts, "''")
+        else:
+            let ch: Text = text_slice(val, i, 1)
+            let _p: Boolean = list_try_push(parts, ch)
+        set i = i + 1
+    return "'" + text_join(parts, "") + "'"
+
+fn yaza_db_mv_sql_type_name_v1(type_id: Number) -> Text:
+    if type_id == 1: return "BOOLEAN"
+    if type_id == 2: return "SMALLINT"
+    if type_id == 3: return "INTEGER"
+    if type_id == 4: return "BIGINT"
+    if type_id == 6: return "DOUBLE"
+    if type_id == 9: return "TEXT"
+    if type_id == 11: return "DATE"
+    if type_id == 12: return "UUID"
+    if type_id == 16: return "BLOB"
+    return "TEXT"
+
+fn yaza_db_mv_table_exists_v1(storage: YazaDbStorageHandleV1, name: Text) -> Result[Boolean, Text]:
+    if storage.header.catalog_root == 0: return ok(false)
+    let loaded: YazaDbCatalogSnapshotWithRootsV1 = yaza_db_catalog_snapshot_load_with_roots_v1(storage.file, storage.header)?
+    var i: Number = 0
+    while i < list_count(loaded.sql_snapshot.tables):
+        if list_get(loaded.sql_snapshot.tables, i).name == name:
+            return ok(true)
+        set i = i + 1
+    return ok(false)
+
+fn yaza_db_mv_exec_create_table_v1(storage: YazaDbStorageHandleV1, wal: YazaDbWalLogV1, ddl: Text) -> Result[YazaDbWriteCommitV1, Text]:
+    let loaded: YazaDbCatalogSnapshotWithRootsV1 = yaza_db_catalog_snapshot_load_with_roots_v1(storage.file, storage.header)?
+    let parsed: YazaSqlCreateTableAstV1 = yaza_sql_parse_create_table_v1(ddl)?
+    let bound: Result[YazaSqlCreateTablePlanV1, YazaSqlDiagnosticV1] = yaza_sql_bind_create_table_v1(ddl, parsed, loaded.sql_snapshot)
+    if not result_is_ok(bound): return err(result_unwrap_error(bound).message)
+    return yaza_db_sql_create_table_write_v1(storage, wal, result_unwrap(bound))
+
+fn yaza_db_mv_ensure_meta_v1(storage: YazaDbStorageHandleV1, wal: YazaDbWalLogV1, table_name: Text, ddl: Text) -> Result[YazaDbWriteCommitV1, Text]:
+    let exists: Boolean = yaza_db_mv_table_exists_v1(storage, table_name)?
+    if exists:
+        return ok(YazaDbWriteCommitV1(storage, wal, 0, 0, 0))
+    return yaza_db_mv_exec_create_table_v1(storage, wal, ddl)
+
+fn yaza_db_mv_populate_table_v1(storage: YazaDbStorageHandleV1, wal: YazaDbWalLogV1, mv_name: Text, qr: YazaSqlQueryResultV1) -> Result[YazaDbWriteCommitV1, Text]:
+    let col_count: Number = list_count(qr.columns)
+    let row_count: Number = list_count(qr.rows)
+    if row_count == 0:
+        return ok(YazaDbWriteCommitV1(storage, wal, 0, 0, 0))
+    let col_names: TextList = text_list()
+    list_push(col_names, "_yz_mv_rowid")
+    var ci: Number = 0
+    while ci < col_count:
+        list_push(col_names, list_get(qr.columns, ci).output_name)
+        set ci = ci + 1
+    let cols_clause: Text = text_join(col_names, ", ")
+    var cur_storage: YazaDbStorageHandleV1 = storage
+    var cur_wal: YazaDbWalLogV1 = wal
+    var last_txn: Number = 0
+    var last_ts: Number = 0
+    var offset: Number = 0
+    while offset < row_count:
+        var chunk: Number = 100
+        if row_count - offset < chunk: set chunk = row_count - offset
+        let parts: TextList = text_list()
+        list_push(parts, "INSERT INTO " + mv_name + " (" + cols_clause + ") VALUES ")
+        let params: List[YazaSqlValueV1] = List[YazaSqlValueV1]()
+        var pnum: Number = 1
+        var ri: Number = 0
+        while ri < chunk:
+            if ri > 0: list_push(parts, ", ")
+            list_push(parts, "(")
+            list_push(parts, "$" + number_text(pnum))
+            list_push(params, yaza_sql_value_integer_v1(3, offset + ri + 1)?)
+            set pnum = pnum + 1
+            let row: List[YazaSqlValueV1] = list_get(qr.rows, offset + ri)
+            set ci = 0
+            while ci < col_count:
+                list_push(parts, ", $" + number_text(pnum))
+                list_push(params, list_get(row, ci))
+                set pnum = pnum + 1
+                set ci = ci + 1
+            list_push(parts, ")")
+            set ri = ri + 1
+        let ins_sql: Text = text_join(parts, "")
+        let is_last: Boolean = (offset + chunk >= row_count)
+        let committed: YazaDbWriteCommitV1 = yaza_db_execute_insert_with_sync_policy_v1(cur_storage, cur_wal, ins_sql, params, not is_last, is_last, none, none)?
+        set cur_storage = committed.storage
+        set cur_wal = committed.wal
+        set last_txn = committed.txn_id
+        set last_ts = committed.commit_ts
+        set offset = offset + chunk
+    return ok(YazaDbWriteCommitV1(cur_storage, cur_wal, last_txn, last_ts, row_count))
+
+fn yaza_db_mv_create_v1(storage: YazaDbStorageHandleV1, wal: YazaDbWalLogV1, source: Text, tokens: List[YazaSqlTokenV1]) -> Result[YazaDbMvCommitV1, Text]:
+    var cur: Number = 3
+    var if_not_exists: Boolean = false
+    if yaza_sql_v2_is_keyword(source, tokens, cur, "IF"):
+        if not yaza_sql_v2_is_keyword(source, tokens, cur + 1, "NOT") or not yaza_sql_v2_is_keyword(source, tokens, cur + 2, "EXISTS"):
+            return err("SQL CREATE MATERIALIZED VIEW expected NOT EXISTS after IF")
+        set if_not_exists = true
+        set cur = cur + 3
+    let mv_name: Text = yaza_db_mv_ident_v1(source, list_get(tokens, cur))
+    set cur = cur + 1
+    if not yaza_sql_v2_is_keyword(source, tokens, cur, "AS"):
+        return err("SQL CREATE MATERIALIZED VIEW expected AS")
+    set cur = cur + 1
+    if cur >= list_count(tokens):
+        return err("SQL CREATE MATERIALIZED VIEW expected SELECT query")
+    let qstart: Number = list_get(tokens, cur).start_byte
+    var qend: Number = text_length(source)
+    var last_idx: Number = list_count(tokens) - 1
+    while last_idx > cur and (list_get(tokens, last_idx).kind == 0 or yaza_sql_v2_is_symbol(source, tokens, last_idx, 59)):
+        set last_idx = last_idx - 1
+    if last_idx >= cur:
+        set qend = list_get(tokens, last_idx).end_byte
+    let query_sql: Text = text_slice(source, qstart, qend - qstart)
+    let meta_res: YazaDbWriteCommitV1 = yaza_db_mv_ensure_meta_v1(storage, wal, "_yz_matviews", "CREATE TABLE _yz_matviews (mv_name TEXT PRIMARY KEY, query_sql TEXT, row_count INTEGER, refreshed_ts INTEGER)")?
+    var cur_storage: YazaDbStorageHandleV1 = meta_res.storage
+    var cur_wal: YazaDbWalLogV1 = meta_res.wal
+    let exists: Boolean = yaza_db_mv_table_exists_v1(cur_storage, mv_name)?
+    if exists:
+        if if_not_exists:
+            return ok(YazaDbMvCommitV1(cur_storage, cur_wal, 0, meta_res.txn_id, meta_res.commit_ts, none))
+        return err("SQL CREATE MATERIALIZED VIEW target already exists: " + mv_name)
+    let qr: YazaSqlQueryResultV1 = yaza_db_execute_select_v1(cur_storage.file, cur_storage.header, query_sql, List[YazaSqlValueV1]())?
+    let col_defs: TextList = text_list()
+    list_push(col_defs, "_yz_mv_rowid INTEGER PRIMARY KEY")
+    var ci: Number = 0
+    while ci < list_count(qr.columns):
+        let col: YazaSqlBoundProjectionV1 = list_get(qr.columns, ci)
+        list_push(col_defs, col.output_name + " " + yaza_db_mv_sql_type_name_v1(col.type_id))
+        set ci = ci + 1
+    let ddl: Text = "CREATE TABLE " + mv_name + " (" + text_join(col_defs, ", ") + ")"
+    let ct: YazaDbWriteCommitV1 = yaza_db_mv_exec_create_table_v1(cur_storage, cur_wal, ddl)?
+    set cur_storage = ct.storage
+    set cur_wal = ct.wal
+    let pop: YazaDbWriteCommitV1 = yaza_db_mv_populate_table_v1(cur_storage, cur_wal, mv_name, qr)?
+    set cur_storage = pop.storage
+    set cur_wal = pop.wal
+    let ex_meta: YazaSqlQueryResultV1 = yaza_db_execute_select_v1(cur_storage.file, cur_storage.header, "SELECT mv_name FROM _yz_matviews WHERE mv_name = $1", [yaza_sql_value_text_v1(mv_name)])?
+    var mc: YazaDbWriteCommitV1 = YazaDbWriteCommitV1(cur_storage, cur_wal, 0, 0, 0)
+    if list_count(ex_meta.rows) > 0:
+        let upd_sql: Text = "UPDATE _yz_matviews SET query_sql = " + yaza_db_mv_escape_sql_text_v1(query_sql) + ", row_count = " + number_text(list_count(qr.rows)) + ", refreshed_ts = " + number_text(cur_storage.header.next_commit_ts) + " WHERE mv_name = $1"
+        set mc = yaza_db_execute_update_with_policy_v1(cur_storage, cur_wal, upd_sql, [yaza_sql_value_text_v1(mv_name)], false, none, none)?
+    else:
+        let meta_ins: Text = "INSERT INTO _yz_matviews (mv_name, query_sql, row_count, refreshed_ts) VALUES ($1, $2, $3, $4)"
+        let meta_params: List[YazaSqlValueV1] = [yaza_sql_value_text_v1(mv_name), yaza_sql_value_text_v1(query_sql), yaza_sql_value_integer_v1(3, list_count(qr.rows))?, yaza_sql_value_integer_v1(3, cur_storage.header.next_commit_ts)?]
+        set mc = yaza_db_execute_insert_with_sync_policy_v1(cur_storage, cur_wal, meta_ins, meta_params, false, true, none, none)?
+    return ok(YazaDbMvCommitV1(mc.storage, mc.wal, list_count(qr.rows), mc.txn_id, mc.commit_ts, none))
+
+fn yaza_db_mv_refresh_v1(storage: YazaDbStorageHandleV1, wal: YazaDbWalLogV1, source: Text, tokens: List[YazaSqlTokenV1]) -> Result[YazaDbMvCommitV1, Text]:
+    if not yaza_sql_v2_is_keyword(source, tokens, 1, "MATERIALIZED") or not yaza_sql_v2_is_keyword(source, tokens, 2, "VIEW"):
+        return err("SQL REFRESH supports only MATERIALIZED VIEW")
+    let mv_name: Text = yaza_db_mv_ident_v1(source, list_get(tokens, 3))
+    let meta_ok: Boolean = yaza_db_mv_table_exists_v1(storage, "_yz_matviews")?
+    if not meta_ok:
+        return err("SQL MATERIALIZED VIEW does not exist: " + mv_name)
+    let qmeta: YazaSqlQueryResultV1 = yaza_db_execute_select_v1(storage.file, storage.header, "SELECT query_sql FROM _yz_matviews WHERE mv_name = $1", [yaza_sql_value_text_v1(mv_name)])?
+    if list_count(qmeta.rows) == 0:
+        return err("SQL MATERIALIZED VIEW not found: " + mv_name)
+    let query_sql: Text = list_get(list_get(qmeta.rows, 0), 0).text_value
+    let fresh_qr: YazaSqlQueryResultV1 = yaza_db_execute_select_v1(storage.file, storage.header, query_sql, List[YazaSqlValueV1]())?
+    let dropped: YazaDbWriteCommitV1 = yaza_db_sql_drop_table_v1(storage, wal, mv_name)?
+    let col_defs: TextList = text_list()
+    list_push(col_defs, "_yz_mv_rowid INTEGER PRIMARY KEY")
+    var ci: Number = 0
+    while ci < list_count(fresh_qr.columns):
+        let col: YazaSqlBoundProjectionV1 = list_get(fresh_qr.columns, ci)
+        list_push(col_defs, col.output_name + " " + yaza_db_mv_sql_type_name_v1(col.type_id))
+        set ci = ci + 1
+    let ddl: Text = "CREATE TABLE " + mv_name + " (" + text_join(col_defs, ", ") + ")"
+    let ct: YazaDbWriteCommitV1 = yaza_db_mv_exec_create_table_v1(dropped.storage, dropped.wal, ddl)?
+    let pop_c: YazaDbWriteCommitV1 = yaza_db_mv_populate_table_v1(ct.storage, ct.wal, mv_name, fresh_qr)?
+    let upd_sql: Text = "UPDATE _yz_matviews SET row_count = " + number_text(list_count(fresh_qr.rows)) + ", refreshed_ts = " + number_text(pop_c.storage.header.next_commit_ts) + " WHERE mv_name = $1"
+    let mc: YazaDbWriteCommitV1 = yaza_db_execute_update_with_policy_v1(pop_c.storage, pop_c.wal, upd_sql, [yaza_sql_value_text_v1(mv_name)], false, none, none)?
+    return ok(YazaDbMvCommitV1(mc.storage, mc.wal, list_count(fresh_qr.rows), mc.txn_id, mc.commit_ts, none))
+
+fn yaza_db_mv_drop_v1(storage: YazaDbStorageHandleV1, wal: YazaDbWalLogV1, source: Text, tokens: List[YazaSqlTokenV1]) -> Result[YazaDbMvCommitV1, Text]:
+    var cur: Number = 3
+    var if_exists: Boolean = false
+    if yaza_sql_v2_is_keyword(source, tokens, cur, "IF"):
+        if not yaza_sql_v2_is_keyword(source, tokens, cur + 1, "EXISTS"):
+            return err("SQL DROP MATERIALIZED VIEW expected EXISTS after IF")
+        set if_exists = true
+        set cur = cur + 2
+    let mv_name: Text = yaza_db_mv_ident_v1(source, list_get(tokens, cur))
+    let exists: Boolean = yaza_db_mv_table_exists_v1(storage, mv_name)?
+    if not exists:
+        if if_exists:
+            return ok(YazaDbMvCommitV1(storage, wal, 0, 0, 0, none))
+        return err("SQL MATERIALIZED VIEW does not exist: " + mv_name)
+    let dropped: YazaDbWriteCommitV1 = yaza_db_sql_drop_table_v1(storage, wal, mv_name)?
+    let meta_ok: Boolean = yaza_db_mv_table_exists_v1(dropped.storage, "_yz_matviews")?
+    if meta_ok:
+        let md: YazaDbWriteCommitV1 = yaza_db_execute_delete_with_cache_and_policy_profiled_v1(dropped.storage, dropped.wal, "DELETE FROM _yz_matviews WHERE mv_name = $1", [yaza_sql_value_text_v1(mv_name)], false, none, none, List[Number]())?
+        return ok(YazaDbMvCommitV1(md.storage, md.wal, 1, md.txn_id, md.commit_ts, none))
+    return ok(YazaDbMvCommitV1(dropped.storage, dropped.wal, 1, dropped.txn_id, dropped.commit_ts, none))
+
+fn yaza_db_analyze_v1(storage: YazaDbStorageHandleV1, wal: YazaDbWalLogV1, source: Text, tokens: List[YazaSqlTokenV1]) -> Result[YazaDbMvCommitV1, Text]:
+    var target: Text = ""
+    if list_count(tokens) >= 2 and (list_get(tokens, 1).kind == 1 or list_get(tokens, 1).kind == 2):
+        set target = yaza_db_mv_ident_v1(source, list_get(tokens, 1))
+    let meta_res: YazaDbWriteCommitV1 = yaza_db_mv_ensure_meta_v1(storage, wal, "_yz_table_stats", "CREATE TABLE _yz_table_stats (table_name TEXT PRIMARY KEY, row_count INTEGER, col_count INTEGER, analyzed_ts INTEGER)")?
+    var cur_storage: YazaDbStorageHandleV1 = meta_res.storage
+    var cur_wal: YazaDbWalLogV1 = meta_res.wal
+    let loaded: YazaDbCatalogSnapshotWithRootsV1 = yaza_db_catalog_snapshot_load_with_roots_v1(cur_storage.file, cur_storage.header)?
+    let summary_rows: List[List[YazaSqlValueV1]] = List[List[YazaSqlValueV1]]()
+    var last_txn: Number = meta_res.txn_id
+    var last_ts: Number = meta_res.commit_ts
+    var analyzed_count: Number = 0
+    var ti: Number = 0
+    while ti < list_count(loaded.sql_snapshot.tables):
+        let tbl: YazaSqlTableSchemaV1 = list_get(loaded.sql_snapshot.tables, ti)
+        let match_target: Boolean = (text_length(target) == 0 and tbl.table_id > 4 and not text_starts_with(tbl.name, "_yz_")) or (tbl.name == target)
+        if match_target:
+            let cnt_res: YazaSqlQueryResultV1 = yaza_db_execute_select_v1(cur_storage.file, cur_storage.header, "SELECT COUNT(*) FROM " + tbl.name, List[YazaSqlValueV1]())?
+            var rcount: Number = 0
+            if list_count(cnt_res.rows) > 0:
+                set rcount = list_get(list_get(cnt_res.rows, 0), 0).integer_value
+            let ccount: Number = list_count(tbl.columns)
+            let ex_qr: YazaSqlQueryResultV1 = yaza_db_execute_select_v1(cur_storage.file, cur_storage.header, "SELECT table_name FROM _yz_table_stats WHERE table_name = $1", [yaza_sql_value_text_v1(tbl.name)])?
+            var mi: YazaDbWriteCommitV1 = YazaDbWriteCommitV1(cur_storage, cur_wal, 0, 0, 0)
+            if list_count(ex_qr.rows) > 0:
+                let upd_sql: Text = "UPDATE _yz_table_stats SET row_count = " + number_text(rcount) + ", col_count = " + number_text(ccount) + ", analyzed_ts = " + number_text(cur_storage.header.next_commit_ts) + " WHERE table_name = $1"
+                set mi = yaza_db_execute_update_with_policy_v1(cur_storage, cur_wal, upd_sql, [yaza_sql_value_text_v1(tbl.name)], false, none, none)?
+            else:
+                set mi = yaza_db_execute_insert_with_sync_policy_v1(cur_storage, cur_wal, "INSERT INTO _yz_table_stats (table_name, row_count, col_count, analyzed_ts) VALUES ($1, $2, $3, $4)", [yaza_sql_value_text_v1(tbl.name), yaza_sql_value_integer_v1(3, rcount)?, yaza_sql_value_integer_v1(3, ccount)?, yaza_sql_value_integer_v1(3, cur_storage.header.next_commit_ts)?], false, true, none, none)?
+            set cur_storage = mi.storage
+            set cur_wal = mi.wal
+            set last_txn = mi.txn_id
+            set last_ts = mi.commit_ts
+            set analyzed_count = analyzed_count + 1
+            list_push(summary_rows, [yaza_sql_value_text_v1(tbl.name), yaza_sql_value_integer_v1(3, rcount)?, yaza_sql_value_integer_v1(3, ccount)?])
+        set ti = ti + 1
+    if text_length(target) > 0 and analyzed_count == 0:
+        return err("SQL ANALYZE table not found: " + target)
+    let out_cols: List[YazaSqlBoundProjectionV1] = [
+        YazaSqlBoundProjectionV1(0, 9, false, "table_name", 0, 0, 0, 0, 0),
+        YazaSqlBoundProjectionV1(1, 3, false, "row_count", 0, 0, 0, 0, 0),
+        YazaSqlBoundProjectionV1(2, 3, false, "col_count", 0, 0, 0, 0, 0)
+    ]
+    let qr: YazaSqlQueryResultV1 = YazaSqlQueryResultV1(out_cols, summary_rows, analyzed_count, 0, 0, 0)
+    return ok(YazaDbMvCommitV1(cur_storage, cur_wal, analyzed_count, last_txn, last_ts, some(qr)))
+
+fn yaza_db_explain_table_stats_annotation_v1(storage: YazaDbStorageHandleV1, query_source: Text, query_tokens: List[YazaSqlTokenV1]) -> Text:
+    let exists_res: Result[Boolean, Text] = yaza_db_mv_table_exists_v1(storage, "_yz_table_stats")
+    if not result_is_ok(exists_res) or not result_unwrap(exists_res):
+        return ""
+    var from_tbl: Text = ""
+    var i: Number = 0
+    while i + 1 < list_count(query_tokens):
+        if yaza_sql_v2_is_keyword(query_source, query_tokens, i, "FROM"):
+            set from_tbl = yaza_db_mv_ident_v1(query_source, list_get(query_tokens, i + 1))
+            break
+        set i = i + 1
+    if text_length(from_tbl) == 0: return ""
+    let qr_res: Result[YazaSqlQueryResultV1, Text] = yaza_db_execute_select_v1(storage.file, storage.header, "SELECT row_count, col_count FROM _yz_table_stats WHERE table_name = $1", [yaza_sql_value_text_v1(from_tbl)])
+    if not result_is_ok(qr_res): return ""
+    let qr: YazaSqlQueryResultV1 = result_unwrap(qr_res)
+    if list_count(qr.rows) == 0: return ""
+    let row: List[YazaSqlValueV1] = list_get(qr.rows, 0)
+    return "Catalog Stats: table=" + from_tbl + ", est_rows=" + number_text(list_get(row, 0).integer_value) + ", cols=" + number_text(list_get(row, 1).integer_value) + "\n"

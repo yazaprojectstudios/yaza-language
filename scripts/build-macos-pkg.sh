@@ -56,7 +56,8 @@ install -d "$PAYLOAD/usr/local/bin" \
     "$PAYLOAD/usr/local/share/yaza/scripts/mobile" \
     "$PAYLOAD/usr/local/share/yaza/std" \
     "$PAYLOAD/usr/local/share/yaza/yazabase" \
-    "$PAYLOAD/usr/local/share/yaza/templates"
+    "$PAYLOAD/usr/local/share/yaza/templates" \
+    "$PAYLOAD/usr/local/share/yaza/tools"
 
 install -m 755 "$PROJECT_ROOT/build/yaza-llvm" "$PAYLOAD/usr/local/bin/yaza"
 ln -sf yaza "$PAYLOAD/usr/local/bin/yaza-llvm"
@@ -78,11 +79,23 @@ if [ -f "$PROJECT_ROOT/runtime/include/yaza_runtime_v1.h" ]; then
     install -m 644 "$PROJECT_ROOT/runtime/include/yaza_runtime_v1.h" "$PAYLOAD/usr/local/share/yaza/runtime/include/yaza_runtime_v1.h"
 fi
 
+if [ -f "$PROJECT_ROOT/runtime/include/yaza_ecosystem_ffi_shims.h" ]; then
+    install -m 644 "$PROJECT_ROOT/runtime/include/yaza_ecosystem_ffi_shims.h" "$PAYLOAD/usr/local/share/yaza/runtime/include/yaza_ecosystem_ffi_shims.h"
+fi
+
 if [ -f "$PROJECT_ROOT/runtime/src/yaza_runtime_v1.c" ]; then
     install -m 644 "$PROJECT_ROOT/runtime/src/yaza_runtime_v1.c" "$PAYLOAD/usr/local/share/yaza/runtime/src/yaza_runtime_v1.c"
     for inc in "$PROJECT_ROOT/runtime/src/"*.inc; do
         [ -f "$inc" ] && install -m 644 "$inc" "$PAYLOAD/usr/local/share/yaza/runtime/src/$(basename "$inc")"
     done
+fi
+
+if [ -f "$PROJECT_ROOT/runtime/src/yaza_ecosystem_ffi_shims.c" ]; then
+    install -m 644 "$PROJECT_ROOT/runtime/src/yaza_ecosystem_ffi_shims.c" "$PAYLOAD/usr/local/share/yaza/runtime/src/yaza_ecosystem_ffi_shims.c"
+fi
+
+if [ -f "$PROJECT_ROOT/tools/yaza-lsp.mjs" ]; then
+    install -m 644 "$PROJECT_ROOT/tools/yaza-lsp.mjs" "$PAYLOAD/usr/local/share/yaza/tools/yaza-lsp.mjs"
 fi
 
 install -m 644 "$PROJECT_ROOT/runtime/watch-run.sh" "$PAYLOAD/usr/local/share/yaza/runtime/watch-run.sh"

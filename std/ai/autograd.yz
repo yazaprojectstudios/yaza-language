@@ -1,0 +1,406 @@
+# YAZA Standard Library — Reverse-Mode Autograd Engine & Optimizers (Zero External Dependencies).
+# Tape-based automatic differentiation over std/ai/tensor supporting MatMul, Add/Sub/Mul, AddBias2D,
+# ReLU, Tanh, Sigmoid, SiLU, MSE loss, Cross-Entropy loss, gradient clipping, SGD, and AdamW.
+
+use "std/math"
+use "std/ai/tensor"
+
+shape AutogradNode:
+    op: Number
+    left: Number
+    right: Number
+    value: Tensor
+    grad: List[Float64]
+    requires_grad: Boolean
+    aux_target: Number
+
+shape AutogradTape:
+    nodes: List[AutogradNode]
+
+shape AdamWState:
+    m: List[Float64]
+    v: List[Float64]
+    step: Number
+
+# Op codes: 0=LEAF, 1=ADD, 2=SUB, 3=MUL, 4=MATMUL, 5=ADD_BIAS_2D,
+#           6=RELU, 7=TANH, 8=SIGMOID, 9=SILU, 10=MSE_LOSS, 11=CROSS_ENTROPY_LOSS
+
+fn ag_zeros_list(n: Number) -> List[Float64]:
+    let out: List[Float64] = List[Float64]()
+    let _r: Boolean = list_try_reserve(out, n)
+    var i: Number = 0
+    while i < n:
+        list_push(out, 0.0)
+        set i = i + 1
+    return out
+
+fn ag_tape_new() -> AutogradTape:
+    return AutogradTape(List[AutogradNode]())
+
+fn ag_leaf(tape: AutogradTape, t: Tensor, requires_grad: Boolean) -> Number:
+    let id: Number = list_count(tape.nodes)
+    let g: List[Float64] = ag_zeros_list(list_count(t.data))
+    list_push(tape.nodes, AutogradNode(0, -1, -1, t, g, requires_grad, 0))
+    return id
+
+fn ag_node_value(tape: AutogradTape, id: Number) -> Tensor:
+    return list_get(tape.nodes, id).value
+
+fn ag_node_grad(tape: AutogradTape, id: Number) -> List[Float64]:
+    return list_get(tape.nodes, id).grad
+
+fn ag_add_node(tape: AutogradTape, op: Number, left: Number, right: Number, val: Tensor, aux_target: Number) -> Number:
+    var req: Boolean = false
+    if left >= 0 and list_get(tape.nodes, left).requires_grad:
+        set req = true
+    if right >= 0 and list_get(tape.nodes, right).requires_grad:
+        set req = true
+    let id: Number = list_count(tape.nodes)
+    let g: List[Float64] = ag_zeros_list(list_count(val.data))
+    list_push(tape.nodes, AutogradNode(op, left, right, val, g, req, aux_target))
+    return id
+
+fn ag_valid_id(tape: AutogradTape, id: Number) -> Boolean:
+    return id >= 0 and id < list_count(tape.nodes)
+
+fn ag_add(tape: AutogradTape, a_id: Number, b_id: Number) -> Result[Number, Text]:
+    if not ag_valid_id(tape, a_id) or not ag_valid_id(tape, b_id):
+        return err("autograd invalid node id")
+    let a: Tensor = list_get(tape.nodes, a_id).value
+    let b: Tensor = list_get(tape.nodes, b_id).value
+    let out: Tensor = tensor_add(a, b)?
+    return ok(ag_add_node(tape, 1, a_id, b_id, out, 0))
+
+fn ag_sub(tape: AutogradTape, a_id: Number, b_id: Number) -> Result[Number, Text]:
+    if not ag_valid_id(tape, a_id) or not ag_valid_id(tape, b_id):
+        return err("autograd invalid node id")
+    let a: Tensor = list_get(tape.nodes, a_id).value
+    let b: Tensor = list_get(tape.nodes, b_id).value
+    let out: Tensor = tensor_sub(a, b)?
+    return ok(ag_add_node(tape, 2, a_id, b_id, out, 0))
+
+fn ag_mul(tape: AutogradTape, a_id: Number, b_id: Number) -> Result[Number, Text]:
+    if not ag_valid_id(tape, a_id) or not ag_valid_id(tape, b_id):
+        return err("autograd invalid node id")
+    let a: Tensor = list_get(tape.nodes, a_id).value
+    let b: Tensor = list_get(tape.nodes, b_id).value
+    let out: Tensor = tensor_mul(a, b)?
+    return ok(ag_add_node(tape, 3, a_id, b_id, out, 0))
+
+fn ag_matmul(tape: AutogradTape, a_id: Number, b_id: Number) -> Result[Number, Text]:
+    if not ag_valid_id(tape, a_id) or not ag_valid_id(tape, b_id):
+        return err("autograd invalid node id")
+    let a: Tensor = list_get(tape.nodes, a_id).value
+    let b: Tensor = list_get(tape.nodes, b_id).value
+    let out: Tensor = tensor_matmul(a, b)?
+    return ok(ag_add_node(tape, 4, a_id, b_id, out, 0))
+
+fn ag_add_bias_2d(tape: AutogradTape, x_id: Number, b_id: Number) -> Result[Number, Text]:
+    if not ag_valid_id(tape, x_id) or not ag_valid_id(tape, b_id):
+        return err("autograd invalid node id")
+    let x: Tensor = list_get(tape.nodes, x_id).value
+    let b: Tensor = list_get(tape.nodes, b_id).value
+    let out: Tensor = tensor_add_bias_2d(x, b)?
+    return ok(ag_add_node(tape, 5, x_id, b_id, out, 0))
+
+fn ag_relu(tape: AutogradTape, x_id: Number) -> Number:
+    let x: Tensor = list_get(tape.nodes, x_id).value
+    return ag_add_node(tape, 6, x_id, -1, tensor_relu(x), 0)
+
+fn ag_tanh(tape: AutogradTape, x_id: Number) -> Number:
+    let x: Tensor = list_get(tape.nodes, x_id).value
+    return ag_add_node(tape, 7, x_id, -1, tensor_tanh(x), 0)
+
+fn ag_sigmoid(tape: AutogradTape, x_id: Number) -> Number:
+    let x: Tensor = list_get(tape.nodes, x_id).value
+    return ag_add_node(tape, 8, x_id, -1, tensor_sigmoid(x), 0)
+
+fn ag_silu(tape: AutogradTape, x_id: Number) -> Number:
+    let x: Tensor = list_get(tape.nodes, x_id).value
+    return ag_add_node(tape, 9, x_id, -1, tensor_silu(x), 0)
+
+fn ag_mse_loss(tape: AutogradTape, pred_id: Number, target_id: Number) -> Result[Number, Text]:
+    if not ag_valid_id(tape, pred_id) or not ag_valid_id(tape, target_id):
+        return err("autograd invalid node id")
+    let p: Tensor = list_get(tape.nodes, pred_id).value
+    let t: Tensor = list_get(tape.nodes, target_id).value
+    if not tensor_dims_equal(p.dims, t.dims):
+        return err("ag_mse_loss shape mismatch")
+    let n: Number = list_count(p.data)
+    if n == 0:
+        return err("ag_mse_loss requires non-empty tensor")
+    var sq_sum: Float64 = 0.0
+    var i: Number = 0
+    while i < n:
+        let d: Float64 = list_get(p.data, i) - list_get(t.data, i)
+        set sq_sum = sq_sum + d * d
+        set i = i + 1
+    let scalar_dims: List[Number] = [1]
+    let scalar_vals: List[Float64] = [sq_sum / float64_from_number(n)]
+    let out: Tensor = tensor_from_list(scalar_dims, scalar_vals)?
+    return ok(ag_add_node(tape, 10, pred_id, target_id, out, 0))
+
+# Cross-entropy loss over a 1D or [1, C] logits tensor for a single integer target_class
+fn ag_cross_entropy_loss(tape: AutogradTape, logits_id: Number, target_class: Number) -> Result[Number, Text]:
+    if not ag_valid_id(tape, logits_id):
+        return err("autograd invalid node id")
+    let logits: Tensor = list_get(tape.nodes, logits_id).value
+    let n: Number = list_count(logits.data)
+    if n == 0 or target_class < 0 or target_class >= n:
+        return err("ag_cross_entropy_loss invalid target_class")
+    let probs: List[Float64] = tensor_softmax_list(logits.data)
+    var p_t: Float64 = list_get(probs, target_class)
+    if p_t < 0.000000000001:
+        set p_t = 0.000000000001
+    let loss_val: Float64 = 0.0 - math_ln_float64(p_t)
+    let scalar_dims: List[Number] = [1]
+    let scalar_vals: List[Float64] = [loss_val]
+    let out: Tensor = tensor_from_list(scalar_dims, scalar_vals)?
+    return ok(ag_add_node(tape, 11, logits_id, -1, out, target_class))
+
+fn ag_zero_grad(tape: AutogradTape) -> Boolean:
+    let n_nodes: Number = list_count(tape.nodes)
+    var i: Number = 0
+    while i < n_nodes:
+        let node: AutogradNode = list_get(tape.nodes, i)
+        let gn: Number = list_count(node.grad)
+        var j: Number = 0
+        while j < gn:
+            let _s: Boolean = list_try_set(node.grad, j, 0.0)
+            set j = j + 1
+        set i = i + 1
+    return true
+
+fn ag_backward(tape: AutogradTape, loss_id: Number) -> Result[Boolean, Text]:
+    let n_nodes: Number = list_count(tape.nodes)
+    if loss_id < 0 or loss_id >= n_nodes:
+        return err("ag_backward invalid loss_id")
+    let loss_node: AutogradNode = list_get(tape.nodes, loss_id)
+    if list_count(loss_node.grad) != 1:
+        return err("ag_backward expects a scalar loss node (numel == 1)")
+    let _seed: Boolean = list_try_set(loss_node.grad, 0, 1.0)
+
+    var id: Number = loss_id
+    while id >= 0:
+        let node: AutogradNode = list_get(tape.nodes, id)
+        if node.op != 0 and node.requires_grad:
+            let d_out: List[Float64] = node.grad
+            if node.op == 1: # ADD
+                let l_node: AutogradNode = list_get(tape.nodes, node.left)
+                let r_node: AutogradNode = list_get(tape.nodes, node.right)
+                let n: Number = list_count(d_out)
+                var i: Number = 0
+                while i < n:
+                    let g: Float64 = list_get(d_out, i)
+                    if l_node.requires_grad:
+                        let _sl: Boolean = list_try_set(l_node.grad, i, list_get(l_node.grad, i) + g)
+                    if r_node.requires_grad:
+                        let _sr: Boolean = list_try_set(r_node.grad, i, list_get(r_node.grad, i) + g)
+                    set i = i + 1
+            elif node.op == 2: # SUB
+                let l_node: AutogradNode = list_get(tape.nodes, node.left)
+                let r_node: AutogradNode = list_get(tape.nodes, node.right)
+                let n: Number = list_count(d_out)
+                var i: Number = 0
+                while i < n:
+                    let g: Float64 = list_get(d_out, i)
+                    if l_node.requires_grad:
+                        let _sl: Boolean = list_try_set(l_node.grad, i, list_get(l_node.grad, i) + g)
+                    if r_node.requires_grad:
+                        let _sr: Boolean = list_try_set(r_node.grad, i, list_get(r_node.grad, i) - g)
+                    set i = i + 1
+            elif node.op == 3: # MUL
+                let l_node: AutogradNode = list_get(tape.nodes, node.left)
+                let r_node: AutogradNode = list_get(tape.nodes, node.right)
+                let n: Number = list_count(d_out)
+                var i: Number = 0
+                while i < n:
+                    let g: Float64 = list_get(d_out, i)
+                    if l_node.requires_grad:
+                        let _sl: Boolean = list_try_set(l_node.grad, i, list_get(l_node.grad, i) + g * list_get(r_node.value.data, i))
+                    if r_node.requires_grad:
+                        let _sr: Boolean = list_try_set(r_node.grad, i, list_get(r_node.grad, i) + g * list_get(l_node.value.data, i))
+                    set i = i + 1
+            elif node.op == 4: # MATMUL: C[m,n] = A[m,k] * B[k,n]
+                let a_node: AutogradNode = list_get(tape.nodes, node.left)
+                let b_node: AutogradNode = list_get(tape.nodes, node.right)
+                let m: Number = list_get(a_node.value.dims, 0)
+                let k: Number = list_get(a_node.value.dims, 1)
+                let n: Number = list_get(b_node.value.dims, 1)
+                if a_node.requires_grad:
+                    var i: Number = 0
+                    while i < m:
+                        let c_row: Number = i * n
+                        let a_row: Number = i * k
+                        var j: Number = 0
+                        while j < n:
+                            let g: Float64 = list_get(d_out, c_row + j)
+                            if g != 0.0:
+                                var p: Number = 0
+                                while p < k:
+                                    let ai: Number = a_row + p
+                                    let _sa: Boolean = list_try_set(a_node.grad, ai, list_get(a_node.grad, ai) + g * list_get(b_node.value.data, p * n + j))
+                                    set p = p + 1
+                            set j = j + 1
+                        set i = i + 1
+                if b_node.requires_grad:
+                    var i: Number = 0
+                    while i < m:
+                        let c_row: Number = i * n
+                        let a_row: Number = i * k
+                        var p: Number = 0
+                        while p < k:
+                            let a_ip: Float64 = list_get(a_node.value.data, a_row + p)
+                            if a_ip != 0.0:
+                                let b_row: Number = p * n
+                                var j: Number = 0
+                                while j < n:
+                                    let bi: Number = b_row + j
+                                    let _sb: Boolean = list_try_set(b_node.grad, bi, list_get(b_node.grad, bi) + a_ip * list_get(d_out, c_row + j))
+                                    set j = j + 1
+                            set p = p + 1
+                        set i = i + 1
+            elif node.op == 5: # ADD_BIAS_2D
+                let x_node: AutogradNode = list_get(tape.nodes, node.left)
+                let b_node: AutogradNode = list_get(tape.nodes, node.right)
+                let rows: Number = list_get(x_node.value.dims, 0)
+                let cols: Number = list_get(x_node.value.dims, 1)
+                var r: Number = 0
+                while r < rows:
+                    let off: Number = r * cols
+                    var c: Number = 0
+                    while c < cols:
+                        let g: Float64 = list_get(d_out, off + c)
+                        if x_node.requires_grad:
+                            let _sx: Boolean = list_try_set(x_node.grad, off + c, list_get(x_node.grad, off + c) + g)
+                        if b_node.requires_grad:
+                            let _sb: Boolean = list_try_set(b_node.grad, c, list_get(b_node.grad, c) + g)
+                        set c = c + 1
+                    set r = r + 1
+            elif node.op == 6: # RELU
+                let x_node: AutogradNode = list_get(tape.nodes, node.left)
+                if x_node.requires_grad:
+                    let n: Number = list_count(d_out)
+                    var i: Number = 0
+                    while i < n:
+                        if list_get(x_node.value.data, i) > 0.0:
+                            let _s: Boolean = list_try_set(x_node.grad, i, list_get(x_node.grad, i) + list_get(d_out, i))
+                        set i = i + 1
+            elif node.op == 7: # TANH
+                let x_node: AutogradNode = list_get(tape.nodes, node.left)
+                if x_node.requires_grad:
+                    let n: Number = list_count(d_out)
+                    var i: Number = 0
+                    while i < n:
+                        let tv: Float64 = list_get(node.value.data, i)
+                        let _s: Boolean = list_try_set(x_node.grad, i, list_get(x_node.grad, i) + list_get(d_out, i) * (1.0 - tv * tv))
+                        set i = i + 1
+            elif node.op == 8: # SIGMOID
+                let x_node: AutogradNode = list_get(tape.nodes, node.left)
+                if x_node.requires_grad:
+                    let n: Number = list_count(d_out)
+                    var i: Number = 0
+                    while i < n:
+                        let sv: Float64 = list_get(node.value.data, i)
+                        let _s: Boolean = list_try_set(x_node.grad, i, list_get(x_node.grad, i) + list_get(d_out, i) * sv * (1.0 - sv))
+                        set i = i + 1
+            elif node.op == 9: # SILU
+                let x_node: AutogradNode = list_get(tape.nodes, node.left)
+                if x_node.requires_grad:
+                    let n: Number = list_count(d_out)
+                    var i: Number = 0
+                    while i < n:
+                        let xv: Float64 = list_get(x_node.value.data, i)
+                        let sv: Float64 = tensor_sigmoid_scalar(xv)
+                        let ds: Float64 = sv * (1.0 + xv * (1.0 - sv))
+                        let _s: Boolean = list_try_set(x_node.grad, i, list_get(x_node.grad, i) + list_get(d_out, i) * ds)
+                        set i = i + 1
+            elif node.op == 10: # MSE_LOSS
+                let p_node: AutogradNode = list_get(tape.nodes, node.left)
+                let t_node: AutogradNode = list_get(tape.nodes, node.right)
+                let n: Number = list_count(p_node.value.data)
+                let scale: Float64 = (2.0 * list_get(d_out, 0)) / float64_from_number(n)
+                var i: Number = 0
+                while i < n:
+                    let diff: Float64 = list_get(p_node.value.data, i) - list_get(t_node.value.data, i)
+                    if p_node.requires_grad:
+                        let _sp: Boolean = list_try_set(p_node.grad, i, list_get(p_node.grad, i) + scale * diff)
+                    if t_node.requires_grad:
+                        let _st: Boolean = list_try_set(t_node.grad, i, list_get(t_node.grad, i) - scale * diff)
+                    set i = i + 1
+            elif node.op == 11: # CROSS_ENTROPY_LOSS
+                let l_node: AutogradNode = list_get(tape.nodes, node.left)
+                if l_node.requires_grad:
+                    let probs: List[Float64] = tensor_softmax_list(l_node.value.data)
+                    let g_scale: Float64 = list_get(d_out, 0)
+                    let target: Number = node.aux_target
+                    let n: Number = list_count(probs)
+                    var i: Number = 0
+                    while i < n:
+                        var gi: Float64 = list_get(probs, i)
+                        if i == target:
+                            set gi = gi - 1.0
+                        let _s: Boolean = list_try_set(l_node.grad, i, list_get(l_node.grad, i) + g_scale * gi)
+                        set i = i + 1
+        set id = id - 1
+    return ok(true)
+
+fn ag_clip_grad_norm(grad: List[Float64], max_norm: Float64) -> Float64:
+    let n: Number = list_count(grad)
+    var sq: Float64 = 0.0
+    var i: Number = 0
+    while i < n:
+        let g: Float64 = list_get(grad, i)
+        set sq = sq + g * g
+        set i = i + 1
+    let norm: Float64 = math_sqrt_float64(sq)
+    if max_norm > 0.0 and norm > max_norm:
+        let scale: Float64 = max_norm / norm
+        set i = 0
+        while i < n:
+            let _s: Boolean = list_try_set(grad, i, list_get(grad, i) * scale)
+            set i = i + 1
+    return norm
+
+fn ag_sgd_step(param: List[Float64], grad: List[Float64], lr: Float64, weight_decay: Float64) -> Result[Boolean, Text]:
+    let n: Number = list_count(param)
+    if n != list_count(grad):
+        return err("ag_sgd_step param/grad length mismatch")
+    var i: Number = 0
+    while i < n:
+        let p: Float64 = list_get(param, i)
+        let g: Float64 = list_get(grad, i) + weight_decay * p
+        let _s: Boolean = list_try_set(param, i, p - lr * g)
+        set i = i + 1
+    return ok(true)
+
+fn ag_adamw_new(param_len: Number) -> AdamWState:
+    return AdamWState(ag_zeros_list(param_len), ag_zeros_list(param_len), 0)
+
+fn ag_adamw_step(state: AdamWState, param: List[Float64], grad: List[Float64], lr: Float64, beta1: Float64, beta2: Float64, eps: Float64, weight_decay: Float64) -> Result[AdamWState, Text]:
+    let n: Number = list_count(param)
+    if n != list_count(grad) or n != list_count(state.m) or n != list_count(state.v):
+        return err("ag_adamw_step tensor length mismatch")
+    if lr < 0.0 or beta1 <= 0.0 or beta1 >= 1.0 or beta2 <= 0.0 or beta2 >= 1.0:
+        return err("ag_adamw_step invalid hyperparameters")
+    let next_step: Number = state.step + 1
+    let b1_corr: Float64 = 1.0 - math_pow_float64(beta1, float64_from_number(next_step))
+    let b2_corr: Float64 = 1.0 - math_pow_float64(beta2, float64_from_number(next_step))
+    let one_m_b1: Float64 = 1.0 - beta1
+    let one_m_b2: Float64 = 1.0 - beta2
+    let decay: Float64 = 1.0 - lr * weight_decay
+    var safe_eps: Float64 = eps
+    if safe_eps <= 0.0: set safe_eps = 0.00000001
+    var i: Number = 0
+    while i < n:
+        let g: Float64 = list_get(grad, i)
+        let m_new: Float64 = beta1 * list_get(state.m, i) + one_m_b1 * g
+        let v_new: Float64 = beta2 * list_get(state.v, i) + one_m_b2 * g * g
+        let _sm: Boolean = list_try_set(state.m, i, m_new)
+        let _sv: Boolean = list_try_set(state.v, i, v_new)
+        let m_hat: Float64 = m_new / b1_corr
+        let v_hat: Float64 = v_new / b2_corr
+        let p_dec: Float64 = list_get(param, i) * decay
+        let _sp: Boolean = list_try_set(param, i, p_dec - lr * (m_hat / (math_sqrt_float64(v_hat) + safe_eps)))
+        set i = i + 1
+    return ok(AdamWState(state.m, state.v, next_step))

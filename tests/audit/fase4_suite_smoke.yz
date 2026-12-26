@@ -1,0 +1,422 @@
+# Fase 4 Comprehensive Verification & Benchmark Suite:
+# 1) CRC-32 IEEE slicing-by-8 correctness + 100 MiB throughput
+# 2) LZ4 Raw Block round-trip + corrupt/bomb rejection + 100x528B & 100x64KiB throughput
+# 3) Reusable CSR Dijkstra (Int64Buf) parity vs graph_dijkstra + 1000-run benchmark
+# 4) Tiled Metal GPU + AMX cblas_sgemm + C11 tiled Float32Buf MatMul accuracy & benchmark
+# 5) Real POSIX kernel PTY Serial + async Modbus RTU slave + Linux hw platform errors
+# 6) Live MQTT v3.1.1 client/broker over loopback TCP (port 34801)
+# 7) Live Soft-RT 1 kHz periodic loop (200 ticks, p50/p95/p99/max jitter)
+# 8) Live C-ABI integration: ORT vtable, Tesseract 5, llama.cpp, open62541+OPC.TCP, zenoh-c (0 leaks)
+use "std/ai/accel"
+use "std/ai/llama"
+use "std/ai/onnx_rt"
+use "std/ai/tesseract"
+use "std/async"
+use "std/compress"
+use "std/data/buffer"
+use "std/data/structures"
+use "std/ffi"
+use "std/hw/linux_io"
+use "std/hw/modbus"
+use "std/hw/opcua"
+use "std/image"
+use "std/iot/mqtt_client"
+use "std/iot/protocol"
+use "std/net"
+use "std/robotics/realtime"
+use "std/robotics/zenoh"
+use "std/time"
+
+fn sort_numbers(xs: List[Number]) -> List[Number]:
+    let n: Number = list_count(xs)
+    var i: Number = 1
+    while i < n:
+        let key: Number = list_get(xs, i)
+        var j: Number = i - 1
+        while j >= 0 and list_get(xs, j) > key:
+            list_set(xs, j + 1, list_get(xs, j))
+            set j = j - 1
+        list_set(xs, j + 1, key)
+        set i = i + 1
+    return xs
+
+async fn pty_modbus_slave_task(mock_path: Text, master_fd: Number) -> Boolean:
+    let lib: FfiLib = result_unwrap(ffi_open(mock_path))
+    let f_read: FfiSym = result_unwrap(ffi_sym(lib, "fase4_fd_read"))
+    let f_write: FfiSym = result_unwrap(ffi_sym(lib, "fase4_fd_write"))
+    let rx_buf: Number = ffi_alloc(64)
+    let got: Number = ffi_call4(f_read, master_fd, rx_buf, 8, 3000)
+    if got != 8:
+        ffi_free(rx_buf)
+        let _c: Boolean = ffi_close(lib)
+        fail("pty modbus slave expected 8 bytes, got " + number_text(got))
+    let req: Bytes = ffi_read_bytes(rx_buf, 8)
+    ffi_free(rx_buf)
+    if not modbus_verify_frame(req) or bytes_get(req, 0) != 1 or bytes_get(req, 1) != 3:
+        let _c2: Boolean = ffi_close(lib)
+        fail("pty modbus slave invalid request frame")
+    # Build FC 0x03 response with registers [4201, 1337, 9001]
+    let resp: Bytes = result_unwrap(bytes_try_new_zeroed(11))
+    let _b0: Boolean = bytes_try_set(resp, 0, 1)
+    let _b1: Boolean = bytes_try_set(resp, 1, 3)
+    let _b2: Boolean = bytes_try_set(resp, 2, 6)
+    let _b3: Boolean = bytes_try_set(resp, 3, 4201 / 256)
+    let _b4: Boolean = bytes_try_set(resp, 4, 4201 % 256)
+    let _b5: Boolean = bytes_try_set(resp, 5, 1337 / 256)
+    let _b6: Boolean = bytes_try_set(resp, 6, 1337 % 256)
+    let _b7: Boolean = bytes_try_set(resp, 7, 9001 / 256)
+    let _b8: Boolean = bytes_try_set(resp, 8, 9001 % 256)
+    let crc: Number = modbus_crc16(resp, 9)
+    let _c0: Boolean = bytes_try_set(resp, 9, crc % 256)
+    let _c1: Boolean = bytes_try_set(resp, 10, (crc / 256) % 256)
+    let _wr: Number = ffi_call3(f_write, master_fd, ffi_bytes_addr(resp), 11)
+    let _cl: Boolean = ffi_close(lib)
+    return true
+
+async fn mqtt_mock_broker_task(listener: Number) -> Boolean:
+    let conn: Number = result_unwrap(tcp_accept(listener, 5000))
+    # 1. CONNECT -> CONNACK
+    let _c_pkt: Bytes = result_unwrap(mqtt_cli_read_raw_packet(conn, 5000))
+    if bytes_get(_c_pkt, 0) != 16: fail("mqtt broker expected CONNECT")
+    let _ca: Boolean = result_unwrap(mqtt_cli_write_all(conn, result_unwrap(iot_bytes_from_list([32, 2, 0, 0])), 5000))
+    # 2. SUBSCRIBE -> SUBACK
+    let s_pkt: Bytes = result_unwrap(mqtt_cli_read_raw_packet(conn, 5000))
+    if bytes_get(s_pkt, 0) != 130: fail("mqtt broker expected SUBSCRIBE")
+    let _sa: Boolean = result_unwrap(mqtt_cli_write_all(conn, result_unwrap(iot_bytes_from_list([144, 3, bytes_get(s_pkt, 2), bytes_get(s_pkt, 3), 1])), 5000))
+    # 3. PUBLISH QoS 0
+    let p0: Bytes = result_unwrap(mqtt_cli_read_raw_packet(conn, 5000))
+    let dp0: MqttPacket = result_unwrap(mqtt_decode_packet(p0))
+    if dp0.topic != "plant/temp" or bytes_to_text(dp0.payload) != "26.5": fail("mqtt broker QoS0 mismatch")
+    # 4. PUBLISH QoS 1 -> PUBACK
+    let p1: Bytes = result_unwrap(mqtt_cli_read_raw_packet(conn, 5000))
+    if bytes_get(p1, 0) != 50: fail("mqtt broker expected PUBLISH QoS1")
+    let tlen1: Number = bit_shl(bytes_get(p1, 2), 8) + bytes_get(p1, 3)
+    let pid_hi: Number = bytes_get(p1, 4 + tlen1)
+    let pid_lo: Number = bytes_get(p1, 5 + tlen1)
+    let _pa: Boolean = result_unwrap(mqtt_cli_write_all(conn, result_unwrap(iot_bytes_from_list([64, 2, pid_hi, pid_lo])), 5000))
+    # 5. Push a broker PUBLISH back to client
+    let push_b: Bytes = result_unwrap(mqtt_encode_publish("robot/cmd", bytes_from_text("GO"), false))
+    let _pw: Boolean = result_unwrap(mqtt_cli_write_all(conn, push_b, 5000))
+    # 6. PINGREQ -> PINGRESP
+    let pg: Bytes = result_unwrap(mqtt_cli_read_raw_packet(conn, 5000))
+    if bytes_get(pg, 0) != 192: fail("mqtt broker expected PINGREQ")
+    let _pr: Boolean = result_unwrap(mqtt_cli_write_all(conn, result_unwrap(iot_bytes_from_list([208, 0])), 5000))
+    # 7. UNSUBSCRIBE -> UNSUBACK
+    let u_pkt: Bytes = result_unwrap(mqtt_cli_read_raw_packet(conn, 5000))
+    if bytes_get(u_pkt, 0) != 162: fail("mqtt broker expected UNSUBSCRIBE")
+    let _ua: Boolean = result_unwrap(mqtt_cli_write_all(conn, result_unwrap(iot_bytes_from_list([176, 2, bytes_get(u_pkt, 2), bytes_get(u_pkt, 3)])), 5000))
+    # 8. DISCONNECT
+    let d_pkt: Bytes = result_unwrap(mqtt_cli_read_raw_packet(conn, 5000))
+    if bytes_get(d_pkt, 0) != 224: fail("mqtt broker expected DISCONNECT")
+    let _cl: Result[Boolean, Text] = tcp_close(conn)
+    return true
+
+fn max_abs_diff_f32(a: Float32Buf, b: Float32Buf) -> Float64:
+    var maxd: Float64 = 0.0
+    var i: Number = 0
+    while i < a.len:
+        var d: Float64 = f32buf_get(a, i) - f32buf_get(b, i)
+        if d < 0.0: set d = 0.0 - d
+        if d > maxd: set maxd = d
+        set i = i + 1
+    return maxd
+
+start:
+    let mock_lib_path: Text = arg(1)
+    say "accel_info=" + accel_info()
+
+    # 1. CRC-32 IEEE slicing-by-8
+    let tv: Bytes = bytes_from_text("123456789")
+    let got_crc: Number = checksum_crc32_bytes(tv)
+    if got_crc != 3421780262: fail("CRC32 IEEE vector mismatch: " + number_text(got_crc))
+    var seq_crc: Number = 0
+    var ci: Number = 0
+    while ci < bytes_length(tv):
+        set seq_crc = checksum_crc32_number(seq_crc, bytes_get(tv, ci))
+        set ci = ci + 1
+    if seq_crc != got_crc: fail("CRC32 parity mismatch")
+    let crc_block: Bytes = result_unwrap(bytes_try_new_zeroed(1048576))
+    var bi: Number = 0
+    while bi < 1048576:
+        let _s: Boolean = bytes_try_set(crc_block, bi, (bi * 131 + 7) % 256)
+        set bi = bi + 1
+    let t_crc0: Number = monotonic_ns()
+    var crc_acc: Number = 0
+    var cr: Number = 0
+    while cr < 100:
+        set crc_acc = bit_xor(crc_acc, checksum_crc32_bytes(crc_block))
+        set cr = cr + 1
+    let crc_ms: Float64 = float64_from_number(monotonic_ns() - t_crc0) / 1000000.0
+    let crc_mibs: Float64 = 100.0 / (crc_ms / 1000.0)
+    say "  [PASS] 1. CRC-32 IEEE slicing-by-8: 100 MiB in " + float64_text(crc_ms) + " ms (" + float64_text(crc_mibs) + " MiB/s, acc=" + number_text(crc_acc) + ")"
+
+    # 2. LZ4 Raw Block
+    let lz_cases: List[Bytes] = [
+        bytes_empty(),
+        bytes_from_text("A"),
+        bytes_from_text("hello world hello world hello world hello world!"),
+        bytes_slice(crc_block, 0, 528)
+    ]
+    var lzi: Number = 0
+    while lzi < list_count(lz_cases):
+        let src: Bytes = list_get(lz_cases, lzi)
+        let comp: Bytes = result_unwrap(lz4_compress(src))
+        let back: Bytes = result_unwrap(lz4_decompress(comp, bytes_length(src) + 64))
+        if not bytes_equal(src, back): fail("LZ4 round-trip mismatch on case " + number_text(lzi))
+        set lzi = lzi + 1
+    let json_64k_parts: List[Bytes] = List[Bytes]()
+    let jrow: Bytes = bytes_from_text("{\"id\":1024,\"status\":\"ok\",\"sensor\":\"imu-01\",\"temp\":26.5,\"note\":\"factory-line-A\"}\n")
+    var jr: Number = 0
+    while jr < 780:
+        list_push(json_64k_parts, jrow)
+        set jr = jr + 1
+    let json_64k: Bytes = result_unwrap(bytes_join(json_64k_parts))
+    let comp_64k: Bytes = result_unwrap(lz4_compress(json_64k))
+    let back_64k: Bytes = result_unwrap(lz4_decompress(comp_64k, bytes_length(json_64k) + 64))
+    if not bytes_equal(json_64k, back_64k): fail("LZ4 64 KiB JSON round-trip mismatch")
+    # Corrupt / bomb rejections
+    if result_is_ok(lz4_decompress(bytes_empty(), 64)): fail("LZ4 accepted empty block")
+    if result_is_ok(lz4_decompress(comp_64k, 16)): fail("LZ4 bypassed max_out_bytes")
+    if result_is_ok(lz4_decompress(result_unwrap(iot_bytes_from_list([16, 65, 0, 0])), 64)): fail("LZ4 accepted offset 0")
+    let sample_528: Bytes = bytes_slice(json_64k, 0, 528)
+    let t_lz1: Number = monotonic_ns()
+    var lzr: Number = 0
+    var lz_bytes_acc: Number = 0
+    while lzr < 100:
+        let c1: Bytes = result_unwrap(lz4_compress(sample_528))
+        let d1: Bytes = result_unwrap(lz4_decompress(c1, 1024))
+        set lz_bytes_acc = lz_bytes_acc + bytes_length(c1) + bytes_length(d1)
+        set lzr = lzr + 1
+    let lz_528_ms: Float64 = float64_from_number(monotonic_ns() - t_lz1) / 1000000.0
+    let lz_528_mibs: Float64 = (float64_from_number(100 * 528 * 2) / 1048576.0) / (lz_528_ms / 1000.0)
+    let t_lz2: Number = monotonic_ns()
+    set lzr = 0
+    var lz64_acc: Number = 0
+    while lzr < 100:
+        let c2: Bytes = result_unwrap(lz4_compress(json_64k))
+        let d2: Bytes = result_unwrap(lz4_decompress(c2, bytes_length(json_64k) + 64))
+        set lz64_acc = lz64_acc + bytes_length(c2) + bytes_length(d2)
+        set lzr = lzr + 1
+    let lz_64k_ms: Float64 = float64_from_number(monotonic_ns() - t_lz2) / 1000000.0
+    let lz_64k_mibs: Float64 = (float64_from_number(100 * bytes_length(json_64k) * 2) / 1048576.0) / (lz_64k_ms / 1000.0)
+    say "  [PASS] 2. LZ4 Raw Block: 100x528B=" + float64_text(lz_528_ms) + "ms (" + float64_text(lz_528_mibs) + " MiB/s), 100x64KiB=" + float64_text(lz_64k_ms) + "ms (" + float64_text(lz_64k_mibs) + " MiB/s, ratio=" + number_text(bytes_length(json_64k)) + "->" + number_text(bytes_length(comp_64k)) + ", chk=" + number_text(lz_bytes_acc + lz64_acc) + ")"
+
+    # 3. Reusable CSR Dijkstra (Int64Buf)
+    let g: Graph = result_unwrap(graph_new(200))
+    var u: Number = 0
+    while u < 199:
+        let _e1: Number = result_unwrap(graph_add_edge(g, u, u + 1, (u * 7) % 19 + 1))
+        if u + 3 < 200:
+            let _e2: Number = result_unwrap(graph_add_edge(g, u, u + 3, (u * 11) % 23 + 2))
+        set u = u + 1
+    let ref_d: List[Number] = result_unwrap(graph_dijkstra(g, 0))
+    let csr: CsrGraph = result_unwrap(csr_graph_from(g))
+    let csr_d_list: List[Number] = result_unwrap(csr_dijkstra_list(csr, 0))
+    var vi: Number = 0
+    while vi < 200:
+        if list_get(ref_d, vi) != list_get(csr_d_list, vi):
+            fail("CSR Dijkstra parity mismatch at node " + number_text(vi))
+        set vi = vi + 1
+    let t_dj0: Number = monotonic_ns()
+    var dj_acc: Number = 0
+    var djr: Number = 0
+    while djr < 1000:
+        let db: Bytes = result_unwrap(csr_dijkstra(csr, 0))
+        set dj_acc = dj_acc + csr_dist_get(db, 199)
+        set djr = djr + 1
+    let dj_us: Float64 = (float64_from_number(monotonic_ns() - t_dj0) / 1000.0) / 1000.0
+    say "  [PASS] 3. Reusable CSR Dijkstra (200 nodes): " + float64_text(dj_us) + " us/run (parity exact, acc=" + number_text(dj_acc) + ")"
+
+    # 4. Tiled Metal GPU + AMX cblas_sgemm + C11 tiled Float32Buf MatMul
+    let ma: Float32Buf = result_unwrap(f32buf_zeros(131 * 73))
+    let mb: Float32Buf = result_unwrap(f32buf_zeros(73 * 97))
+    var mi: Number = 0
+    while mi < ma.len:
+        f32buf_set(ma, mi, float64_from_number((mi * 17) % 13 - 6) * 0.1)
+        set mi = mi + 1
+    set mi = 0
+    while mi < mb.len:
+        f32buf_set(mb, mi, float64_from_number((mi * 29) % 11 - 5) * 0.1)
+        set mi = mi + 1
+    let r_cpu: AccelMatmulF32Result = result_unwrap(accel_matmul_f32_buf(ma, mb, 131, 73, 97, 1))
+    let r_amx: AccelMatmulF32Result = result_unwrap(accel_matmul_f32_buf(ma, mb, 131, 73, 97, 3))
+    let r_mtl: AccelMatmulF32Result = result_unwrap(accel_matmul_f32_buf(ma, mb, 131, 73, 97, 2))
+    let e_amx: Float64 = max_abs_diff_f32(r_cpu.data, r_amx.data)
+    let e_mtl: Float64 = max_abs_diff_f32(r_cpu.data, r_mtl.data)
+    if e_amx > 0.001 or e_mtl > 0.001:
+        fail("MatMul F32 parity failed: e_amx=" + float64_text(e_amx) + " e_mtl=" + float64_text(e_mtl))
+    # Benchmark 512x512 and 1024x1024
+    let a512: Float32Buf = result_unwrap(f32buf_zeros(512 * 512))
+    let b512: Float32Buf = result_unwrap(f32buf_zeros(512 * 512))
+    let a1024: Float32Buf = result_unwrap(f32buf_zeros(1024 * 1024))
+    let b1024: Float32Buf = result_unwrap(f32buf_zeros(1024 * 1024))
+    var k5: Number = 0
+    while k5 < a512.len:
+        f32buf_set(a512, k5, 0.5)
+        f32buf_set(b512, k5, 0.25)
+        set k5 = k5 + 1
+    var k10: Number = 0
+    while k10 < a1024.len:
+        f32buf_set(a1024, k10, 0.5)
+        f32buf_set(b1024, k10, 0.25)
+        set k10 = k10 + 1
+    # Warmup
+    let _w1: AccelMatmulF32Result = result_unwrap(accel_matmul_f32_buf(a512, b512, 512, 512, 512, 2))
+    let _w2: AccelMatmulF32Result = result_unwrap(accel_matmul_f32_buf(a512, b512, 512, 512, 512, 3))
+    let t5a0: Number = monotonic_ns()
+    let m5a: AccelMatmulF32Result = result_unwrap(accel_matmul_f32_buf(a512, b512, 512, 512, 512, 3))
+    let t5a: Float64 = float64_from_number(monotonic_ns() - t5a0) / 1000000.0
+    let t5m0: Number = monotonic_ns()
+    let m5m: AccelMatmulF32Result = result_unwrap(accel_matmul_f32_buf(a512, b512, 512, 512, 512, 2))
+    let t5m: Float64 = float64_from_number(monotonic_ns() - t5m0) / 1000000.0
+    let t10a0: Number = monotonic_ns()
+    let m10a: AccelMatmulF32Result = result_unwrap(accel_matmul_f32_buf(a1024, b1024, 1024, 1024, 1024, 3))
+    let t10a: Float64 = float64_from_number(monotonic_ns() - t10a0) / 1000000.0
+    let t10m0: Number = monotonic_ns()
+    let m10m: AccelMatmulF32Result = result_unwrap(accel_matmul_f32_buf(a1024, b1024, 1024, 1024, 1024, 2))
+    let t10m: Float64 = float64_from_number(monotonic_ns() - t10m0) / 1000000.0
+    let gflops_512: Float64 = 2.0 * 512.0 * 512.0 * 512.0 / 1000000000.0
+    let gflops_1024: Float64 = 2.0 * 1024.0 * 1024.0 * 1024.0 / 1000000000.0
+    say "  [PASS] 4. MatMul F32 131x73x97 err(amx=" + float64_text(e_amx) + ", mtl=" + float64_text(e_mtl) + ") | 512 " + m5a.backend_name + "=" + float64_text(t5a) + "ms (" + float64_text(gflops_512 / (t5a / 1000.0)) + " GF/s), " + m5m.backend_name + "=" + float64_text(t5m) + "ms (" + float64_text(gflops_512 / (t5m / 1000.0)) + " GF/s) | 1024 " + m10a.backend_name + "=" + float64_text(t10a) + "ms (" + float64_text(gflops_1024 / (t10a / 1000.0)) + " GF/s), " + m10m.backend_name + "=" + float64_text(t10m) + "ms (" + float64_text(gflops_1024 / (t10m / 1000.0)) + " GF/s)"
+
+    # 5. Real POSIX PTY Serial + Modbus RTU + Linux platform error guards
+    let mock_lib: FfiLib = result_unwrap(ffi_open(mock_lib_path))
+    let f_pty: FfiSym = result_unwrap(ffi_sym(mock_lib, "fase4_openpty_pair"))
+    let f_close_fd: FfiSym = result_unwrap(ffi_sym(mock_lib, "fase4_fd_close"))
+    let f_leaks: FfiSym = result_unwrap(ffi_sym(mock_lib, "fase4_mock_live_allocs"))
+    let mfd_slot: Number = ffi_alloc(8)
+    let path_buf: Number = ffi_alloc(256)
+    let pty_rc: Number = ffi_call3(f_pty, mfd_slot, path_buf, 256)
+    if pty_rc != 0: fail("openpty failed")
+    let master_fd: Number = ffi_read_i64(mfd_slot, 0)
+    let slave_path: Text = ffi_read_cstr(path_buf, 256)
+    ffi_free(mfd_slot)
+    ffi_free(path_buf)
+    let ser: HwHandle = result_unwrap(hw_serial_open(slave_path, 115200, 0, false))
+    let slave_task: Task[Boolean] = spawn pty_modbus_slave_task(mock_lib_path, master_fd)
+    let regs: List[Number] = result_unwrap(hw_modbus_rtu_read_holding(ser, 1, 0, 3, 3000))
+    let _sok: Boolean = await slave_task
+    let _hs: Boolean = hw_close(ser)
+    let _cm: Number = ffi_call1(f_close_fd, master_fd)
+    if list_count(regs) != 3 or list_get(regs, 0) != 4201 or list_get(regs, 1) != 1337 or list_get(regs, 2) != 9001:
+        fail("PTY Modbus RTU register mismatch")
+    if result_is_ok(hw_socketcan_open("can0")): fail("SocketCAN unexpectedly succeeded on macOS")
+    if result_is_ok(hw_i2c_open(1, 68)): fail("I2C unexpectedly succeeded on macOS")
+    if result_is_ok(hw_spi_open(0, 0, 0, 1000000)): fail("SPI unexpectedly succeeded on macOS")
+    if result_is_ok(hw_gpio_open(0, 17, true)): fail("GPIO unexpectedly succeeded on macOS")
+    say "  [PASS] 5. Live POSIX PTY Serial + Modbus RTU [4201,1337,9001] & Linux hw platform guards"
+
+    # 6. Live MQTT v3.1.1 over loopback TCP
+    let l_mq: Number = result_unwrap(tcp_listen("127.0.0.1", 34801, 8))
+    let mq_srv: Task[Boolean] = spawn mqtt_mock_broker_task(l_mq)
+    let mc: MqttClient = result_unwrap(mqtt_connect("127.0.0.1", 34801, "yaza-edge-01", 30, "", "", "", 5000))
+    let sub_qos: Number = result_unwrap(mqtt_subscribe(mc, "robot/cmd", 1, 1))
+    if sub_qos != 1: fail("mqtt suback qos mismatch")
+    let _mp0: Boolean = result_unwrap(mqtt_publish_qos0(mc, "plant/temp", bytes_from_text("26.5"), false))
+    let _mp1: Boolean = result_unwrap(mqtt_publish_qos1(mc, "plant/status", bytes_from_text("RUN"), false, 2))
+    let incoming: MqttPacket = result_unwrap(mqtt_recv(mc))
+    if incoming.topic != "robot/cmd" or bytes_to_text(incoming.payload) != "GO": fail("mqtt recv push mismatch")
+    let _mpg: Boolean = result_unwrap(mqtt_ping(mc))
+    let _mu: Boolean = result_unwrap(mqtt_unsubscribe(mc, "robot/cmd", 3))
+    let _md: Boolean = result_unwrap(mqtt_disconnect(mc))
+    let _mq_ok: Boolean = await mq_srv
+    let _lmqc: Result[Boolean, Text] = tcp_close(l_mq)
+    say "  [PASS] 6. Live MQTT v3.1.1 TCP client (CONNECT/SUB/PUB0/PUB1/RECV/PING/UNSUB/DISC)"
+
+    # 7. Soft-RT 1 kHz periodic loop (200 ticks)
+    let rt_info: Text = result_unwrap(rt_configure(50, false, -1))
+    var timer: RtLoopTimer = rt_periodic_begin(1000000)
+    let jitters: List[Number] = List[Number]()
+    var ti: Number = 0
+    while ti < 200:
+        let st: RtTickStats = rt_periodic_wait_next(timer)
+        set timer = st.timer
+        list_push(jitters, st.jitter_ns / 1000)
+        set ti = ti + 1
+    let sj: List[Number] = sort_numbers(jitters)
+    say "  [PASS] 7. Soft-RT 1 kHz loop (" + rt_info + "): 200 ticks jitter p50=" + number_text(list_get(sj, 100)) + "us p95=" + number_text(list_get(sj, 190)) + "us p99=" + number_text(list_get(sj, 198)) + "us max=" + number_text(list_get(sj, 199)) + "us overruns=" + number_text(timer.overruns)
+
+    # 8. Live C-ABI Integration (ORT vtable, Tesseract 5, llama.cpp, open62541+OPC.TCP, zenoh-c)
+    # 8a. ONNX Runtime vtable
+    let ort: OrtRuntime = result_unwrap(ort_open_vtable(mock_lib_path, 17, ort_default_slots()))
+    if ort_version(ort) != "1.20.0-mock": fail("ort version mismatch")
+    let o_env: Number = result_unwrap(ort_create_env(ort, 2, "yaza"))
+    let o_opts: Number = result_unwrap(ort_create_session_options(ort))
+    let _oth: Boolean = result_unwrap(ort_set_intra_op_threads(ort, o_opts, 2))
+    let o_sess: Number = result_unwrap(ort_create_session(ort, o_env, "dummy.onnx", o_opts))
+    let o_mi: Number = result_unwrap(ort_create_cpu_memory_info(ort))
+    let o_in: Float32Buf = result_unwrap(f32buf_zeros(4))
+    f32buf_set(o_in, 0, 1.0)
+    f32buf_set(o_in, 1, 2.5)
+    f32buf_set(o_in, 2, -3.0)
+    f32buf_set(o_in, 3, 10.0)
+    let o_out: Float32Buf = result_unwrap(ort_run_f32_1in_1out(ort, o_sess, o_mi, "x", o_in, [1, 4], "y", 4))
+    if f32buf_get(o_out, 0) != 3.0 or f32buf_get(o_out, 1) != 6.0 or f32buf_get(o_out, 2) != -5.0 or f32buf_get(o_out, 3) != 21.0:
+        fail("ort inference output mismatch")
+    ort_release_memory_info(ort, o_mi)
+    ort_release_session(ort, o_sess)
+    ort_release_session_options(ort, o_opts)
+    ort_release_env(ort, o_env)
+    let _ocl: Boolean = ort_close(ort)
+
+    # 8b. Tesseract 5 + ImageBuffer
+    let tl: TessLib = result_unwrap(tess_open(mock_lib_path))
+    if tess_version(tl) != "5.5.0-mock": fail("tess version mismatch")
+    let tapi: TessApi = result_unwrap(tess_create_and_init(tl, "", "eng"))
+    tess_set_psm(tapi, 6)
+    let img: ImageBuffer = result_unwrap(image_new(32, 16, 1))
+    let ocr_out: TessOcrOutput = result_unwrap(tess_ocr_image(tapi, img))
+    if ocr_out.text != "INV-2026-0042" or ocr_out.mean_confidence != 94: fail("tess ocr mismatch")
+    tess_destroy(tapi)
+    let _tcl: Boolean = tess_close(tl)
+
+    # 8c. llama.cpp
+    let ll: LlamaLib = result_unwrap(llama_open(mock_lib_path))
+    llama_backend_init(ll)
+    if llama_max_devices(ll) != 1 or not llama_supports_mmap(ll) or not llama_supports_gpu_offload(ll):
+        fail("llama capability check mismatch")
+    let lm: LlamaModel = result_unwrap(llama_load_model(ll, "tiny.gguf", 4))
+    let lc: LlamaContext = result_unwrap(llama_new_context(lm, 2048, 4))
+    let lsum: Number = result_unwrap(llama_eval_tokens(lc, [10, 20, 30, 40]))
+    if lsum != 100: fail("llama eval_tokens mismatch")
+    llama_free_context(lc)
+    llama_free_model(lm)
+    llama_backend_free(ll)
+    let _lcl: Boolean = llama_close(ll)
+
+    # 8d. open62541 OPC UA + OPC.TCP HEL/ACK
+    let hel: Bytes = result_unwrap(opctcp_encode_hello("opc.tcp://127.0.0.1:4840", 65536))
+    if bytes_length(hel) != 56: fail("opctcp HEL length mismatch")
+    let fake_ack: Bytes = result_unwrap(bytes_try_new_zeroed(28))
+    let _a0: Boolean = bytes_try_set(fake_ack, 0, 65)
+    let _a1: Boolean = bytes_try_set(fake_ack, 1, 67)
+    let _a2: Boolean = bytes_try_set(fake_ack, 2, 75)
+    let _a3: Boolean = bytes_try_set(fake_ack, 3, 70)
+    let _a14: Boolean = bytes_try_set(fake_ack, 14, 1)
+    let parsed_ack: OpcTcpAck = result_unwrap(opctcp_parse_ack(fake_ack))
+    if parsed_ack.recv_buf_size != 65536: fail("opctcp ACK parse mismatch")
+    let ol: OpcUaLib = result_unwrap(opcua_open(mock_lib_path))
+    let uc: OpcUaClient = result_unwrap(opcua_connect(ol, "opc.tcp://127.0.0.1:4840"))
+    let r0: Float64 = result_unwrap(opcua_read_f64(uc, 2, "Temperature"))
+    if r0 != 23.5: fail("opcua initial read mismatch")
+    let _uw: Boolean = result_unwrap(opcua_write_f64(uc, 2, "Setpoint", 77.25))
+    let r1: Float64 = result_unwrap(opcua_read_f64(uc, 2, "Setpoint"))
+    if r1 != 77.25: fail("opcua read-after-write mismatch")
+    opcua_disconnect(uc)
+    let _ucl: Boolean = opcua_close(ol)
+
+    # 8e. zenoh-c
+    let zl: ZenohLib = result_unwrap(zenoh_load(mock_lib_path))
+    let zs: ZenohSession = result_unwrap(zenoh_open(zl, "tcp/127.0.0.1:7447"))
+    let _zp: Boolean = result_unwrap(zenoh_put(zs, "robot/amr1/pose", bytes_from_text("x=1.5,y=2.0")))
+    let zgot: Bytes = result_unwrap(zenoh_get_first(zs, "robot/amr1/pose", 128))
+    if bytes_to_text(zgot) != "x=1.5,y=2.0": fail("zenoh round-trip mismatch")
+    zenoh_close_session(zs)
+    let _zcl: Boolean = zenoh_unload(zl)
+
+    let leaks: Number = ffi_call0(f_leaks)
+    let _mcl: Boolean = ffi_close(mock_lib)
+    if leaks != 0: fail("C-ABI mock leak count non-zero: " + number_text(leaks))
+    say "  [PASS] 8. C-ABI integration (ORT vtable, Tesseract, llama.cpp, open62541+OPC.TCP, zenoh-c) live_allocs=0"
+
+    say "FASE4_SUITE_SMOKE: PASS (8/8)"

@@ -1,0 +1,489 @@
+# YAZA Standard Library — GGUF v2/v3 Binary Model Loader, Dequantizer & Serializer (Zero External Dependencies).
+# Supports F32, F16, Q8_0, and Q4_0 tensor extraction/dequantization and GGUF v3 F32 model serialization.
+
+use "std/math"
+use "std/ai/tensor"
+
+shape GgufKv:
+    key: Text
+    val_type: Number
+    text_val: Text
+    num_val: Number
+    float_val: Float64
+
+shape GgufTensorInfo:
+    name: Text
+    dims: List[Number]
+    ggml_type: Number
+    offset: Number
+
+shape GgufModel:
+    version: Number
+    alignment: Number
+    data_offset: Number
+    kvs: List[GgufKv]
+    tensors: List[GgufTensorInfo]
+
+shape GgufReadNum:
+    value: Number
+    next_pos: Number
+
+shape GgufReadText:
+    value: Text
+    next_pos: Number
+
+# Portable unsigned IEEE-754 little-endian codecs
+fn gguf_read_u16_le(buf: Bytes, off: Number) -> Number:
+    return bytes_get(buf, off) + bytes_get(buf, off + 1) * 256
+
+fn gguf_read_u32_le(buf: Bytes, off: Number) -> Number:
+    return bytes_get(buf, off) + bytes_get(buf, off + 1) * 256 + bytes_get(buf, off + 2) * 65536 + bytes_get(buf, off + 3) * 16777216
+
+fn gguf_read_u64_le(buf: Bytes, off: Number) -> Result[Number, Text]:
+    if off < 0 or off + 8 > bytes_length(buf):
+        return err("GGUF unexpected EOF reading u64")
+    let lo: Number = gguf_read_u32_le(buf, off)
+    let hi: Number = gguf_read_u32_le(buf, off + 4)
+    if hi > 134217727: # keep strictly positive within signed int64 range
+        return err("GGUF u64 exceeds safe Number bound")
+    return ok(lo + hi * 4294967296)
+
+fn gguf_write_u32_le(buf: Bytes, off: Number, v: Number) -> Boolean:
+    var u: Number = v
+    if u < 0: set u = 0
+    let b0: Boolean = bytes_try_set(buf, off, u % 256)
+    let b1: Boolean = bytes_try_set(buf, off + 1, (u / 256) % 256)
+    let b2: Boolean = bytes_try_set(buf, off + 2, (u / 65536) % 256)
+    let b3: Boolean = bytes_try_set(buf, off + 3, (u / 16777216) % 256)
+    return b0 and b1 and b2 and b3
+
+fn gguf_write_u64_le(buf: Bytes, off: Number, v: Number) -> Boolean:
+    var u: Number = v
+    if u < 0: set u = 0
+    let lo: Number = u % 4294967296
+    let hi: Number = u / 4294967296
+    return gguf_write_u32_le(buf, off, lo) and gguf_write_u32_le(buf, off + 4, hi)
+
+fn gguf_decode_f32_le(buf: Bytes, off: Number) -> Float64:
+    let b0: Number = bytes_get(buf, off)
+    let b1: Number = bytes_get(buf, off + 1)
+    let b2: Number = bytes_get(buf, off + 2)
+    let b3: Number = bytes_get(buf, off + 3)
+    var neg: Boolean = false
+    var top: Number = b3
+    if top >= 128:
+        set neg = true
+        set top = top - 128
+    let exp: Number = top * 2 + (b2 / 128)
+    let mant: Number = (b2 % 128) * 65536 + b1 * 256 + b0
+    var mag: Float64 = 0.0
+    if exp == 0:
+        if mant == 0:
+            return 0.0
+        set mag = math_ldexp_float64(float64_from_number(mant), -149)
+    elif exp == 255:
+        if mant != 0:
+            return math_nan_float64()
+        set mag = math_positive_infinity_float64()
+    else:
+        set mag = math_ldexp_float64(float64_from_number(8388608 + mant), exp - 150)
+    if neg:
+        return 0.0 - mag
+    return mag
+
+fn gguf_encode_f32_le(buf: Bytes, off: Number, val: Float64) -> Boolean:
+    if math_is_nan_float64(val):
+        return gguf_write_u32_le(buf, off, 2143289344) # quiet NaN 0x7FC00000
+    var sign_byte: Number = 0
+    var ax: Float64 = val
+    if val < 0.0:
+        set sign_byte = 128
+        set ax = 0.0 - val
+    if ax == 0.0:
+        return gguf_write_u32_le(buf, off, 0)
+    if math_is_infinite_float64(ax):
+        let _b0: Boolean = bytes_try_set(buf, off, 0)
+        let _b1: Boolean = bytes_try_set(buf, off + 1, 0)
+        let _b2: Boolean = bytes_try_set(buf, off + 2, 128)
+        let _b3: Boolean = bytes_try_set(buf, off + 3, sign_byte + 127)
+        return _b0 and _b1 and _b2 and _b3
+    let bits: Number = float64_bits(ax)
+    let two52: Number = 4503599627370496
+    let exp64: Number = bits / two52
+    let mant64: Number = bits % two52
+    let exp32: Number = (exp64 - 1023) + 127
+    if exp32 <= 0:
+        return gguf_write_u32_le(buf, off, 0)
+    if exp32 >= 255:
+        let _b0: Boolean = bytes_try_set(buf, off, 0)
+        let _b1: Boolean = bytes_try_set(buf, off + 1, 0)
+        let _b2: Boolean = bytes_try_set(buf, off + 2, 128)
+        let _b3: Boolean = bytes_try_set(buf, off + 3, sign_byte + 127)
+        return _b0 and _b1 and _b2 and _b3
+    let mant32: Number = mant64 / 536870912 # 2^29
+    let b0: Number = mant32 % 256
+    let b1: Number = (mant32 / 256) % 256
+    let b2: Number = (mant32 / 65536) % 128 + (exp32 % 2) * 128
+    let b3: Number = sign_byte + (exp32 / 2)
+    let _w0: Boolean = bytes_try_set(buf, off, b0)
+    let _w1: Boolean = bytes_try_set(buf, off + 1, b1)
+    let _w2: Boolean = bytes_try_set(buf, off + 2, b2)
+    let _w3: Boolean = bytes_try_set(buf, off + 3, b3)
+    return _w0 and _w1 and _w2 and _w3
+
+fn gguf_decode_f16_le(buf: Bytes, off: Number) -> Float64:
+    let b0: Number = bytes_get(buf, off)
+    let b1: Number = bytes_get(buf, off + 1)
+    var neg: Boolean = false
+    var top: Number = b1
+    if top >= 128:
+        set neg = true
+        set top = top - 128
+    let exp: Number = top / 4
+    let mant: Number = (top % 4) * 256 + b0
+    var mag: Float64 = 0.0
+    if exp == 0:
+        if mant == 0:
+            return 0.0
+        set mag = math_ldexp_float64(float64_from_number(mant), -24)
+    elif exp == 31:
+        if mant != 0:
+            return math_nan_float64()
+        set mag = math_positive_infinity_float64()
+    else:
+        set mag = math_ldexp_float64(float64_from_number(1024 + mant), exp - 25)
+    if neg:
+        return 0.0 - mag
+    return mag
+
+fn gguf_encode_f16_le(buf: Bytes, off: Number, val: Float64) -> Boolean:
+    if math_is_nan_float64(val):
+        return bytes_try_set(buf, off, 0) and bytes_try_set(buf, off + 1, 126)
+    var sign_bit: Number = 0
+    var ax: Float64 = val
+    if val < 0.0:
+        set sign_bit = 128
+        set ax = 0.0 - val
+    if ax == 0.0:
+        return bytes_try_set(buf, off, 0) and bytes_try_set(buf, off + 1, sign_bit)
+    let bits: Number = float64_bits(ax)
+    let two52: Number = 4503599627370496
+    let exp64: Number = bits / two52
+    let mant64: Number = bits % two52
+    let exp16: Number = (exp64 - 1023) + 15
+    if exp16 <= 0:
+        return bytes_try_set(buf, off, 0) and bytes_try_set(buf, off + 1, sign_bit)
+    if exp16 >= 31:
+        return bytes_try_set(buf, off, 0) and bytes_try_set(buf, off + 1, sign_bit + 124)
+    let mant16: Number = mant64 / 4398046511104 # 2^42
+    let b0: Number = mant16 % 256
+    let b1: Number = sign_bit + exp16 * 4 + (mant16 / 256) % 4
+    return bytes_try_set(buf, off, b0) and bytes_try_set(buf, off + 1, b1)
+
+fn gguf_read_string(raw: Bytes, pos: Number) -> Result[GgufReadText, Text]:
+    let n_res: Number = gguf_read_u64_le(raw, pos)?
+    let next_start: Number = pos + 8
+    if n_res > 16777216 or n_res > bytes_length(raw) - next_start:
+        return err("GGUF string length out of bounds")
+    let txt_r: Result[Text, Text] = bytes_try_to_text(bytes_slice(raw, next_start, n_res))
+    if not result_is_ok(txt_r):
+        return err("GGUF string is not valid UTF-8")
+    return ok(GgufReadText(result_unwrap(txt_r), next_start + n_res))
+
+fn gguf_scalar_byte_size(vtype: Number) -> Number:
+    if vtype == 0 or vtype == 1 or vtype == 7: return 1
+    if vtype == 2 or vtype == 3: return 2
+    if vtype == 4 or vtype == 5 or vtype == 6: return 4
+    if vtype == 10 or vtype == 11 or vtype == 12: return 8
+    return -1
+
+fn gguf_skip_value(raw: Bytes, pos: Number, vtype: Number, depth: Number) -> Result[Number, Text]:
+    if depth > 4:
+        return err("GGUF nested array depth limit exceeded")
+    let total: Number = bytes_length(raw)
+    if vtype == 8: # STRING
+        let s: GgufReadText = gguf_read_string(raw, pos)?
+        return ok(s.next_pos)
+    if vtype == 9: # ARRAY
+        if pos + 12 > total:
+            return err("GGUF array header truncated")
+        let elem_type: Number = gguf_read_u32_le(raw, pos)
+        let elem_count: Number = gguf_read_u64_le(raw, pos + 4)?
+        if elem_count > 1048576:
+            return err("GGUF array count exceeds limit")
+        var cur: Number = pos + 12
+        let scalar_sz: Number = gguf_scalar_byte_size(elem_type)
+        if scalar_sz > 0:
+            if elem_count > (total - cur) / scalar_sz:
+                return err("GGUF array payload truncated")
+            return ok(cur + elem_count * scalar_sz)
+        var i: Number = 0
+        while i < elem_count:
+            set cur = gguf_skip_value(raw, cur, elem_type, depth + 1)?
+            set i = i + 1
+        return ok(cur)
+    let sz: Number = gguf_scalar_byte_size(vtype)
+    if sz <= 0 or sz > total - pos:
+        return err("GGUF unsupported or truncated metadata value")
+    return ok(pos + sz)
+
+fn gguf_parse(raw: Bytes) -> Result[GgufModel, Text]:
+    let total: Number = bytes_length(raw)
+    if total < 24:
+        return err("GGUF buffer too short")
+    # Magic "GGUF" = 71, 71, 85, 70
+    if bytes_get(raw, 0) != 71 or bytes_get(raw, 1) != 71 or bytes_get(raw, 2) != 85 or bytes_get(raw, 3) != 70:
+        return err("invalid GGUF magic header")
+    let version: Number = gguf_read_u32_le(raw, 4)
+    if version != 2 and version != 3:
+        return err("unsupported GGUF version (expected 2 or 3)")
+    let tensor_count: Number = gguf_read_u64_le(raw, 8)?
+    let kv_count: Number = gguf_read_u64_le(raw, 16)?
+    if tensor_count > 65536 or kv_count > 65536:
+        return err("GGUF header counts exceed safety bounds")
+
+    var pos: Number = 24
+    var alignment: Number = 32
+    let kvs: List[GgufKv] = List[GgufKv]()
+    var ki: Number = 0
+    while ki < kv_count:
+        let k_rt: GgufReadText = gguf_read_string(raw, pos)?
+        set pos = k_rt.next_pos
+        if pos + 4 > total:
+            return err("GGUF metadata value type truncated")
+        let vtype: Number = gguf_read_u32_le(raw, pos)
+        set pos = pos + 4
+        if vtype == 8: # STRING
+            let v_rt: GgufReadText = gguf_read_string(raw, pos)?
+            set pos = v_rt.next_pos
+            list_push(kvs, GgufKv(k_rt.value, vtype, v_rt.value, 0, 0.0))
+        elif vtype == 4: # UINT32
+            if pos + 4 > total: return err("GGUF u32 truncated")
+            let uv: Number = gguf_read_u32_le(raw, pos)
+            set pos = pos + 4
+            if k_rt.value == "general.alignment" and uv > 0 and uv <= 4096:
+                set alignment = uv
+            list_push(kvs, GgufKv(k_rt.value, vtype, "", uv, 0.0))
+        elif vtype == 6: # FLOAT32
+            if pos + 4 > total: return err("GGUF f32 truncated")
+            let fv: Float64 = gguf_decode_f32_le(raw, pos)
+            set pos = pos + 4
+            list_push(kvs, GgufKv(k_rt.value, vtype, "", 0, fv))
+        elif vtype == 7: # BOOL
+            if pos + 1 > total: return err("GGUF bool truncated")
+            let bv: Number = bytes_get(raw, pos)
+            set pos = pos + 1
+            list_push(kvs, GgufKv(k_rt.value, vtype, "", bv, 0.0))
+        else:
+            set pos = gguf_skip_value(raw, pos, vtype, 0)?
+            list_push(kvs, GgufKv(k_rt.value, vtype, "", 0, 0.0))
+        set ki = ki + 1
+
+    let tensors: List[GgufTensorInfo] = List[GgufTensorInfo]()
+    var ti: Number = 0
+    while ti < tensor_count:
+        let name_rt: GgufReadText = gguf_read_string(raw, pos)?
+        set pos = name_rt.next_pos
+        if pos + 4 > total:
+            return err("GGUF tensor n_dims truncated")
+        let n_dims: Number = gguf_read_u32_le(raw, pos)
+        set pos = pos + 4
+        if n_dims == 0 or n_dims > 4:
+            return err("GGUF tensor n_dims out of range (1..4)")
+        let dims: List[Number] = List[Number]()
+        var di: Number = 0
+        while di < n_dims:
+            let d: Number = gguf_read_u64_le(raw, pos)?
+            if d <= 0: return err("GGUF tensor dim must be positive")
+            list_push(dims, d)
+            set pos = pos + 8
+            set di = di + 1
+        if pos + 12 > total:
+            return err("GGUF tensor descriptor truncated")
+        let gtype: Number = gguf_read_u32_le(raw, pos)
+        let t_off: Number = gguf_read_u64_le(raw, pos + 4)?
+        set pos = pos + 12
+        list_push(tensors, GgufTensorInfo(name_rt.value, dims, gtype, t_off))
+        set ti = ti + 1
+
+    let rem: Number = pos % alignment
+    var data_offset: Number = pos
+    if rem != 0:
+        set data_offset = pos + (alignment - rem)
+    return ok(GgufModel(version, alignment, data_offset, kvs, tensors))
+
+fn gguf_load_tensor(model: GgufModel, raw: Bytes, name: Text) -> Result[Tensor, Text]:
+    let t_count: Number = list_count(model.tensors)
+    var idx: Number = -1
+    var i: Number = 0
+    while i < t_count:
+        if list_get(model.tensors, i).name == name:
+            set idx = i
+            break
+        set i = i + 1
+    if idx < 0:
+        return err("GGUF tensor not found: " + name)
+    let info: GgufTensorInfo = list_get(model.tensors, idx)
+    let numel: Number = tensor_numel_dims(info.dims)?
+    let raw_len: Number = bytes_length(raw)
+    if model.data_offset < 0 or model.data_offset > raw_len:
+        return err("GGUF data_offset out of bounds")
+    if info.offset < 0 or info.offset > raw_len - model.data_offset:
+        return err("GGUF tensor offset out of bounds")
+    let abs_off: Number = model.data_offset + info.offset
+    let out: List[Float64] = List[Float64]()
+    let _ro: Boolean = list_try_reserve(out, numel)
+
+    if info.ggml_type == 0: # F32
+        if numel > (raw_len - abs_off) / 4:
+            return err("GGUF F32 tensor data truncated")
+        set i = 0
+        while i < numel:
+            list_push(out, gguf_decode_f32_le(raw, abs_off + i * 4))
+            set i = i + 1
+        return tensor_from_list(info.dims, out)
+    if info.ggml_type == 1: # F16
+        if numel > (raw_len - abs_off) / 2:
+            return err("GGUF F16 tensor data truncated")
+        set i = 0
+        while i < numel:
+            list_push(out, gguf_decode_f16_le(raw, abs_off + i * 2))
+            set i = i + 1
+        return tensor_from_list(info.dims, out)
+    if info.ggml_type == 8: # Q8_0 (blocks of 32: 2B f16 scale + 32B int8)
+        if (numel % 32) != 0:
+            return err("GGUF Q8_0 tensor numel must be divisible by 32")
+        let blocks: Number = numel / 32
+        if blocks > (raw_len - abs_off) / 34:
+            return err("GGUF Q8_0 tensor data truncated")
+        var b: Number = 0
+        while b < blocks:
+            let boff: Number = abs_off + b * 34
+            let scale: Float64 = gguf_decode_f16_le(raw, boff)
+            var j: Number = 0
+            while j < 32:
+                var q: Number = bytes_get(raw, boff + 2 + j)
+                if q >= 128: set q = q - 256
+                list_push(out, float64_from_number(q) * scale)
+                set j = j + 1
+            set b = b + 1
+        return tensor_from_list(info.dims, out)
+    if info.ggml_type == 2: # Q4_0 (blocks of 32: 2B f16 scale + 16B packed nibbles)
+        if (numel % 32) != 0:
+            return err("GGUF Q4_0 tensor numel must be divisible by 32")
+        let blocks: Number = numel / 32
+        if blocks > (raw_len - abs_off) / 18:
+            return err("GGUF Q4_0 tensor data truncated")
+        var b: Number = 0
+        while b < blocks:
+            let boff: Number = abs_off + b * 18
+            let scale: Float64 = gguf_decode_f16_le(raw, boff)
+            var j: Number = 0
+            while j < 16:
+                let pb: Number = bytes_get(raw, boff + 2 + j)
+                list_push(out, float64_from_number((pb % 16) - 8) * scale)
+                set j = j + 1
+            set j = 0
+            while j < 16:
+                let pb: Number = bytes_get(raw, boff + 2 + j)
+                list_push(out, float64_from_number((pb / 16) - 8) * scale)
+                set j = j + 1
+            set b = b + 1
+        return tensor_from_list(info.dims, out)
+    return err("unsupported GGML tensor quantization type: " + number_text(info.ggml_type))
+
+fn gguf_buf_push_u32(out: List[Number], v: Number) -> Boolean:
+    var u: Number = v
+    if u < 0: set u = 0
+    list_push(out, u % 256)
+    list_push(out, (u / 256) % 256)
+    list_push(out, (u / 65536) % 256)
+    list_push(out, (u / 16777216) % 256)
+    return true
+
+fn gguf_buf_push_u64(out: List[Number], v: Number) -> Boolean:
+    var u: Number = v
+    if u < 0: set u = 0
+    let _lo: Boolean = gguf_buf_push_u32(out, u % 4294967296)
+    let _hi: Boolean = gguf_buf_push_u32(out, u / 4294967296)
+    return true
+
+fn gguf_buf_push_string(out: List[Number], s: Text) -> Boolean:
+    let sb: Bytes = bytes_from_text(s)
+    let n: Number = bytes_length(sb)
+    let _l: Boolean = gguf_buf_push_u64(out, n)
+    var i: Number = 0
+    while i < n:
+        list_push(out, bytes_get(sb, i))
+        set i = i + 1
+    return true
+
+# Serialize a list of F32 tensors into a spec-compliant GGUF v3 binary file
+fn gguf_encode_f32_model(arch: Text, model_name: Text, names: TextList, tensors: List[Tensor]) -> Result[Bytes, Text]:
+    let count: Number = list_count(tensors)
+    if count != list_count(names):
+        return err("gguf_encode_f32_model names/tensors count mismatch")
+    let out: List[Number] = List[Number]()
+    # Magic "GGUF"
+    list_push(out, 71)
+    list_push(out, 71)
+    list_push(out, 85)
+    list_push(out, 70)
+    let _v: Boolean = gguf_buf_push_u32(out, 3) # GGUF v3
+    let _tc: Boolean = gguf_buf_push_u64(out, count)
+    let _kc: Boolean = gguf_buf_push_u64(out, 2) # general.architecture, general.name
+    # KV 1: general.architecture
+    let _k1: Boolean = gguf_buf_push_string(out, "general.architecture")
+    let _t1: Boolean = gguf_buf_push_u32(out, 8)
+    let _v1: Boolean = gguf_buf_push_string(out, arch)
+    # KV 2: general.name
+    let _k2: Boolean = gguf_buf_push_string(out, "general.name")
+    let _t2: Boolean = gguf_buf_push_u32(out, 8)
+    let _v2: Boolean = gguf_buf_push_string(out, model_name)
+
+    # Tensor descriptors
+    let offsets: List[Number] = List[Number]()
+    var cur_off: Number = 0
+    var i: Number = 0
+    while i < count:
+        let t: Tensor = list_get(tensors, i)
+        let numel: Number = list_count(t.data)
+        list_push(offsets, cur_off)
+        let _tn: Boolean = gguf_buf_push_string(out, list_get(names, i))
+        let nd: Number = list_count(t.dims)
+        let _nd: Boolean = gguf_buf_push_u32(out, nd)
+        var d: Number = 0
+        while d < nd:
+            let _dv: Boolean = gguf_buf_push_u64(out, list_get(t.dims, d))
+            set d = d + 1
+        let _gt: Boolean = gguf_buf_push_u32(out, 0) # GGML_TYPE_F32
+        let _to: Boolean = gguf_buf_push_u64(out, cur_off)
+        set cur_off = cur_off + numel * 4
+        set i = i + 1
+
+    # Pad header to 32-byte alignment
+    let rem: Number = list_count(out) % 32
+    if rem != 0:
+        var pad: Number = 32 - rem
+        while pad > 0:
+            list_push(out, 0)
+            set pad = pad - 1
+
+    let hdr_len: Number = list_count(out)
+    let total_len: Number = hdr_len + cur_off
+    let buf: Bytes = bytes_try_new_zeroed(total_len)?
+    set i = 0
+    while i < hdr_len:
+        let _w: Boolean = bytes_try_set(buf, i, list_get(out, i))
+        set i = i + 1
+    set i = 0
+    while i < count:
+        let t: Tensor = list_get(tensors, i)
+        let base: Number = hdr_len + list_get(offsets, i)
+        let n: Number = list_count(t.data)
+        var j: Number = 0
+        while j < n:
+            let _ef: Boolean = gguf_encode_f32_le(buf, base + j * 4, list_get(t.data, j))
+            set j = j + 1
+        set i = i + 1
+    return ok(buf)

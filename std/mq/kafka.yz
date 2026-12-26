@@ -1,0 +1,95 @@
+# Live Kafka Binary TCP Wire Client (ApiVersions, Metadata, Produce, Fetch).
+use "std/encoding/codec"
+use "std/net"
+use "std/time"
+
+shape KafkaConn:
+    fd: Number
+    client_id: Text
+    timeout_ms: Number
+
+shape KafkaFrame:
+    correlation_id: Number
+    payload: Bytes
+
+fn kafka_write_all(fd: Number, data: Bytes, timeout_ms: Number) -> Result[Boolean, Text]:
+    let total: Number = bytes_length(data)
+    var sent: Number = 0
+    let deadline: Number = monotonic_ms() + timeout_ms
+    while sent < total:
+        let rem: Number = deadline - monotonic_ms()
+        if rem <= 0: return err("kafka: write timeout")
+        let n: Number = tcp_write(fd, bytes_slice(data, sent, total - sent), rem)?
+        if n <= 0: return err("kafka: closed on write")
+        set sent = sent + n
+    return ok(true)
+
+fn kafka_read_exact(fd: Number, count: Number, timeout_ms: Number) -> Result[Bytes, Text]:
+    if count <= 0: return ok(bytes_empty())
+    let chunks: List[Bytes] = List[Bytes]()
+    var got: Number = 0
+    let deadline: Number = monotonic_ms() + timeout_ms
+    while got < count:
+        let rem: Number = deadline - monotonic_ms()
+        if rem <= 0: return err("kafka: read timeout")
+        let part: Bytes = tcp_read(fd, count - got, rem)?
+        if bytes_length(part) == 0: return err("kafka: unexpected EOF")
+        list_push(chunks, part)
+        set got = got + bytes_length(part)
+    return bytes_join(chunks)
+
+fn kafka_str(s: Text) -> Bytes:
+    let b: Bytes = bytes_from_text(s)
+    return bytes_concat(pack_u16_be(bytes_length(b)), b)
+
+fn kafka_connect(host: Text, port: Number, client_id: Text, timeout_ms: Number) -> Result[KafkaConn, Text]:
+    let fd: Number = tcp_connect(host, port, timeout_ms)?
+    return ok(KafkaConn(fd, client_id, timeout_ms))
+
+fn kafka_rpc(conn: KafkaConn, api_key: Number, api_version: Number, correlation_id: Number, body: Bytes) -> Result[KafkaFrame, Text]:
+    let hdr: Bytes = bytes_concat(bytes_concat(pack_u16_be(api_key), pack_u16_be(api_version)), bytes_concat(pack_u32_be(correlation_id), kafka_str(conn.client_id)))
+    let msg: Bytes = bytes_concat(hdr, body)
+    let wire: Bytes = bytes_concat(pack_u32_be(bytes_length(msg)), msg)
+    let _w: Boolean = kafka_write_all(conn.fd, wire, conn.timeout_ms)?
+    let len_b: Bytes = kafka_read_exact(conn.fd, 4, conn.timeout_ms)?
+    let rlen: Number = unpack_u32_be(len_b, 0)?
+    if rlen < 4 or rlen > 67108864:
+        return err("kafka: invalid response frame length")
+    let raw: Bytes = kafka_read_exact(conn.fd, rlen, conn.timeout_ms)?
+    let cid: Number = unpack_u32_be(raw, 0)?
+    if cid != correlation_id:
+        return err("kafka: correlation_id mismatch")
+    return ok(KafkaFrame(cid, bytes_slice(raw, 4, rlen - 4)))
+
+fn kafka_api_versions(conn: KafkaConn, correlation_id: Number) -> Result[KafkaFrame, Text]:
+    return kafka_rpc(conn, 18, 0, correlation_id, bytes_empty())
+
+fn kafka_metadata(conn: KafkaConn, correlation_id: Number, topic: Text) -> Result[KafkaFrame, Text]:
+    let body: Bytes = bytes_concat(pack_u32_be(1), kafka_str(topic))
+    return kafka_rpc(conn, 3, 0, correlation_id, body)
+
+fn kafka_produce_single(conn: KafkaConn, correlation_id: Number, topic: Text, partition: Number, payload: Bytes) -> Result[KafkaFrame, Text]:
+    let p_len: Bytes = pack_u32_be(bytes_length(payload))
+    let body: Bytes = bytes_concat(
+        bytes_concat(pack_u16_be(1), pack_u32_be(conn.timeout_ms)),
+        bytes_concat(
+            bytes_concat(pack_u32_be(1), kafka_str(topic)),
+            bytes_concat(pack_u32_be(1), bytes_concat(pack_u32_be(partition), bytes_concat(p_len, payload)))
+        )
+    )
+    return kafka_rpc(conn, 0, 0, correlation_id, body)
+
+fn kafka_fetch_single(conn: KafkaConn, correlation_id: Number, topic: Text, partition: Number, offset: Number, max_bytes: Number) -> Result[KafkaFrame, Text]:
+    let off_hi: Bytes = pack_u32_be(offset / 4294967296)
+    let off_lo: Bytes = pack_u32_be(offset % 4294967296)
+    let body: Bytes = bytes_concat(
+        bytes_concat(pack_u32_be(4294967295), bytes_concat(pack_u32_be(conn.timeout_ms), pack_u32_be(1))),
+        bytes_concat(
+            bytes_concat(pack_u32_be(1), kafka_str(topic)),
+            bytes_concat(pack_u32_be(1), bytes_concat(pack_u32_be(partition), bytes_concat(bytes_concat(off_hi, off_lo), pack_u32_be(max_bytes))))
+        )
+    )
+    return kafka_rpc(conn, 1, 0, correlation_id, body)
+
+fn kafka_close(conn: KafkaConn) -> Result[Boolean, Text]:
+    return tcp_close(conn.fd)

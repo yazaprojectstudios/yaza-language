@@ -292,7 +292,8 @@ fn core_llvm_collect_read_view_block(block: List[YirStatement], candidates: List
         let statement: YirStatement = list_get(block, index)
         core_llvm_collect_read_view_expr(statement.expression, candidates, functions)
         core_llvm_collect_read_view_expr(statement.expression2, candidates, functions)
-        core_llvm_collect_read_view_block(statement.body, candidates, functions)
+        if statement.kind != "arena_scope":
+            core_llvm_collect_read_view_block(statement.body, candidates, functions)
         core_llvm_collect_read_view_block(statement.alternate, candidates, functions)
         var branch_index: Number = 0
         while branch_index < list_count(statement.branches):
@@ -459,6 +460,47 @@ fn core_llvm_collect_mut_access_block(block: List[YirStatement], reads: List[Yir
         set index = index + 1
     return 0
 
+fn core_llvm_mut_view_expr_disallows_slot(expression: YirExpr, slot: Text, functions: List[YirFunction]) -> Boolean:
+    if expression.kind == "" or expression.kind == "unit": return false
+    if expression.kind == "call":
+        let inlined: YirExpr = core_llvm_inline_accessor(expression, functions)
+        if inlined.kind != "":
+            return core_llvm_mut_view_expr_disallows_slot(inlined, slot, functions)
+    if expression.kind == "list_get" and list_count(expression.children) == 2:
+        let collection: YirExpr = list_get(expression.children, 0)
+        if collection.kind == "variable" and collection.value == slot:
+            return core_llvm_mut_view_expr_disallows_slot(list_get(expression.children, 1), slot, functions)
+    if expression.kind == "list_set" and list_count(expression.children) == 3:
+        let collection: YirExpr = list_get(expression.children, 0)
+        if collection.kind == "variable" and collection.value == slot:
+            return core_llvm_mut_view_expr_disallows_slot(list_get(expression.children, 1), slot, functions) or core_llvm_mut_view_expr_disallows_slot(list_get(expression.children, 2), slot, functions)
+    if expression.kind == "variable" and expression.value == slot: return true
+    var index: Number = 0
+    while index < list_count(expression.children):
+        if core_llvm_mut_view_expr_disallows_slot(list_get(expression.children, index), slot, functions): return true
+        set index = index + 1
+    return false
+
+fn core_llvm_mut_view_block_disallows_slot(block: List[YirStatement], slot: Text, functions: List[YirFunction]) -> Boolean:
+    var index: Number = 0
+    while index < list_count(block):
+        let statement: YirStatement = list_get(block, index)
+        if statement.slot == slot: return true
+        if core_llvm_mut_view_expr_disallows_slot(statement.expression, slot, functions) or core_llvm_mut_view_expr_disallows_slot(statement.expression2, slot, functions): return true
+        if core_llvm_mut_view_block_disallows_slot(statement.body, slot, functions) or core_llvm_mut_view_block_disallows_slot(statement.alternate, slot, functions): return true
+        var branch_index: Number = 0
+        while branch_index < list_count(statement.branches):
+            let branch: YirBranch = list_get(statement.branches, branch_index)
+            if core_llvm_mut_view_expr_disallows_slot(branch.condition, slot, functions) or core_llvm_mut_view_block_disallows_slot(branch.body, slot, functions): return true
+            set branch_index = branch_index + 1
+        var arm_index: Number = 0
+        while arm_index < list_count(statement.match_arms):
+            let arm: YirMatchArm = list_get(statement.match_arms, arm_index)
+            if core_llvm_mut_view_expr_disallows_slot(arm.pattern_value, slot, functions) or core_llvm_mut_view_expr_disallows_slot(arm.result_expression, slot, functions) or core_llvm_mut_view_block_disallows_slot(arm.body, slot, functions): return true
+            set arm_index = arm_index + 1
+        set index = index + 1
+    return false
+
 fn core_llvm_while_mut_view_candidates(statement: YirStatement, functions: List[YirFunction]) -> List[YirExpr]:
     let reads: List[YirExpr] = List[YirExpr]()
     let writes: List[YirExpr] = List[YirExpr]()
@@ -473,7 +515,7 @@ fn core_llvm_while_mut_view_candidates(statement: YirStatement, functions: List[
         while read_index < list_count(reads) and not read_found:
             if list_get(reads, read_index).value == write.value: set read_found = true
             set read_index = read_index + 1
-        if read_found and not core_llvm_block_assigns_slot(statement.body, write.value): list_push(candidates, write)
+        if read_found and not core_llvm_block_assigns_slot(statement.body, write.value) and not core_llvm_mut_view_expr_disallows_slot(statement.expression, write.value, functions) and not core_llvm_mut_view_block_disallows_slot(statement.body, write.value, functions): list_push(candidates, write)
         set write_index = write_index + 1
     return candidates
 
@@ -700,7 +742,8 @@ fn core_llvm_collect_for_each_number_lists(block: List[YirStatement], candidates
         let statement: YirStatement = list_get(block, index)
         if statement.kind == "for_each" and statement.expression.kind == "variable" and statement.expression.value_type == "List[Number]":
             core_llvm_add_read_view_candidate(statement.expression, candidates)
-        core_llvm_collect_for_each_number_lists(statement.body, candidates)
+        if statement.kind != "arena_scope":
+            core_llvm_collect_for_each_number_lists(statement.body, candidates)
         core_llvm_collect_for_each_number_lists(statement.alternate, candidates)
         var branch_index: Number = 0
         while branch_index < list_count(statement.branches):
@@ -1278,13 +1321,128 @@ fn core_llvm_emit_label(lines: TextList, current: TextList, terminated: TextList
     list_push(lines, block + ":")
     return core_llvm_set_current(current, terminated, block)
 
+fn core_llvm_is_freestanding() -> Boolean:
+    return env_get("YAZA_CORE_FREESTANDING") == "1"
+
+fn core_llvm_repr_storage_type(tag: Text) -> Text:
+    if tag == "u8" or tag == "i8" or tag == "bool": return "i8"
+    if tag == "u16" or tag == "i16": return "i16"
+    if tag == "u32" or tag == "i32": return "i32"
+    if tag == "i64": return "i64"
+    if tag == "f32": return "float"
+    if tag == "f64": return "double"
+    return ""
+
+fn core_llvm_strip_repr_prefix(encoded: Text) -> Text:
+    if text_starts_with(encoded, "p:") or text_starts_with(encoded, "c:"):
+        return text_slice(encoded, 2, text_length(encoded) - 2)
+    return encoded
+
+fn core_llvm_convert_to_repr_storage(tag: Text, val_type: Text, val_reg: Text, lines: TextList, temp_serial: TextList) -> TextList:
+    if tag == "u8" or tag == "i8":
+        let t: Text = core_llvm_temp(temp_serial)
+        list_push(lines, "  " + t + " = trunc i64 " + val_reg + " to i8")
+        return core_llvm_value("i8", t)
+    if tag == "u16" or tag == "i16":
+        let t: Text = core_llvm_temp(temp_serial)
+        list_push(lines, "  " + t + " = trunc i64 " + val_reg + " to i16")
+        return core_llvm_value("i16", t)
+    if tag == "u32":
+        let t: Text = core_llvm_temp(temp_serial)
+        list_push(lines, "  " + t + " = trunc i64 " + val_reg + " to i32")
+        return core_llvm_value("i32", t)
+    if tag == "i32":
+        if val_type == "Int32": return core_llvm_value("i32", val_reg)
+        let t: Text = core_llvm_temp(temp_serial)
+        list_push(lines, "  " + t + " = trunc i64 " + val_reg + " to i32")
+        return core_llvm_value("i32", t)
+    if tag == "f32":
+        let t: Text = core_llvm_temp(temp_serial)
+        list_push(lines, "  " + t + " = fptrunc double " + val_reg + " to float")
+        return core_llvm_value("float", t)
+    if tag == "bool":
+        let t: Text = core_llvm_temp(temp_serial)
+        list_push(lines, "  " + t + " = zext i1 " + val_reg + " to i8")
+        return core_llvm_value("i8", t)
+    return core_llvm_value(core_llvm_type(val_type), val_reg)
+
+fn core_llvm_convert_from_repr_storage(tag: Text, logical_type: Text, raw_reg: Text, lines: TextList, temp_serial: TextList) -> Text:
+    if tag == "u8":
+        let t: Text = core_llvm_temp(temp_serial)
+        list_push(lines, "  " + t + " = zext i8 " + raw_reg + " to i64")
+        return t
+    if tag == "i8":
+        let t: Text = core_llvm_temp(temp_serial)
+        list_push(lines, "  " + t + " = sext i8 " + raw_reg + " to i64")
+        return t
+    if tag == "u16":
+        let t: Text = core_llvm_temp(temp_serial)
+        list_push(lines, "  " + t + " = zext i16 " + raw_reg + " to i64")
+        return t
+    if tag == "i16":
+        let t: Text = core_llvm_temp(temp_serial)
+        list_push(lines, "  " + t + " = sext i16 " + raw_reg + " to i64")
+        return t
+    if tag == "u32":
+        let t: Text = core_llvm_temp(temp_serial)
+        list_push(lines, "  " + t + " = zext i32 " + raw_reg + " to i64")
+        return t
+    if tag == "i32":
+        if logical_type == "Int32": return raw_reg
+        let t: Text = core_llvm_temp(temp_serial)
+        list_push(lines, "  " + t + " = sext i32 " + raw_reg + " to i64")
+        return t
+    if tag == "f32":
+        let t: Text = core_llvm_temp(temp_serial)
+        list_push(lines, "  " + t + " = fpext float " + raw_reg + " to double")
+        return t
+    if tag == "bool":
+        let t: Text = core_llvm_temp(temp_serial)
+        list_push(lines, "  " + t + " = trunc i8 " + raw_reg + " to i1")
+        return t
+    return raw_reg
+
+fn core_llvm_escape_asm_text(raw: Text) -> Text:
+    let decoded: Text = core_llvm_decode_text(raw)
+    let bs: Bytes = bytes_from_text(decoded)
+    var out: Text = ""
+    var i: Number = 0
+    while i < bytes_length(bs):
+        let b: Number = bytes_get(bs, i)
+        if b >= 32 and b <= 126 and b != 34 and b != 92:
+            set out = out + text_slice(decoded, i, 1)
+        else:
+            set out = out + "\\" + core_llvm_hex_digit(b / 16) + core_llvm_hex_digit(b % 16)
+        set i = i + 1
+    return out
+
+fn core_llvm_atomic_order_ir(order: Text) -> Text:
+    if order == "relaxed": return "monotonic"
+    return order
+
+fn core_llvm_function_symbol(function: YirFunction) -> Text:
+    if function.export_name != "": return "@" + function.export_name
+    if function.is_no_mangle: return "@" + function.name
+    return "@yaza.core.fn." + function.name
+
+fn core_llvm_function_symbol_by_name(name: Text, functions: List[YirFunction]) -> Text:
+    var i: Number = 0
+    while i < list_count(functions):
+        let f: YirFunction = list_get(functions, i)
+        if f.name == name: return core_llvm_function_symbol(f)
+        set i = i + 1
+    return "@yaza.core.fn." + name
+
 fn core_llvm_emit_trap_if(lines: TextList, current: TextList, terminated: TextList, labels: TextList, serial: TextList, strings: TextList, condition: Text, reason: Text) -> Number:
     let trap_label: Text = core_llvm_label(serial, "trap.")
     let ok_label: Text = core_llvm_label(serial, "ok.")
-    let reason_pointer: Text = core_llvm_pointer_to_string(reason, strings)
     list_push(lines, "  br i1 " + condition + ", label %" + trap_label + ", label %" + ok_label)
     list_push(lines, trap_label + ":")
-    list_push(lines, "  call i64 @yaza_rt_v1_fail_text(ptr " + reason_pointer + ")")
+    if core_llvm_is_freestanding():
+        list_push(lines, "  call void @llvm.trap()")
+    else:
+        let reason_pointer: Text = core_llvm_pointer_to_string(reason, strings)
+        list_push(lines, "  call i64 @yaza_rt_v1_fail_text(ptr " + reason_pointer + ")")
     list_push(lines, "  unreachable")
     list_push(lines, ok_label + ":")
     list_set(current, 0, ok_label)
@@ -1294,10 +1452,13 @@ fn core_llvm_emit_trap_if(lines: TextList, current: TextList, terminated: TextLi
 fn core_llvm_emit_assert_if(lines: TextList, current: TextList, terminated: TextList, serial: TextList, strings: TextList, condition: Text, reason: Text) -> Number:
     let trap_label: Text = core_llvm_label(serial, "assert.fail.")
     let ok_label: Text = core_llvm_label(serial, "assert.ok.")
-    let reason_pointer: Text = core_llvm_pointer_to_string(reason, strings)
     list_push(lines, "  br i1 " + condition + ", label %" + trap_label + ", label %" + ok_label)
     list_push(lines, trap_label + ":")
-    list_push(lines, "  call i64 @yaza_rt_v1_assert_fail_text(ptr " + reason_pointer + ")")
+    if core_llvm_is_freestanding():
+        list_push(lines, "  call void @llvm.trap()")
+    else:
+        let reason_pointer: Text = core_llvm_pointer_to_string(reason, strings)
+        list_push(lines, "  call i64 @yaza_rt_v1_assert_fail_text(ptr " + reason_pointer + ")")
     list_push(lines, "  unreachable")
     list_push(lines, ok_label + ":")
     list_set(current, 0, ok_label)
@@ -2475,6 +2636,7 @@ fn core_llvm_emit_net_call(expression: YirExpr, lines: TextList, temp_serial: Te
     var payload_scratch: Text = ""
     let payload_type: Text = core_yir_result_argument_type(expression.value_type, 0)
     if payload_type == "Number" or expression.value == "rt_html_escape_strict": set payload_scratch = core_llvm_scratch_name("Number")
+    if expression.value == "rt_realtime_configure": set payload_scratch = core_llvm_scratch_name("Text")
     if payload_type == "Bytes": set payload_scratch = core_llvm_scratch_name("Bytes")
     if payload_type == "TextList": set payload_scratch = core_llvm_scratch_name("TextList")
     if expression.value == "net_listen":
@@ -2509,6 +2671,22 @@ fn core_llvm_emit_net_call(expression: YirExpr, lines: TextList, temp_serial: Te
     if expression.value == "rt_net_peer_ip_bytes":
         set symbol = "yaza_net_v1_peer_ip_bytes"
         set arguments = "i64 " + list_get(first, 1) + ", ptr " + payload_scratch + ", ptr " + error_scratch
+    if expression.value == "rt_ffi_open":
+        set symbol = "yaza_ffi_v1_open"
+        set arguments = "ptr " + list_get(first, 1) + ", ptr " + payload_scratch + ", ptr " + error_scratch
+    if expression.value == "rt_ffi_sym":
+        set symbol = "yaza_ffi_v1_sym"
+        set arguments = "i64 " + list_get(first, 1) + ", ptr " + list_get(second, 1) + ", ptr " + payload_scratch + ", ptr " + error_scratch
+    if expression.value == "rt_hw_open":
+        set symbol = "yaza_hw_v1_open"
+        set arguments = "i64 " + list_get(first, 1) + ", ptr " + list_get(second, 1) + ", i64 " + list_get(third, 1) + ", i64 " + list_get(fourth, 1) + ", i64 " + list_get(fifth, 1) + ", ptr " + payload_scratch + ", ptr " + error_scratch
+    if expression.value == "rt_hw_xfer":
+        set symbol = "yaza_hw_v1_xfer"
+        let hw_tx_fields: TextList = core_llvm_bytes_fields(list_get(third, 1), lines, temp_serial)
+        set arguments = "i64 " + list_get(first, 1) + ", i64 " + list_get(second, 1) + ", ptr " + list_get(hw_tx_fields, 0) + ", i64 " + list_get(hw_tx_fields, 1) + ", i64 " + list_get(fourth, 1) + ", i64 " + list_get(fifth, 1) + ", ptr " + payload_scratch + ", ptr " + error_scratch
+    if expression.value == "rt_realtime_configure":
+        set symbol = "yaza_rt_preempt_v1_configure"
+        set arguments = "i64 " + list_get(first, 1) + ", i64 " + list_get(second, 1) + ", i64 " + list_get(third, 1) + ", ptr " + payload_scratch + ", ptr " + error_scratch
     if expression.value == "rt_http_server_create":
         set symbol = "yaza_reactor_v1_server_create"
         set arguments = "ptr " + list_get(first, 1) + ", i64 " + list_get(second, 1) + ", i64 " + list_get(third, 1) + ", i64 " + list_get(fourth, 1) + ", ptr " + payload_scratch + ", ptr " + error_scratch
@@ -2587,6 +2765,12 @@ fn core_llvm_emit_net_call(expression: YirExpr, lines: TextList, temp_serial: Te
     if expression.value == "rt_net_tls_client_with_ca":
         set symbol = "yaza_net_v1_tls_client_with_ca"
         set arguments = "i64 " + list_get(first, 1) + ", ptr " + list_get(second, 1) + ", ptr " + list_get(third, 1) + ", i64 " + list_get(fourth, 1) + ", ptr " + error_scratch
+    if expression.value == "rt_net_tls_server_upgrade":
+        set symbol = "yaza_net_v1_tls_server_upgrade"
+        set arguments = "i64 " + list_get(first, 1) + ", ptr " + list_get(second, 1) + ", ptr " + list_get(third, 1) + ", ptr " + list_get(fourth, 1) + ", i64 " + list_get(fifth, 1) + ", ptr " + error_scratch
+    if expression.value == "rt_net_tls_client_mtls":
+        set symbol = "yaza_net_v1_tls_client_mtls"
+        set arguments = "i64 " + list_get(first, 1) + ", ptr " + list_get(second, 1) + ", ptr " + list_get(third, 1) + ", ptr " + list_get(fourth, 1) + ", ptr " + list_get(fifth, 1) + ", i64 " + list_get(sixth, 1) + ", ptr " + error_scratch
     if expression.value == "rt_net_pg_set_cancel_key":
         set symbol = "yaza_net_v1_pg_set_cancel_key"
         set arguments = "i64 " + list_get(first, 1) + ", i64 " + list_get(second, 1) + ", i64 " + list_get(third, 1) + ", ptr " + error_scratch
@@ -2618,6 +2802,9 @@ fn core_llvm_emit_net_call(expression: YirExpr, lines: TextList, temp_serial: Te
         list_push(lines, "  " + bits_val + " = load i64, ptr " + payload_scratch)
         set payload_value = core_llvm_temp(temp_serial)
         list_push(lines, "  " + payload_value + " = inttoptr i64 " + bits_val + " to ptr")
+    if expression.value == "rt_realtime_configure":
+        set payload_value = core_llvm_temp(temp_serial)
+        list_push(lines, "  " + payload_value + " = load ptr, ptr " + payload_scratch)
     let result: Text = core_llvm_emit_vfs_status_result(status, expression.value_type, payload_type, payload_value, error_scratch, lines, temp_serial, label_serial, current, terminated)
     return core_llvm_value(expression.value_type, result)
 
@@ -3257,11 +3444,12 @@ fn core_llvm_emit_call_bytes_access_expr(expression: YirExpr, lines: TextList, t
         let length: Text = core_llvm_temp(temp_serial)
         list_push(lines, "  " + length + " = extractvalue %yaza.bytes " + list_get(argument, 1) + ", 1")
         return core_llvm_value("Number", length)
-    if expression.value == "bytes_crc32c" or expression.value == "bytes_ydbv1_checksum":
+    if expression.value == "bytes_crc32c" or expression.value == "bytes_crc32_ieee" or expression.value == "bytes_ydbv1_checksum":
         let argument: TextList = core_llvm_emit_expr(list_get(expression.children, 0), lines, temp_serial, label_serial, strings, current, terminated, functions, defer_records, defer_stack, defer_depth)
         let fields: TextList = core_llvm_bytes_fields(list_get(argument, 1), lines, temp_serial)
         let result: Text = core_llvm_temp(temp_serial)
         var checksum_symbol: Text = "@yaza_bytes_v1_crc32c"
+        if expression.value == "bytes_crc32_ieee": set checksum_symbol = "@yaza_bytes_v1_crc32_ieee"
         if expression.value == "bytes_ydbv1_checksum": set checksum_symbol = "@yaza_bytes_v1_ydbv1_checksum"
         list_push(lines, "  " + result + " = call i64 " + checksum_symbol + "(ptr " + list_get(fields, 0) + ", i64 " + list_get(fields, 1) + ")")
         return core_llvm_value("Number", result)
@@ -3283,6 +3471,190 @@ fn core_llvm_emit_call_bytes_access_expr(expression: YirExpr, lines: TextList, t
         let result: Text = core_llvm_temp(temp_serial)
         list_push(lines, "  " + result + " = call i64 @yaza_bytes_v1_ydbv1_leaf_direct_agg(ptr " + list_get(page_fields, 0) + ", i64 " + list_get(page_fields, 1) + ", ptr " + list_get(state_fields, 0) + ", i64 " + list_get(state_fields, 1) + ")")
         return core_llvm_value("Number", result)
+    if expression.value == "accel_backend_info":
+        let result: Text = core_llvm_temp(temp_serial)
+        list_push(lines, "  " + result + " = call ptr @yaza_accel_v1_backend_info()")
+        return core_llvm_value("Text", result)
+    if expression.value == "accel_matmul_f64":
+        let a_arg: TextList = core_llvm_emit_expr(list_get(expression.children, 0), lines, temp_serial, label_serial, strings, current, terminated, functions, defer_records, defer_stack, defer_depth)
+        let b_arg: TextList = core_llvm_emit_expr(list_get(expression.children, 1), lines, temp_serial, label_serial, strings, current, terminated, functions, defer_records, defer_stack, defer_depth)
+        let out_arg: TextList = core_llvm_emit_expr(list_get(expression.children, 2), lines, temp_serial, label_serial, strings, current, terminated, functions, defer_records, defer_stack, defer_depth)
+        let meta_arg: TextList = core_llvm_emit_expr(list_get(expression.children, 3), lines, temp_serial, label_serial, strings, current, terminated, functions, defer_records, defer_stack, defer_depth)
+        let result: Text = core_llvm_temp(temp_serial)
+        list_push(lines, "  " + result + " = call i64 @yaza_accel_v1_matmul_f64(ptr " + list_get(a_arg, 1) + ", ptr " + list_get(b_arg, 1) + ", ptr " + list_get(out_arg, 1) + ", ptr " + list_get(meta_arg, 1) + ")")
+        return core_llvm_value("Number", result)
+    if expression.value == "accel_matmul_f32_bytes":
+        let a_arg: TextList = core_llvm_emit_expr(list_get(expression.children, 0), lines, temp_serial, label_serial, strings, current, terminated, functions, defer_records, defer_stack, defer_depth)
+        let b_arg: TextList = core_llvm_emit_expr(list_get(expression.children, 1), lines, temp_serial, label_serial, strings, current, terminated, functions, defer_records, defer_stack, defer_depth)
+        let out_arg: TextList = core_llvm_emit_expr(list_get(expression.children, 2), lines, temp_serial, label_serial, strings, current, terminated, functions, defer_records, defer_stack, defer_depth)
+        let meta_arg: TextList = core_llvm_emit_expr(list_get(expression.children, 3), lines, temp_serial, label_serial, strings, current, terminated, functions, defer_records, defer_stack, defer_depth)
+        let a_f: TextList = core_llvm_bytes_fields(list_get(a_arg, 1), lines, temp_serial)
+        let b_f: TextList = core_llvm_bytes_fields(list_get(b_arg, 1), lines, temp_serial)
+        let o_f: TextList = core_llvm_bytes_fields(list_get(out_arg, 1), lines, temp_serial)
+        let result: Text = core_llvm_temp(temp_serial)
+        list_push(lines, "  " + result + " = call i64 @yaza_accel_v1_matmul_f32_bytes(ptr " + list_get(a_f, 0) + ", i64 " + list_get(a_f, 1) + ", ptr " + list_get(b_f, 0) + ", i64 " + list_get(b_f, 1) + ", ptr " + list_get(o_f, 0) + ", i64 " + list_get(o_f, 1) + ", ptr " + list_get(meta_arg, 1) + ")")
+        return core_llvm_value("Number", result)
+    if expression.value == "bytes_get_f64" or expression.value == "bytes_get_f32" or expression.value == "bytes_get_i64":
+        let argument: TextList = core_llvm_emit_expr(list_get(expression.children, 0), lines, temp_serial, label_serial, strings, current, terminated, functions, defer_records, defer_stack, defer_depth)
+        let index: TextList = core_llvm_emit_expr(list_get(expression.children, 1), lines, temp_serial, label_serial, strings, current, terminated, functions, defer_records, defer_stack, defer_depth)
+        let fields: TextList = core_llvm_bytes_fields(list_get(argument, 1), lines, temp_serial)
+        let count_reg: Text = core_llvm_temp(temp_serial)
+        var shift_amt: Text = "3"
+        if expression.value == "bytes_get_f32": set shift_amt = "2"
+        list_push(lines, "  " + count_reg + " = lshr i64 " + list_get(fields, 1) + ", " + shift_amt)
+        let oob: Text = core_llvm_temp(temp_serial)
+        list_push(lines, "  " + oob + " = icmp uge i64 " + list_get(index, 1) + ", " + count_reg)
+        core_llvm_emit_trap_if(lines, current, terminated, label_serial, label_serial, strings, oob, "typed Bytes buffer index out of range")
+        let addr: Text = core_llvm_temp(temp_serial)
+        let val: Text = core_llvm_temp(temp_serial)
+        if expression.value == "bytes_get_f64":
+            list_push(lines, "  " + addr + " = getelementptr inbounds double, ptr " + list_get(fields, 0) + ", i64 " + list_get(index, 1))
+            list_push(lines, "  " + val + " = load double, ptr " + addr + ", align 1")
+            return core_llvm_value("Float64", val)
+        if expression.value == "bytes_get_i64":
+            list_push(lines, "  " + addr + " = getelementptr inbounds i64, ptr " + list_get(fields, 0) + ", i64 " + list_get(index, 1))
+            list_push(lines, "  " + val + " = load i64, ptr " + addr + ", align 1")
+            return core_llvm_value("Number", val)
+        list_push(lines, "  " + addr + " = getelementptr inbounds float, ptr " + list_get(fields, 0) + ", i64 " + list_get(index, 1))
+        list_push(lines, "  " + val + " = load float, ptr " + addr + ", align 1")
+        let ext: Text = core_llvm_temp(temp_serial)
+        list_push(lines, "  " + ext + " = fpext float " + val + " to double")
+        return core_llvm_value("Float64", ext)
+    if expression.value == "bytes_set_f64" or expression.value == "bytes_set_f32" or expression.value == "bytes_set_i64":
+        let argument: TextList = core_llvm_emit_expr(list_get(expression.children, 0), lines, temp_serial, label_serial, strings, current, terminated, functions, defer_records, defer_stack, defer_depth)
+        let index: TextList = core_llvm_emit_expr(list_get(expression.children, 1), lines, temp_serial, label_serial, strings, current, terminated, functions, defer_records, defer_stack, defer_depth)
+        let newval: TextList = core_llvm_emit_expr(list_get(expression.children, 2), lines, temp_serial, label_serial, strings, current, terminated, functions, defer_records, defer_stack, defer_depth)
+        let fields: TextList = core_llvm_bytes_fields(list_get(argument, 1), lines, temp_serial)
+        let count_reg: Text = core_llvm_temp(temp_serial)
+        var shift_amt: Text = "3"
+        if expression.value == "bytes_set_f32": set shift_amt = "2"
+        list_push(lines, "  " + count_reg + " = lshr i64 " + list_get(fields, 1) + ", " + shift_amt)
+        let oob: Text = core_llvm_temp(temp_serial)
+        list_push(lines, "  " + oob + " = icmp uge i64 " + list_get(index, 1) + ", " + count_reg)
+        core_llvm_emit_trap_if(lines, current, terminated, label_serial, label_serial, strings, oob, "typed Bytes buffer index out of range")
+        let addr: Text = core_llvm_temp(temp_serial)
+        if expression.value == "bytes_set_f64":
+            list_push(lines, "  " + addr + " = getelementptr inbounds double, ptr " + list_get(fields, 0) + ", i64 " + list_get(index, 1))
+            list_push(lines, "  store double " + list_get(newval, 1) + ", ptr " + addr + ", align 1")
+            return core_llvm_value("Number", "0")
+        if expression.value == "bytes_set_i64":
+            list_push(lines, "  " + addr + " = getelementptr inbounds i64, ptr " + list_get(fields, 0) + ", i64 " + list_get(index, 1))
+            list_push(lines, "  store i64 " + list_get(newval, 1) + ", ptr " + addr + ", align 1")
+            return core_llvm_value("Number", "0")
+        let trunc_f: Text = core_llvm_temp(temp_serial)
+        list_push(lines, "  " + trunc_f + " = fptrunc double " + list_get(newval, 1) + " to float")
+        list_push(lines, "  " + addr + " = getelementptr inbounds float, ptr " + list_get(fields, 0) + ", i64 " + list_get(index, 1))
+        list_push(lines, "  store float " + trunc_f + ", ptr " + addr + ", align 1")
+        return core_llvm_value("Number", "0")
+    if expression.value == "rt_ffi_close":
+        let a0: TextList = core_llvm_emit_expr(list_get(expression.children, 0), lines, temp_serial, label_serial, strings, current, terminated, functions, defer_records, defer_stack, defer_depth)
+        let r32: Text = core_llvm_temp(temp_serial)
+        let r64: Text = core_llvm_temp(temp_serial)
+        list_push(lines, "  " + r32 + " = call i32 @yaza_ffi_v1_close(i64 " + list_get(a0, 1) + ")")
+        list_push(lines, "  " + r64 + " = sext i32 " + r32 + " to i64")
+        return core_llvm_value("Number", r64)
+    if expression.value == "rt_ffi_sym_addr":
+        let a0: TextList = core_llvm_emit_expr(list_get(expression.children, 0), lines, temp_serial, label_serial, strings, current, terminated, functions, defer_records, defer_stack, defer_depth)
+        let res: Text = core_llvm_temp(temp_serial)
+        list_push(lines, "  " + res + " = call i64 @yaza_ffi_v1_sym_addr(i64 " + list_get(a0, 1) + ")")
+        return core_llvm_value("Number", res)
+    if expression.value == "rt_ffi_call_ptr_list":
+        let a0: TextList = core_llvm_emit_expr(list_get(expression.children, 0), lines, temp_serial, label_serial, strings, current, terminated, functions, defer_records, defer_stack, defer_depth)
+        let a1: TextList = core_llvm_emit_expr(list_get(expression.children, 1), lines, temp_serial, label_serial, strings, current, terminated, functions, defer_records, defer_stack, defer_depth)
+        let res: Text = core_llvm_temp(temp_serial)
+        list_push(lines, "  " + res + " = call i64 @yaza_ffi_v1_call_ptr_list(i64 " + list_get(a0, 1) + ", ptr " + list_get(a1, 1) + ")")
+        return core_llvm_value("Number", res)
+    if expression.value == "rt_ffi_mem_write_bytes":
+        let a0: TextList = core_llvm_emit_expr(list_get(expression.children, 0), lines, temp_serial, label_serial, strings, current, terminated, functions, defer_records, defer_stack, defer_depth)
+        let a1: TextList = core_llvm_emit_expr(list_get(expression.children, 1), lines, temp_serial, label_serial, strings, current, terminated, functions, defer_records, defer_stack, defer_depth)
+        let a2: TextList = core_llvm_emit_expr(list_get(expression.children, 2), lines, temp_serial, label_serial, strings, current, terminated, functions, defer_records, defer_stack, defer_depth)
+        let wf: TextList = core_llvm_bytes_fields(list_get(a2, 1), lines, temp_serial)
+        let res: Text = core_llvm_temp(temp_serial)
+        list_push(lines, "  " + res + " = call i64 @yaza_ffi_v1_mem_write_bytes(i64 " + list_get(a0, 1) + ", i64 " + list_get(a1, 1) + ", ptr " + list_get(wf, 0) + ", i64 " + list_get(wf, 1) + ")")
+        return core_llvm_value("Number", res)
+    if expression.value == "rt_hw_close":
+        let a0: TextList = core_llvm_emit_expr(list_get(expression.children, 0), lines, temp_serial, label_serial, strings, current, terminated, functions, defer_records, defer_stack, defer_depth)
+        let r32: Text = core_llvm_temp(temp_serial)
+        let r64: Text = core_llvm_temp(temp_serial)
+        list_push(lines, "  " + r32 + " = call i32 @yaza_hw_v1_close(i64 " + list_get(a0, 1) + ")")
+        list_push(lines, "  " + r64 + " = sext i32 " + r32 + " to i64")
+        return core_llvm_value("Number", r64)
+    if expression.value == "rt_realtime_sleep_until_ns":
+        let a0: TextList = core_llvm_emit_expr(list_get(expression.children, 0), lines, temp_serial, label_serial, strings, current, terminated, functions, defer_records, defer_stack, defer_depth)
+        let res: Text = core_llvm_temp(temp_serial)
+        list_push(lines, "  " + res + " = call i64 @yaza_rt_preempt_v1_sleep_until_ns(i64 " + list_get(a0, 1) + ")")
+        return core_llvm_value("Number", res)
+    if expression.value == "rt_ffi_call_i64":
+        let a0: TextList = core_llvm_emit_expr(list_get(expression.children, 0), lines, temp_serial, label_serial, strings, current, terminated, functions, defer_records, defer_stack, defer_depth)
+        let a1: TextList = core_llvm_emit_expr(list_get(expression.children, 1), lines, temp_serial, label_serial, strings, current, terminated, functions, defer_records, defer_stack, defer_depth)
+        let a2: TextList = core_llvm_emit_expr(list_get(expression.children, 2), lines, temp_serial, label_serial, strings, current, terminated, functions, defer_records, defer_stack, defer_depth)
+        let a3: TextList = core_llvm_emit_expr(list_get(expression.children, 3), lines, temp_serial, label_serial, strings, current, terminated, functions, defer_records, defer_stack, defer_depth)
+        let a4: TextList = core_llvm_emit_expr(list_get(expression.children, 4), lines, temp_serial, label_serial, strings, current, terminated, functions, defer_records, defer_stack, defer_depth)
+        let a5: TextList = core_llvm_emit_expr(list_get(expression.children, 5), lines, temp_serial, label_serial, strings, current, terminated, functions, defer_records, defer_stack, defer_depth)
+        let a6: TextList = core_llvm_emit_expr(list_get(expression.children, 6), lines, temp_serial, label_serial, strings, current, terminated, functions, defer_records, defer_stack, defer_depth)
+        let a7: TextList = core_llvm_emit_expr(list_get(expression.children, 7), lines, temp_serial, label_serial, strings, current, terminated, functions, defer_records, defer_stack, defer_depth)
+        let res: Text = core_llvm_temp(temp_serial)
+        list_push(lines, "  " + res + " = call i64 @yaza_ffi_v1_call_i64(i64 " + list_get(a0, 1) + ", i64 " + list_get(a1, 1) + ", i64 " + list_get(a2, 1) + ", i64 " + list_get(a3, 1) + ", i64 " + list_get(a4, 1) + ", i64 " + list_get(a5, 1) + ", i64 " + list_get(a6, 1) + ", i64 " + list_get(a7, 1) + ")")
+        return core_llvm_value("Number", res)
+    if expression.value == "rt_ffi_call_f64_1":
+        let a0: TextList = core_llvm_emit_expr(list_get(expression.children, 0), lines, temp_serial, label_serial, strings, current, terminated, functions, defer_records, defer_stack, defer_depth)
+        let a1: TextList = core_llvm_emit_expr(list_get(expression.children, 1), lines, temp_serial, label_serial, strings, current, terminated, functions, defer_records, defer_stack, defer_depth)
+        let res: Text = core_llvm_temp(temp_serial)
+        list_push(lines, "  " + res + " = call double @yaza_ffi_v1_call_f64_1(i64 " + list_get(a0, 1) + ", double " + list_get(a1, 1) + ")")
+        return core_llvm_value("Float64", res)
+    if expression.value == "rt_ffi_call_f64_2":
+        let a0: TextList = core_llvm_emit_expr(list_get(expression.children, 0), lines, temp_serial, label_serial, strings, current, terminated, functions, defer_records, defer_stack, defer_depth)
+        let a1: TextList = core_llvm_emit_expr(list_get(expression.children, 1), lines, temp_serial, label_serial, strings, current, terminated, functions, defer_records, defer_stack, defer_depth)
+        let a2: TextList = core_llvm_emit_expr(list_get(expression.children, 2), lines, temp_serial, label_serial, strings, current, terminated, functions, defer_records, defer_stack, defer_depth)
+        let res: Text = core_llvm_temp(temp_serial)
+        list_push(lines, "  " + res + " = call double @yaza_ffi_v1_call_f64_2(i64 " + list_get(a0, 1) + ", double " + list_get(a1, 1) + ", double " + list_get(a2, 1) + ")")
+        return core_llvm_value("Float64", res)
+    if expression.value == "rt_ffi_bytes_ptr":
+        let a0: TextList = core_llvm_emit_expr(list_get(expression.children, 0), lines, temp_serial, label_serial, strings, current, terminated, functions, defer_records, defer_stack, defer_depth)
+        let fields: TextList = core_llvm_bytes_fields(list_get(a0, 1), lines, temp_serial)
+        let res: Text = core_llvm_temp(temp_serial)
+        list_push(lines, "  " + res + " = call i64 @yaza_ffi_v1_bytes_ptr(ptr " + list_get(fields, 0) + ", i64 " + list_get(fields, 1) + ")")
+        return core_llvm_value("Number", res)
+    if expression.value == "rt_ffi_mem_alloc":
+        let a0: TextList = core_llvm_emit_expr(list_get(expression.children, 0), lines, temp_serial, label_serial, strings, current, terminated, functions, defer_records, defer_stack, defer_depth)
+        let res: Text = core_llvm_temp(temp_serial)
+        list_push(lines, "  " + res + " = call i64 @yaza_ffi_v1_mem_alloc(i64 " + list_get(a0, 1) + ")")
+        return core_llvm_value("Number", res)
+    if expression.value == "rt_ffi_mem_free":
+        let a0: TextList = core_llvm_emit_expr(list_get(expression.children, 0), lines, temp_serial, label_serial, strings, current, terminated, functions, defer_records, defer_stack, defer_depth)
+        list_push(lines, "  call void @yaza_ffi_v1_mem_free(i64 " + list_get(a0, 1) + ")")
+        return core_llvm_value("Number", "0")
+    if expression.value == "rt_ffi_cstr_alloc":
+        let a0: TextList = core_llvm_emit_expr(list_get(expression.children, 0), lines, temp_serial, label_serial, strings, current, terminated, functions, defer_records, defer_stack, defer_depth)
+        let res: Text = core_llvm_temp(temp_serial)
+        list_push(lines, "  " + res + " = call i64 @yaza_ffi_v1_cstr_alloc(ptr " + list_get(a0, 1) + ")")
+        return core_llvm_value("Number", res)
+    if expression.value == "rt_ffi_cstr_read":
+        let a0: TextList = core_llvm_emit_expr(list_get(expression.children, 0), lines, temp_serial, label_serial, strings, current, terminated, functions, defer_records, defer_stack, defer_depth)
+        let a1: TextList = core_llvm_emit_expr(list_get(expression.children, 1), lines, temp_serial, label_serial, strings, current, terminated, functions, defer_records, defer_stack, defer_depth)
+        let res: Text = core_llvm_temp(temp_serial)
+        list_push(lines, "  " + res + " = call ptr @yaza_ffi_v1_cstr_read(i64 " + list_get(a0, 1) + ", i64 " + list_get(a1, 1) + ")")
+        return core_llvm_value("Text", res)
+    if expression.value == "rt_ffi_mem_read_i64":
+        let a0: TextList = core_llvm_emit_expr(list_get(expression.children, 0), lines, temp_serial, label_serial, strings, current, terminated, functions, defer_records, defer_stack, defer_depth)
+        let a1: TextList = core_llvm_emit_expr(list_get(expression.children, 1), lines, temp_serial, label_serial, strings, current, terminated, functions, defer_records, defer_stack, defer_depth)
+        let res: Text = core_llvm_temp(temp_serial)
+        list_push(lines, "  " + res + " = call i64 @yaza_ffi_v1_mem_read_i64(i64 " + list_get(a0, 1) + ", i64 " + list_get(a1, 1) + ")")
+        return core_llvm_value("Number", res)
+    if expression.value == "rt_ffi_mem_write_i64":
+        let a0: TextList = core_llvm_emit_expr(list_get(expression.children, 0), lines, temp_serial, label_serial, strings, current, terminated, functions, defer_records, defer_stack, defer_depth)
+        let a1: TextList = core_llvm_emit_expr(list_get(expression.children, 1), lines, temp_serial, label_serial, strings, current, terminated, functions, defer_records, defer_stack, defer_depth)
+        let a2: TextList = core_llvm_emit_expr(list_get(expression.children, 2), lines, temp_serial, label_serial, strings, current, terminated, functions, defer_records, defer_stack, defer_depth)
+        list_push(lines, "  call void @yaza_ffi_v1_mem_write_i64(i64 " + list_get(a0, 1) + ", i64 " + list_get(a1, 1) + ", i64 " + list_get(a2, 1) + ")")
+        return core_llvm_value("Number", "0")
+    if expression.value == "rt_ffi_mem_read_bytes":
+        let a0: TextList = core_llvm_emit_expr(list_get(expression.children, 0), lines, temp_serial, label_serial, strings, current, terminated, functions, defer_records, defer_stack, defer_depth)
+        let a1: TextList = core_llvm_emit_expr(list_get(expression.children, 1), lines, temp_serial, label_serial, strings, current, terminated, functions, defer_records, defer_stack, defer_depth)
+        let scratch: Text = core_llvm_scratch_name("Bytes")
+        list_push(lines, "  call void @yaza_ffi_v1_mem_read_bytes(i64 " + list_get(a0, 1) + ", i64 " + list_get(a1, 1) + ", ptr " + scratch + ")")
+        let res: Text = core_llvm_temp(temp_serial)
+        list_push(lines, "  " + res + " = load %yaza.bytes, ptr " + scratch)
+        return core_llvm_value("Bytes", res)
     if expression.value == "bytes_get":
         let argument: TextList = core_llvm_emit_expr(list_get(expression.children, 0), lines, temp_serial, label_serial, strings, current, terminated, functions, defer_records, defer_stack, defer_depth)
         let index: TextList = core_llvm_emit_expr(list_get(expression.children, 1), lines, temp_serial, label_serial, strings, current, terminated, functions, defer_records, defer_stack, defer_depth)
@@ -3555,6 +3927,11 @@ fn core_llvm_emit_call_number_expr(expression: YirExpr, lines: TextList, temp_se
             set error_message = "invalid or out-of-range Float64 text"
         return core_llvm_emit_try_numeric_parse(helper, payload_type, error_message, list_get(argument, 1), lines, temp_serial, label_serial, strings, current, terminated)
     if expression.value == "fail":
+        if core_llvm_is_freestanding():
+            list_push(lines, "  call void @llvm.trap()")
+            list_push(lines, "  unreachable")
+            list_set(terminated, 0, "true")
+            return core_llvm_value("Number", "0")
         let argument: TextList = core_llvm_emit_expr(list_get(expression.children, 0), lines, temp_serial, label_serial, strings, current, terminated, functions, defer_records, defer_stack, defer_depth)
         let result: Text = core_llvm_temp(temp_serial)
         list_push(lines, "  " + result + " = call i64 @yaza_rt_v1_fail_text(ptr " + list_get(argument, 1) + ")")
@@ -3682,6 +4059,47 @@ fn core_llvm_emit_call_number_expr(expression: YirExpr, lines: TextList, temp_se
         let result: Text = core_llvm_temp(temp_serial)
         list_push(lines, "  " + result + " = bitcast i64 " + list_get(argument, 1) + " to double")
         return core_llvm_value("Float64", result)
+    if expression.value == "bit_and" or expression.value == "bit_or" or expression.value == "bit_xor":
+        let lhs: TextList = core_llvm_emit_expr(list_get(expression.children, 0), lines, temp_serial, label_serial, strings, current, terminated, functions, defer_records, defer_stack, defer_depth)
+        let rhs: TextList = core_llvm_emit_expr(list_get(expression.children, 1), lines, temp_serial, label_serial, strings, current, terminated, functions, defer_records, defer_stack, defer_depth)
+        let result: Text = core_llvm_temp(temp_serial)
+        var op: Text = "and"
+        if expression.value == "bit_or": set op = "or"
+        if expression.value == "bit_xor": set op = "xor"
+        list_push(lines, "  " + result + " = " + op + " i64 " + list_get(lhs, 1) + ", " + list_get(rhs, 1))
+        return core_llvm_value("Number", result)
+    if expression.value == "bit_shl" or expression.value == "bit_shr":
+        let lhs: TextList = core_llvm_emit_expr(list_get(expression.children, 0), lines, temp_serial, label_serial, strings, current, terminated, functions, defer_records, defer_stack, defer_depth)
+        let rhs: TextList = core_llvm_emit_expr(list_get(expression.children, 1), lines, temp_serial, label_serial, strings, current, terminated, functions, defer_records, defer_stack, defer_depth)
+        let masked: Text = core_llvm_temp(temp_serial)
+        let result: Text = core_llvm_temp(temp_serial)
+        list_push(lines, "  " + masked + " = and i64 " + list_get(rhs, 1) + ", 63")
+        var op: Text = "shl"
+        if expression.value == "bit_shr": set op = "lshr"
+        list_push(lines, "  " + result + " = " + op + " i64 " + list_get(lhs, 1) + ", " + masked)
+        return core_llvm_value("Number", result)
+    if expression.value == "bit_rotl32":
+        let lhs: TextList = core_llvm_emit_expr(list_get(expression.children, 0), lines, temp_serial, label_serial, strings, current, terminated, functions, defer_records, defer_stack, defer_depth)
+        let rhs: TextList = core_llvm_emit_expr(list_get(expression.children, 1), lines, temp_serial, label_serial, strings, current, terminated, functions, defer_records, defer_stack, defer_depth)
+        let v32: Text = core_llvm_temp(temp_serial)
+        let b32: Text = core_llvm_temp(temp_serial)
+        let s: Text = core_llvm_temp(temp_serial)
+        let rs: Text = core_llvm_temp(temp_serial)
+        let rsm: Text = core_llvm_temp(temp_serial)
+        let hi: Text = core_llvm_temp(temp_serial)
+        let lo: Text = core_llvm_temp(temp_serial)
+        let rot: Text = core_llvm_temp(temp_serial)
+        let result: Text = core_llvm_temp(temp_serial)
+        list_push(lines, "  " + v32 + " = trunc i64 " + list_get(lhs, 1) + " to i32")
+        list_push(lines, "  " + b32 + " = trunc i64 " + list_get(rhs, 1) + " to i32")
+        list_push(lines, "  " + s + " = and i32 " + b32 + ", 31")
+        list_push(lines, "  " + rs + " = sub i32 32, " + s)
+        list_push(lines, "  " + rsm + " = and i32 " + rs + ", 31")
+        list_push(lines, "  " + hi + " = shl i32 " + v32 + ", " + s)
+        list_push(lines, "  " + lo + " = lshr i32 " + v32 + ", " + rsm)
+        list_push(lines, "  " + rot + " = or i32 " + hi + ", " + lo)
+        list_push(lines, "  " + result + " = zext i32 " + rot + " to i64")
+        return core_llvm_value("Number", result)
     if expression.value == "number_try_text" or expression.value == "int32_try_text" or expression.value == "float64_try_text":
         let argument: TextList = core_llvm_emit_expr(list_get(expression.children, 0), lines, temp_serial, label_serial, strings, current, terminated, functions, defer_records, defer_stack, defer_depth)
         var helper: Text = "@yaza_rt_v1_try_number_text"
@@ -3732,12 +4150,254 @@ fn core_llvm_emit_call_generic_expr(expression: YirExpr, lines: TextList, temp_s
             set arguments = arguments + "ptr " + shared_view
             set read_index = read_index + 1
     let result_type: Text = core_llvm_type(expression.value_type)
+    let callee_sym: Text = core_llvm_function_symbol_by_name(expression.value, functions)
     if result_type == "void":
-        list_push(lines, "  call void @yaza.core.fn." + expression.value + "(" + arguments + ")")
+        list_push(lines, "  call void " + callee_sym + "(" + arguments + ")")
         return core_llvm_value("Unit", "")
     let result_name: Text = core_llvm_temp(temp_serial)
-    list_push(lines, "  " + result_name + " = call " + result_type + " @yaza.core.fn." + expression.value + "(" + arguments + ")")
+    list_push(lines, "  " + result_name + " = call " + result_type + " " + callee_sym + "(" + arguments + ")")
     return core_llvm_value(expression.value_type, result_name)
+
+fn core_llvm_emit_call_baremetal_expr(expression: YirExpr, lines: TextList, temp_serial: TextList, label_serial: TextList, strings: TextList, current: TextList, terminated: TextList, functions: List[YirFunction], defer_records: List[YirStatement], defer_stack: TextList, defer_depth: TextList) -> TextList:
+    let name: Text = expression.value
+    if not core_yir_baremetal_builtin(name) and not core_yir_layout_internal_builtin(name):
+        return text_list()
+    if name == "__yaza_size_of":
+        let shape_name: Text = list_get(expression.children, 0).value
+        let explicit_align: Number = number_parse(list_get(expression.children, 1).value)
+        let gep: Text = core_llvm_temp(temp_serial)
+        let raw_sz: Text = core_llvm_temp(temp_serial)
+        list_push(lines, "  " + gep + " = getelementptr %yaza.shape." + shape_name + ", ptr null, i32 1")
+        list_push(lines, "  " + raw_sz + " = ptrtoint ptr " + gep + " to i64")
+        if explicit_align > 0:
+            let added: Text = core_llvm_temp(temp_serial)
+            let aligned: Text = core_llvm_temp(temp_serial)
+            list_push(lines, "  " + added + " = add i64 " + raw_sz + ", " + number_text(explicit_align - 1))
+            list_push(lines, "  " + aligned + " = and i64 " + added + ", -" + number_text(explicit_align))
+            return core_llvm_value("Number", aligned)
+        return core_llvm_value("Number", raw_sz)
+    if name == "__yaza_offset_of":
+        let shape_name: Text = list_get(expression.children, 0).value
+        let field_idx: Text = list_get(expression.children, 1).value
+        let gep: Text = core_llvm_temp(temp_serial)
+        let off: Text = core_llvm_temp(temp_serial)
+        list_push(lines, "  " + gep + " = getelementptr %yaza.shape." + shape_name + ", ptr null, i32 0, i32 " + field_idx)
+        list_push(lines, "  " + off + " = ptrtoint ptr " + gep + " to i64")
+        return core_llvm_value("Number", off)
+    if name == "volatile_read_u8" or name == "volatile_read_u16" or name == "volatile_read_u32" or name == "volatile_read_u64" or name == "ptr_read_u8" or name == "ptr_read_u16" or name == "ptr_read_u32" or name == "ptr_read_u64":
+        let addr: TextList = core_llvm_emit_expr(list_get(expression.children, 0), lines, temp_serial, label_serial, strings, current, terminated, functions, defer_records, defer_stack, defer_depth)
+        let is_vol: Boolean = text_starts_with(name, "volatile_")
+        var w: Text = "i64"
+        var al: Text = "8"
+        if text_ends_with(name, "_u8"):
+            set w = "i8"
+            set al = "1"
+        elif text_ends_with(name, "_u16"):
+            set w = "i16"
+            set al = "2"
+        elif text_ends_with(name, "_u32"):
+            set w = "i32"
+            set al = "4"
+        if not is_vol: set al = "1"
+        var vol_kw: Text = ""
+        if is_vol: set vol_kw = "volatile "
+        let p: Text = core_llvm_temp(temp_serial)
+        let raw: Text = core_llvm_temp(temp_serial)
+        list_push(lines, "  " + p + " = inttoptr i64 " + list_get(addr, 1) + " to ptr")
+        list_push(lines, "  " + raw + " = load " + vol_kw + w + ", ptr " + p + ", align " + al)
+        if w == "i64": return core_llvm_value("Number", raw)
+        let ext: Text = core_llvm_temp(temp_serial)
+        list_push(lines, "  " + ext + " = zext " + w + " " + raw + " to i64")
+        return core_llvm_value("Number", ext)
+    if name == "volatile_write_u8" or name == "volatile_write_u16" or name == "volatile_write_u32" or name == "volatile_write_u64" or name == "ptr_write_u8" or name == "ptr_write_u16" or name == "ptr_write_u32" or name == "ptr_write_u64":
+        let addr: TextList = core_llvm_emit_expr(list_get(expression.children, 0), lines, temp_serial, label_serial, strings, current, terminated, functions, defer_records, defer_stack, defer_depth)
+        let val: TextList = core_llvm_emit_expr(list_get(expression.children, 1), lines, temp_serial, label_serial, strings, current, terminated, functions, defer_records, defer_stack, defer_depth)
+        let is_vol: Boolean = text_starts_with(name, "volatile_")
+        var w: Text = "i64"
+        var al: Text = "8"
+        if text_ends_with(name, "_u8"):
+            set w = "i8"
+            set al = "1"
+        elif text_ends_with(name, "_u16"):
+            set w = "i16"
+            set al = "2"
+        elif text_ends_with(name, "_u32"):
+            set w = "i32"
+            set al = "4"
+        if not is_vol: set al = "1"
+        var vol_kw: Text = ""
+        if is_vol: set vol_kw = "volatile "
+        let p: Text = core_llvm_temp(temp_serial)
+        list_push(lines, "  " + p + " = inttoptr i64 " + list_get(addr, 1) + " to ptr")
+        var store_val: Text = list_get(val, 1)
+        if w != "i64":
+            set store_val = core_llvm_temp(temp_serial)
+            list_push(lines, "  " + store_val + " = trunc i64 " + list_get(val, 1) + " to " + w)
+        list_push(lines, "  store " + vol_kw + w + " " + store_val + ", ptr " + p + ", align " + al)
+        return core_llvm_value("Unit", "")
+    if name == "mem_zero":
+        let addr: TextList = core_llvm_emit_expr(list_get(expression.children, 0), lines, temp_serial, label_serial, strings, current, terminated, functions, defer_records, defer_stack, defer_depth)
+        let len_v: TextList = core_llvm_emit_expr(list_get(expression.children, 1), lines, temp_serial, label_serial, strings, current, terminated, functions, defer_records, defer_stack, defer_depth)
+        let base_p: Text = core_llvm_temp(temp_serial)
+        let pre_blk: Text = list_get(current, 0)
+        let hdr_lbl: Text = core_llvm_label(label_serial, "memz.hdr.")
+        let body_lbl: Text = core_llvm_label(label_serial, "memz.body.")
+        let end_lbl: Text = core_llvm_label(label_serial, "memz.end.")
+        let idx: Text = core_llvm_temp(temp_serial)
+        let next_idx: Text = core_llvm_temp(temp_serial)
+        let cond: Text = core_llvm_temp(temp_serial)
+        let dst_p: Text = core_llvm_temp(temp_serial)
+        list_push(lines, "  " + base_p + " = inttoptr i64 " + list_get(addr, 1) + " to ptr")
+        list_push(lines, "  br label %" + hdr_lbl)
+        core_llvm_emit_label(lines, current, terminated, hdr_lbl)
+        list_push(lines, "  " + idx + " = phi i64 [ 0, %" + pre_blk + " ], [ " + next_idx + ", %" + body_lbl + " ]")
+        list_push(lines, "  " + cond + " = icmp slt i64 " + idx + ", " + list_get(len_v, 1))
+        list_push(lines, "  br i1 " + cond + ", label %" + body_lbl + ", label %" + end_lbl)
+        core_llvm_emit_label(lines, current, terminated, body_lbl)
+        list_push(lines, "  " + dst_p + " = getelementptr i8, ptr " + base_p + ", i64 " + idx)
+        list_push(lines, "  store volatile i8 0, ptr " + dst_p + ", align 1")
+        list_push(lines, "  " + next_idx + " = add i64 " + idx + ", 1")
+        list_push(lines, "  br label %" + hdr_lbl)
+        core_llvm_emit_label(lines, current, terminated, end_lbl)
+        return core_llvm_value("Unit", "")
+    if name == "mem_copy":
+        let dst: TextList = core_llvm_emit_expr(list_get(expression.children, 0), lines, temp_serial, label_serial, strings, current, terminated, functions, defer_records, defer_stack, defer_depth)
+        let src: TextList = core_llvm_emit_expr(list_get(expression.children, 1), lines, temp_serial, label_serial, strings, current, terminated, functions, defer_records, defer_stack, defer_depth)
+        let len_v: TextList = core_llvm_emit_expr(list_get(expression.children, 2), lines, temp_serial, label_serial, strings, current, terminated, functions, defer_records, defer_stack, defer_depth)
+        let dst_base: Text = core_llvm_temp(temp_serial)
+        let src_base: Text = core_llvm_temp(temp_serial)
+        let pre_blk: Text = list_get(current, 0)
+        let hdr_lbl: Text = core_llvm_label(label_serial, "memc.hdr.")
+        let body_lbl: Text = core_llvm_label(label_serial, "memc.body.")
+        let end_lbl: Text = core_llvm_label(label_serial, "memc.end.")
+        let idx: Text = core_llvm_temp(temp_serial)
+        let next_idx: Text = core_llvm_temp(temp_serial)
+        let cond: Text = core_llvm_temp(temp_serial)
+        let src_p: Text = core_llvm_temp(temp_serial)
+        let dst_p: Text = core_llvm_temp(temp_serial)
+        let b: Text = core_llvm_temp(temp_serial)
+        list_push(lines, "  " + dst_base + " = inttoptr i64 " + list_get(dst, 1) + " to ptr")
+        list_push(lines, "  " + src_base + " = inttoptr i64 " + list_get(src, 1) + " to ptr")
+        list_push(lines, "  br label %" + hdr_lbl)
+        core_llvm_emit_label(lines, current, terminated, hdr_lbl)
+        list_push(lines, "  " + idx + " = phi i64 [ 0, %" + pre_blk + " ], [ " + next_idx + ", %" + body_lbl + " ]")
+        list_push(lines, "  " + cond + " = icmp slt i64 " + idx + ", " + list_get(len_v, 1))
+        list_push(lines, "  br i1 " + cond + ", label %" + body_lbl + ", label %" + end_lbl)
+        core_llvm_emit_label(lines, current, terminated, body_lbl)
+        list_push(lines, "  " + src_p + " = getelementptr i8, ptr " + src_base + ", i64 " + idx)
+        list_push(lines, "  " + dst_p + " = getelementptr i8, ptr " + dst_base + ", i64 " + idx)
+        list_push(lines, "  " + b + " = load volatile i8, ptr " + src_p + ", align 1")
+        list_push(lines, "  store volatile i8 " + b + ", ptr " + dst_p + ", align 1")
+        list_push(lines, "  " + next_idx + " = add i64 " + idx + ", 1")
+        list_push(lines, "  br label %" + hdr_lbl)
+        core_llvm_emit_label(lines, current, terminated, end_lbl)
+        return core_llvm_value("Unit", "")
+    if name == "atomic_load_u32" or name == "atomic_load_u64":
+        let addr: TextList = core_llvm_emit_expr(list_get(expression.children, 0), lines, temp_serial, label_serial, strings, current, terminated, functions, defer_records, defer_stack, defer_depth)
+        let ord: Text = core_llvm_atomic_order_ir(list_get(expression.children, 1).value)
+        let p: Text = core_llvm_temp(temp_serial)
+        let raw: Text = core_llvm_temp(temp_serial)
+        list_push(lines, "  " + p + " = inttoptr i64 " + list_get(addr, 1) + " to ptr")
+        if name == "atomic_load_u32":
+            list_push(lines, "  " + raw + " = load atomic i32, ptr " + p + " " + ord + ", align 4")
+            let ext: Text = core_llvm_temp(temp_serial)
+            list_push(lines, "  " + ext + " = zext i32 " + raw + " to i64")
+            return core_llvm_value("Number", ext)
+        list_push(lines, "  " + raw + " = load atomic i64, ptr " + p + " " + ord + ", align 8")
+        return core_llvm_value("Number", raw)
+    if name == "atomic_store_u32" or name == "atomic_store_u64":
+        let addr: TextList = core_llvm_emit_expr(list_get(expression.children, 0), lines, temp_serial, label_serial, strings, current, terminated, functions, defer_records, defer_stack, defer_depth)
+        let val: TextList = core_llvm_emit_expr(list_get(expression.children, 1), lines, temp_serial, label_serial, strings, current, terminated, functions, defer_records, defer_stack, defer_depth)
+        let ord: Text = core_llvm_atomic_order_ir(list_get(expression.children, 2).value)
+        let p: Text = core_llvm_temp(temp_serial)
+        list_push(lines, "  " + p + " = inttoptr i64 " + list_get(addr, 1) + " to ptr")
+        if name == "atomic_store_u32":
+            let tr: Text = core_llvm_temp(temp_serial)
+            list_push(lines, "  " + tr + " = trunc i64 " + list_get(val, 1) + " to i32")
+            list_push(lines, "  store atomic i32 " + tr + ", ptr " + p + " " + ord + ", align 4")
+        else:
+            list_push(lines, "  store atomic i64 " + list_get(val, 1) + ", ptr " + p + " " + ord + ", align 8")
+        return core_llvm_value("Unit", "")
+    if name == "atomic_fetch_add_u64" or name == "atomic_fetch_sub_u64" or name == "atomic_fetch_and_u64" or name == "atomic_fetch_or_u64" or name == "atomic_swap_u64":
+        let addr: TextList = core_llvm_emit_expr(list_get(expression.children, 0), lines, temp_serial, label_serial, strings, current, terminated, functions, defer_records, defer_stack, defer_depth)
+        let val: TextList = core_llvm_emit_expr(list_get(expression.children, 1), lines, temp_serial, label_serial, strings, current, terminated, functions, defer_records, defer_stack, defer_depth)
+        let ord: Text = core_llvm_atomic_order_ir(list_get(expression.children, 2).value)
+        var op: Text = "xchg"
+        if name == "atomic_fetch_add_u64": set op = "add"
+        elif name == "atomic_fetch_sub_u64": set op = "sub"
+        elif name == "atomic_fetch_and_u64": set op = "and"
+        elif name == "atomic_fetch_or_u64": set op = "or"
+        let p: Text = core_llvm_temp(temp_serial)
+        let res: Text = core_llvm_temp(temp_serial)
+        list_push(lines, "  " + p + " = inttoptr i64 " + list_get(addr, 1) + " to ptr")
+        list_push(lines, "  " + res + " = atomicrmw " + op + " ptr " + p + ", i64 " + list_get(val, 1) + " " + ord + ", align 8")
+        return core_llvm_value("Number", res)
+    if name == "atomic_cas_u64" or name == "atomic_cmpxchg_u64":
+        let addr: TextList = core_llvm_emit_expr(list_get(expression.children, 0), lines, temp_serial, label_serial, strings, current, terminated, functions, defer_records, defer_stack, defer_depth)
+        let exp_v: TextList = core_llvm_emit_expr(list_get(expression.children, 1), lines, temp_serial, label_serial, strings, current, terminated, functions, defer_records, defer_stack, defer_depth)
+        let des_v: TextList = core_llvm_emit_expr(list_get(expression.children, 2), lines, temp_serial, label_serial, strings, current, terminated, functions, defer_records, defer_stack, defer_depth)
+        let s_ord: Text = core_llvm_atomic_order_ir(list_get(expression.children, 3).value)
+        let f_ord: Text = core_llvm_atomic_order_ir(list_get(expression.children, 4).value)
+        let p: Text = core_llvm_temp(temp_serial)
+        let pair: Text = core_llvm_temp(temp_serial)
+        let out: Text = core_llvm_temp(temp_serial)
+        list_push(lines, "  " + p + " = inttoptr i64 " + list_get(addr, 1) + " to ptr")
+        list_push(lines, "  " + pair + " = cmpxchg ptr " + p + ", i64 " + list_get(exp_v, 1) + ", i64 " + list_get(des_v, 1) + " " + s_ord + " " + f_ord + ", align 8")
+        if name == "atomic_cas_u64":
+            list_push(lines, "  " + out + " = extractvalue { i64, i1 } " + pair + ", 1")
+            return core_llvm_value("Boolean", out)
+        list_push(lines, "  " + out + " = extractvalue { i64, i1 } " + pair + ", 0")
+        return core_llvm_value("Number", out)
+    if name == "atomic_fence":
+        let ord: Text = core_llvm_atomic_order_ir(list_get(expression.children, 0).value)
+        list_push(lines, "  fence " + ord)
+        return core_llvm_value("Unit", "")
+    if name == "compiler_fence":
+        let ord: Text = core_llvm_atomic_order_ir(list_get(expression.children, 0).value)
+        list_push(lines, "  fence syncscope(\"singlethread\") " + ord)
+        return core_llvm_value("Unit", "")
+    if core_yir_asm_builtin(name):
+        let tmpl: Text = core_llvm_escape_asm_text(list_get(expression.children, 0).value)
+        let cons: Text = core_llvm_escape_asm_text(list_get(expression.children, 1).value)
+        let args_buf: TextList = text_list()
+        var ai: Number = 2
+        while ai < list_count(expression.children):
+            let av: TextList = core_llvm_emit_expr(list_get(expression.children, ai), lines, temp_serial, label_serial, strings, current, terminated, functions, defer_records, defer_stack, defer_depth)
+            list_push(args_buf, "i64 " + list_get(av, 1))
+            set ai = ai + 1
+        let returns_val: Boolean = name == "asm_out1" or name == "asm_inout1" or name == "asm_inout2" or name == "asm_inout3"
+        if returns_val:
+            let r: Text = core_llvm_temp(temp_serial)
+            list_push(lines, "  " + r + " = call i64 asm sideeffect \"" + tmpl + "\", \"" + cons + "\"(" + text_join(args_buf, ", ") + ")")
+            return core_llvm_value("Number", r)
+        list_push(lines, "  call void asm sideeffect \"" + tmpl + "\", \"" + cons + "\"(" + text_join(args_buf, ", ") + ")")
+        return core_llvm_value("Unit", "")
+    if name == "bit_not":
+        let x: TextList = core_llvm_emit_expr(list_get(expression.children, 0), lines, temp_serial, label_serial, strings, current, terminated, functions, defer_records, defer_stack, defer_depth)
+        let r: Text = core_llvm_temp(temp_serial)
+        list_push(lines, "  " + r + " = xor i64 " + list_get(x, 1) + ", -1")
+        return core_llvm_value("Number", r)
+    if name == "bit_sar":
+        let lhs: TextList = core_llvm_emit_expr(list_get(expression.children, 0), lines, temp_serial, label_serial, strings, current, terminated, functions, defer_records, defer_stack, defer_depth)
+        let rhs: TextList = core_llvm_emit_expr(list_get(expression.children, 1), lines, temp_serial, label_serial, strings, current, terminated, functions, defer_records, defer_stack, defer_depth)
+        let m: Text = core_llvm_temp(temp_serial)
+        let r: Text = core_llvm_temp(temp_serial)
+        list_push(lines, "  " + m + " = and i64 " + list_get(rhs, 1) + ", 63")
+        list_push(lines, "  " + r + " = ashr i64 " + list_get(lhs, 1) + ", " + m)
+        return core_llvm_value("Number", r)
+    if name == "cpu_trap":
+        list_push(lines, "  call void @llvm.trap()")
+        return core_llvm_value("Unit", "")
+    if name == "addr_of_ref":
+        let ref_v: TextList = core_llvm_emit_expr(list_get(expression.children, 0), lines, temp_serial, label_serial, strings, current, terminated, functions, defer_records, defer_stack, defer_depth)
+        let addr_i: Text = core_llvm_temp(temp_serial)
+        list_push(lines, "  " + addr_i + " = ptrtoint ptr " + list_get(ref_v, 1) + " to i64")
+        return core_llvm_value("Number", addr_i)
+    if name == "addr_of_static":
+        let addr_i: Text = core_llvm_temp(temp_serial)
+        list_push(lines, "  " + addr_i + " = ptrtoint ptr " + expression.value2 + " to i64")
+        return core_llvm_value("Number", addr_i)
+    return text_list()
 
 fn core_llvm_emit_call_expr(expression: YirExpr, lines: TextList, temp_serial: TextList, label_serial: TextList, strings: TextList, current: TextList, terminated: TextList, functions: List[YirFunction], defer_records: List[YirStatement], defer_stack: TextList, defer_depth: TextList) -> TextList:
     let arena_metric: Text = core_llvm_arena_metric_symbol(expression.value)
@@ -3745,6 +4405,8 @@ fn core_llvm_emit_call_expr(expression: YirExpr, lines: TextList, temp_serial: T
         let result: Text = core_llvm_temp(temp_serial)
         list_push(lines, "  " + result + " = call i64 @" + arena_metric + "()")
         return core_llvm_value("Number", result)
+    let baremetal_result: TextList = core_llvm_emit_call_baremetal_expr(expression, lines, temp_serial, label_serial, strings, current, terminated, functions, defer_records, defer_stack, defer_depth)
+    if list_count(baremetal_result) > 0: return baremetal_result
     let view_result: TextList = core_llvm_emit_call_view_expr(expression, lines, temp_serial, label_serial, strings, current, terminated, functions, defer_records, defer_stack, defer_depth)
     if list_count(view_result) > 0: return view_result
     let fs_result: TextList = core_llvm_emit_call_fs_expr(expression, lines, temp_serial, label_serial, strings, current, terminated, functions, defer_records, defer_stack, defer_depth)
@@ -3974,15 +4636,23 @@ fn core_llvm_emit_expr(expression: YirExpr, lines: TextList, temp_serial: TextLi
         let base: TextList = core_llvm_emit_expr(list_get(expression.children, 0), lines, temp_serial, label_serial, strings, current, terminated, functions, defer_records, defer_stack, defer_depth)
         let base_type: Text = list_get(base, 0)
         let base_val: Text = list_get(base, 1)
+        let repr_tag: Text = core_llvm_strip_repr_prefix(expression.value2)
+        let is_packed_field: Boolean = text_starts_with(expression.value2, "p:")
         if core_yir_is_borrow_type(base_type) or core_yir_is_mut_borrow_type(base_type):
             let loaded: Text = core_llvm_temp(temp_serial)
             let shape_type: Text = core_llvm_type(core_yir_base_type(base_type))
-            list_push(lines, "  " + loaded + " = load " + shape_type + ", ptr " + base_val)
+            var load_align: Text = ""
+            if is_packed_field: set load_align = ", align 1"
+            list_push(lines, "  " + loaded + " = load " + shape_type + ", ptr " + base_val + load_align)
             let result: Text = core_llvm_temp(temp_serial)
             list_push(lines, "  " + result + " = extractvalue " + shape_type + " " + loaded + ", " + expression.value)
+            if repr_tag != "":
+                return core_llvm_value(expression.value_type, core_llvm_convert_from_repr_storage(repr_tag, expression.value_type, result, lines, temp_serial))
             return core_llvm_value(expression.value_type, result)
         let result: Text = core_llvm_temp(temp_serial)
         list_push(lines, "  " + result + " = extractvalue " + core_llvm_type(base_type) + " " + base_val + ", " + expression.value)
+        if repr_tag != "":
+            return core_llvm_value(expression.value_type, core_llvm_convert_from_repr_storage(repr_tag, expression.value_type, result, lines, temp_serial))
         return core_llvm_value(expression.value_type, result)
     if expression.kind == "index":
         let collection_expression: YirExpr = list_get(expression.children, 0)
@@ -4075,12 +4745,28 @@ fn core_llvm_emit_expr(expression: YirExpr, lines: TextList, temp_serial: TextLi
         return core_llvm_value(expression.value_type, list_pointer)
     if expression.kind == "shape_create":
         let shape_type: Text = core_llvm_type(expression.value_type)
+        let repr_tags_raw: Text = core_llvm_strip_repr_prefix(expression.value2)
+        let has_repr_tags: Boolean = expression.value2 != ""
+        let repr_tags: TextList = text_list()
+        if has_repr_tags and repr_tags_raw != "":
+            let split_tags: TextList = text_split(repr_tags_raw, ",")
+            var ti: Number = 0
+            while ti < list_count(split_tags):
+                list_push(repr_tags, list_get(split_tags, ti))
+                set ti = ti + 1
         var aggregate: Text = "undef"
         var field_index: Number = 0
         while field_index < list_count(expression.children):
             let field_value: TextList = core_llvm_emit_expr(list_get(expression.children, field_index), lines, temp_serial, label_serial, strings, current, terminated, functions, defer_records, defer_stack, defer_depth)
             let inserted: Text = core_llvm_temp(temp_serial)
-            list_push(lines, "  " + inserted + " = insertvalue " + shape_type + " " + aggregate + ", " + core_llvm_type(list_get(field_value, 0)) + " " + list_get(field_value, 1) + ", " + number_text(field_index))
+            var field_tag: Text = ""
+            if has_repr_tags and field_index < list_count(repr_tags):
+                set field_tag = list_get(repr_tags, field_index)
+            if field_tag != "":
+                let conv: TextList = core_llvm_convert_to_repr_storage(field_tag, list_get(field_value, 0), list_get(field_value, 1), lines, temp_serial)
+                list_push(lines, "  " + inserted + " = insertvalue " + shape_type + " " + aggregate + ", " + list_get(conv, 0) + " " + list_get(conv, 1) + ", " + number_text(field_index))
+            else:
+                list_push(lines, "  " + inserted + " = insertvalue " + shape_type + " " + aggregate + ", " + core_llvm_type(list_get(field_value, 0)) + " " + list_get(field_value, 1) + ", " + number_text(field_index))
             set aggregate = inserted
             set field_index = field_index + 1
         return core_llvm_value(expression.value_type, aggregate)
@@ -4884,7 +5570,9 @@ fn core_llvm_emit_stmt(statement: YirStatement, lines: TextList, temp_serial: Te
         return 0
     if statement.kind == "let" or statement.kind == "var":
         let value: TextList = core_llvm_emit_expr(statement.expression, lines, temp_serial, label_serial, strings, current, terminated, functions, defer_records, defer_stack, defer_depth)
-        list_push(lines, "  store " + core_llvm_type(statement.value_type) + " " + list_get(value, 1) + ", ptr " + statement.slot + source_comment)
+        var align_suffix: Text = ""
+        if statement.slot2 != "": set align_suffix = ", align " + statement.slot2
+        list_push(lines, "  store " + core_llvm_type(statement.value_type) + " " + list_get(value, 1) + ", ptr " + statement.slot + align_suffix + source_comment)
         return 0
     if statement.kind == "set":
         let value: TextList = core_llvm_emit_expr(statement.expression, lines, temp_serial, label_serial, strings, current, terminated, functions, defer_records, defer_stack, defer_depth)
@@ -4898,7 +5586,10 @@ fn core_llvm_emit_stmt(statement: YirStatement, lines: TextList, temp_serial: Te
         let parent_values: List[Text] = List[Text]()
         let path_count: Number = list_count(statement.field_path)
         var path_index: Number = 0
-        list_push(lines, "  " + current_value + " = load " + core_llvm_type(root_type) + ", ptr " + statement.slot)
+        let final_repr_tag: Text = core_llvm_strip_repr_prefix(statement.slot2)
+        var root_align_suffix: Text = ""
+        if text_starts_with(statement.slot2, "p:") and path_count == 1: set root_align_suffix = ", align 1"
+        list_push(lines, "  " + current_value + " = load " + core_llvm_type(root_type) + ", ptr " + statement.slot + root_align_suffix)
         while path_index + 1 < path_count:
             let step: YirFieldPathStep = list_get(statement.field_path, path_index)
             list_push(parent_values, current_value)
@@ -4909,7 +5600,11 @@ fn core_llvm_emit_stmt(statement: YirStatement, lines: TextList, temp_serial: Te
             set path_index = path_index + 1
         let final_step: YirFieldPathStep = list_get(statement.field_path, path_count - 1)
         let updated_value: Text = core_llvm_temp(temp_serial)
-        list_push(lines, "  " + updated_value + " = insertvalue " + core_llvm_type(current_type) + " " + current_value + ", " + core_llvm_type(statement.value_type) + " " + list_get(field_value, 1) + ", " + number_text(final_step.field_index))
+        if final_repr_tag != "":
+            let f_conv: TextList = core_llvm_convert_to_repr_storage(final_repr_tag, statement.value_type, list_get(field_value, 1), lines, temp_serial)
+            list_push(lines, "  " + updated_value + " = insertvalue " + core_llvm_type(current_type) + " " + current_value + ", " + list_get(f_conv, 0) + " " + list_get(f_conv, 1) + ", " + number_text(final_step.field_index))
+        else:
+            list_push(lines, "  " + updated_value + " = insertvalue " + core_llvm_type(current_type) + " " + current_value + ", " + core_llvm_type(statement.value_type) + " " + list_get(field_value, 1) + ", " + number_text(final_step.field_index))
         set current_value = updated_value
         set path_index = path_count - 2
         while path_index >= 0:
@@ -4919,7 +5614,7 @@ fn core_llvm_emit_stmt(statement: YirStatement, lines: TextList, temp_serial: Te
             list_push(lines, "  " + rebuilt_value + " = insertvalue " + core_llvm_type(step.parent_type) + " " + parent_value + ", " + core_llvm_type(step.field_type) + " " + current_value + ", " + number_text(step.field_index))
             set current_value = rebuilt_value
             set path_index = path_index - 1
-        list_push(lines, "  store " + core_llvm_type(root_type) + " " + current_value + ", ptr " + statement.slot + source_comment)
+        list_push(lines, "  store " + core_llvm_type(root_type) + " " + current_value + ", ptr " + statement.slot + root_align_suffix + source_comment)
         return 0
     if statement.kind == "say":
         let value: TextList = core_llvm_emit_expr(statement.expression, lines, temp_serial, label_serial, strings, current, terminated, functions, defer_records, defer_stack, defer_depth)
@@ -5459,7 +6154,7 @@ fn core_llvm_collect_expr_scratch(expression: YirExpr, scratch_types: TextList, 
             core_llvm_add_litbuf_type(item_type, count, lit_types, lit_counts)
         else:
             if count > 128: core_llvm_add_scratch_type(item_type, scratch_types)
-    if expression.kind == "call" and (expression.value == "bytes_from_text" or expression.value == "bytes_from_number" or expression.value == "secure_random_bytes" or expression.value == "bytes_slice" or expression.value == "bytes_concat" or expression.value == "rt_http_format_wire" or expression.value == "rt_web_format_wire"):
+    if expression.kind == "call" and (expression.value == "bytes_from_text" or expression.value == "bytes_from_number" or expression.value == "secure_random_bytes" or expression.value == "bytes_slice" or expression.value == "bytes_concat" or expression.value == "rt_http_format_wire" or expression.value == "rt_web_format_wire" or expression.value == "rt_ffi_mem_read_bytes"):
         core_llvm_add_scratch_type("Bytes", scratch_types)
     if expression.kind == "call" and expression.value == "bytes_to_text_checked":
         core_llvm_add_scratch_type("Text", scratch_types)
@@ -5556,7 +6251,7 @@ fn core_llvm_collect_hoisted_read_slots(block: List[YirStatement], function_body
         set index = index + 1
     return 0
 
-fn core_llvm_collect_slots(block: List[YirStatement], slots: TextList, types: TextList, functions: List[YirFunction]) -> Number:
+fn core_llvm_collect_slots(block: List[YirStatement], slots: TextList, types: TextList, aligns: TextList, functions: List[YirFunction]) -> Number:
     var index: Number = 0
     while index < list_count(block):
         let statement: YirStatement = list_get(block, index)
@@ -5566,45 +6261,59 @@ fn core_llvm_collect_slots(block: List[YirStatement], slots: TextList, types: Te
             while read_view_index < list_count(read_view_candidates):
                 list_push(slots, core_llvm_read_view_slot(statement, read_view_index))
                 list_push(types, "YazaListBorrowV1")
+                list_push(aligns, "")
                 set read_view_index = read_view_index + 1
             let mut_view_candidates: List[YirExpr] = core_llvm_while_mut_view_candidates(statement, functions)
             var mut_view_index: Number = 0
             while mut_view_index < list_count(mut_view_candidates):
                 list_push(slots, core_llvm_mut_view_slot(statement, mut_view_index))
                 list_push(types, "YazaListMutableBorrowV1")
+                list_push(aligns, "")
                 set mut_view_index = mut_view_index + 1
             let nested_mut_view_candidates: List[YirExpr] = core_llvm_while_nested_mut_view_candidates(statement, functions)
             var nested_mut_view_index: Number = 0
             while nested_mut_view_index < list_count(nested_mut_view_candidates):
                 list_push(slots, core_llvm_nested_mut_view_slot(statement, nested_mut_view_index))
                 list_push(types, "YazaListNestedMutableBorrowV1")
+                list_push(aligns, "")
                 list_push(slots, core_llvm_nested_mut_active_slot(core_llvm_nested_mut_view_slot(statement, nested_mut_view_index)))
                 list_push(types, "Int32")
+                list_push(aligns, "")
                 set nested_mut_view_index = nested_mut_view_index + 1
         if statement.kind == "let" or statement.kind == "var" or statement.kind == "for_range" or statement.kind == "for_each" or statement.kind == "arena_scope" or (statement.kind == "match_expr" and (statement.slot2 == "let" or statement.slot2 == "var")):
             list_push(slots, statement.slot)
             if statement.kind == "arena_scope":
                 list_push(types, "YazaArenaScopeV1")
+                list_push(aligns, "")
                 list_push(slots, statement.slot + ".storage")
                 list_push(types, "YazaArenaScopeStorageV1")
-            else: list_push(types, statement.value_type)
+                list_push(aligns, "")
+            else:
+                list_push(types, statement.value_type)
+                if statement.kind == "let" or statement.kind == "var":
+                    list_push(aligns, statement.slot2)
+                else:
+                    list_push(aligns, "")
             if statement.kind == "for_each":
                 list_push(slots, statement.slot2)
                 list_push(types, "Number")
+                list_push(aligns, "")
                 list_push(slots, statement.slot + ".borrow")
                 list_push(types, "YazaListBorrowV1")
+                list_push(aligns, "")
         if statement.kind == "defer":
             var argument_index: Number = 0
             while argument_index < list_count(statement.expression.children):
                 let argument: YirExpr = list_get(statement.expression.children, argument_index)
                 list_push(slots, statement.slot + ".arg." + number_text(argument_index))
                 list_push(types, argument.value_type)
+                list_push(aligns, "")
                 set argument_index = argument_index + 1
-        core_llvm_collect_slots(statement.body, slots, types, functions)
-        core_llvm_collect_slots(statement.alternate, slots, types, functions)
+        core_llvm_collect_slots(statement.body, slots, types, aligns, functions)
+        core_llvm_collect_slots(statement.alternate, slots, types, aligns, functions)
         var branch_index: Number = 0
         while branch_index < list_count(statement.branches):
-            core_llvm_collect_slots(list_get(statement.branches, branch_index).body, slots, types, functions)
+            core_llvm_collect_slots(list_get(statement.branches, branch_index).body, slots, types, aligns, functions)
             set branch_index = branch_index + 1
         var arm_index: Number = 0
         while arm_index < list_count(statement.match_arms):
@@ -5614,8 +6323,9 @@ fn core_llvm_collect_slots(block: List[YirStatement], slots: TextList, types: Te
                 let binding: YirMatchBinding = list_get(arm.bindings, binding_index)
                 list_push(slots, binding.slot)
                 list_push(types, binding.value_type)
+                list_push(aligns, "")
                 set binding_index = binding_index + 1
-            core_llvm_collect_slots(arm.body, slots, types, functions)
+            core_llvm_collect_slots(arm.body, slots, types, aligns, functions)
             set arm_index = arm_index + 1
         set index = index + 1
     return 0
@@ -5623,14 +6333,20 @@ fn core_llvm_collect_slots(block: List[YirStatement], slots: TextList, types: Te
 fn core_llvm_emit_allocas(block: List[YirStatement], lines: TextList, functions: List[YirFunction]) -> Number:
     let slots: TextList = text_list()
     let types: TextList = text_list()
-    core_llvm_collect_slots(block, slots, types, functions)
+    let aligns: TextList = text_list()
+    core_llvm_collect_slots(block, slots, types, aligns, functions)
+    let hoisted_start: Number = list_count(slots)
     core_llvm_collect_hoisted_read_slots(block, block, slots, types, functions)
+    while list_count(aligns) < list_count(slots):
+        list_push(aligns, "")
     var index: Number = 0
     while index < list_count(slots):
         if list_get(types, index) == "YazaArenaScopeStorageV1":
             list_push(lines, "  " + list_get(slots, index) + " = alloca [512 x i8], align 16")
         else:
-            list_push(lines, "  " + list_get(slots, index) + " = alloca " + core_llvm_type(list_get(types, index)))
+            var align_suffix: Text = ""
+            if list_get(aligns, index) != "": set align_suffix = ", align " + list_get(aligns, index)
+            list_push(lines, "  " + list_get(slots, index) + " = alloca " + core_llvm_type(list_get(types, index)) + align_suffix)
         if list_get(types, index) == "YazaListBorrowV1":
             list_push(lines, "  store %yaza.list.borrow zeroinitializer, ptr " + list_get(slots, index))
         if list_get(types, index) == "YazaListNestedReadBorrowV1":
@@ -5649,7 +6365,9 @@ fn core_llvm_emit_allocas(block: List[YirStatement], lines: TextList, functions:
 
 fn core_llvm_emit_function(function: YirFunction, lines: TextList, strings: TextList, functions: List[YirFunction], program_body: List[YirStatement]) -> Number:
     let function_read_views: List[YirExpr] = core_llvm_function_read_view_candidates(function, functions)
-    var signature: Text = "define internal " + core_llvm_type(function.return_type) + " @yaza.core.fn." + function.name + "("
+    var linkage: Text = "define internal "
+    if function.is_no_mangle or function.export_name != "": set linkage = "define "
+    var signature: Text = linkage + core_llvm_type(function.return_type) + " " + core_llvm_function_symbol(function) + "("
     var index: Number = 0
     while index < list_count(function.parameters):
         let parameter: YirParameter = list_get(function.parameters, index)
@@ -5668,7 +6386,13 @@ fn core_llvm_emit_function(function: YirFunction, lines: TextList, strings: Text
         else:
             set signature = signature + "ptr " + core_llvm_function_read_view_argument(hidden_read_index)
         set hidden_read_index = hidden_read_index + 1
-    list_push(lines, signature + ") {")
+    var fn_attrs: Text = ""
+    if core_llvm_is_freestanding():
+        if function.is_naked: set fn_attrs = fn_attrs + " #1"
+        else: set fn_attrs = fn_attrs + " #0"
+    if function.section_name != "": set fn_attrs = fn_attrs + " section \"" + function.section_name + "\""
+    if function.align_bytes > 0: set fn_attrs = fn_attrs + " align " + number_text(function.align_bytes)
+    list_push(lines, signature + ")" + fn_attrs + " {")
     list_push(lines, "entry:")
     core_llvm_emit_allocas(function.body, lines, functions)
     core_llvm_emit_list_view_parameter_caches(function.parameters, lines)
@@ -5783,11 +6507,20 @@ fn core_llvm_render_shape_types(shapes: List[HirShape], variants: List[HirVarian
     while shape_index < list_count(shapes):
         let shape: HirShape = list_get(shapes, shape_index)
         let field_types: TextList = text_list()
+        let is_repr: Boolean = core_yir_shape_is_repr(shape)
         var field_index: Number = 0
         while field_index < list_count(shape.fields):
-            list_push(field_types, core_llvm_type(list_get(shape.fields, field_index).value_type))
+            let fld: HirField = list_get(shape.fields, field_index)
+            var ft: Text = core_llvm_type(fld.value_type)
+            if is_repr:
+                let rtag: Text = core_yir_repr_field_tag(fld)
+                if rtag != "": set ft = core_llvm_repr_storage_type(rtag)
+            list_push(field_types, ft)
             set field_index = field_index + 1
-        list_push(output, "%yaza.shape." + shape.name + " = type { " + text_join(field_types, ", ") + " }\n")
+        if shape.is_packed:
+            list_push(output, "%yaza.shape." + shape.name + " = type <{ " + text_join(field_types, ", ") + " }>\n")
+        else:
+            list_push(output, "%yaza.shape." + shape.name + " = type { " + text_join(field_types, ", ") + " }\n")
         set shape_index = shape_index + 1
     var variant_index: Number = 0
     while variant_index < list_count(variants):
@@ -5837,7 +6570,7 @@ fn core_llvm_request_failfast_builtin(expression: YirExpr) -> Text:
     if name == "text_list" or name == "list_new": return name + " allocates a typed List"
     if name == "text_split" or name == "text_lines" or name == "text_trim" or name == "text_join" or name == "text_slice": return name + " allocates Text/List storage"
     if name == "number_text" or name == "int32_text" or name == "float64_text": return name + " allocates formatted Text"
-    if name == "bytes_from_text" or name == "bytes_from_number" or name == "secure_random_bytes" or name == "bytes_slice" or name == "bytes_concat" or name == "rt_http_format_wire" or name == "rt_web_format_wire": return name + " allocates Bytes storage"
+    if name == "bytes_from_text" or name == "bytes_from_number" or name == "secure_random_bytes" or name == "bytes_slice" or name == "bytes_concat" or name == "rt_http_format_wire" or name == "rt_web_format_wire" or name == "rt_ffi_mem_read_bytes": return name + " allocates Bytes storage"
     if name == "bytes_to_text" or name == "bytes_to_text_checked": return name + " allocates converted Text"
     return ""
 
@@ -6084,8 +6817,8 @@ fn core_llvm_render_module_suffix(program: YirProgram, lines: TextList, strings:
     let extra_declarations: Text = "declare ptr @yaza_bytes_v1_to_text(ptr, i64)\ndeclare i64 @yaza_bytes_v1_zeroize(ptr, i64)\ndeclare i32 @yaza_rt_v1_module_text_input_copy(ptr, ptr)\ndeclare i32 @yaza_rt_v1_module_bytes_input_copy(ptr, ptr)\ndeclare ptr @yaza_rt_v1_try_text_concat(ptr, ptr)\ndeclare i32 @yaza_rt_v1_try_text_repeat(ptr, i64, ptr)\ndeclare ptr @yaza_rt_v1_text_repeat_count_error()\ndeclare ptr @yaza_rt_v1_text_repeat_size_error()\ndeclare i32 @yaza_rt_v1_try_number_parse(ptr, ptr)\ndeclare i32 @yaza_rt_v1_try_int32_parse(ptr, ptr)\ndeclare i32 @yaza_rt_v1_try_float64_parse(ptr, ptr)\ndeclare ptr @yaza_rt_v1_try_text_join(ptr, ptr)\ndeclare i32 @yaza_rt_v1_try_text_slice(ptr, i64, i64, ptr)\ndeclare ptr @yaza_rt_v1_text_slice_range_error()\ndeclare ptr @yaza_rt_v1_try_number_text(i64)\ndeclare ptr @yaza_rt_v1_try_int32_text(i32)\ndeclare ptr @yaza_rt_v1_try_float64_text(double)\ndeclare ptr @yaza_rt_v1_text_allocation_error()\ndeclare i64 @yaza_rt_v1_exit(i64)\ndeclare ptr @yaza_rt_v1_scope_enter(i64)\ndeclare ptr @yaza_rt_v1_scope_enter_inplace(i64, ptr, i64)\ndeclare i32 @yaza_rt_v1_scope_leave(ptr)\ndeclare i32 @yaza_rt_v1_file_exists(ptr)\ndeclare i32 @yaza_rt_v1_is_directory(ptr)\ndeclare ptr @yaza_rt_v1_file_read(ptr)\ndeclare i64 @yaza_rt_v1_file_write(ptr, ptr)\ndeclare i64 @yaza_rt_v1_file_remove(ptr)\ndeclare i64 @yaza_rt_v1_directory_create(ptr)\ndeclare ptr @yaza_rt_v1_directory_list(ptr)\ndeclare ptr @yaza_rt_v1_temp_directory()\ndeclare i64 @yaza_rt_v1_test_temp_directory_remove(ptr)\ndeclare i64 @yaza_rt_v1_env_set(ptr, ptr)\ndeclare i64 @yaza_rt_v1_process(ptr, ptr)\ndeclare i64 @yaza_rt_v1_monotonic_ms()\ndeclare i64 @yaza_rt_v1_monotonic_ns()\ndeclare ptr @yaza_rt_v1_executable_path()\ndeclare ptr @yaza_rt_v1_os_platform()\ndeclare ptr @yaza_rt_v1_os_arch()\n"
     let processor_declaration: Text = "declare i64 @yaza_rt_v1_processor_count()\n"
     let vfs_declarations: Text = "declare i32 @yaza_vfs_v1_root_open(ptr, ptr, ptr)\ndeclare i32 @yaza_vfs_v1_open_read(i64, ptr, ptr, ptr)\ndeclare i32 @yaza_vfs_v1_open_read_public(i64, ptr, ptr, ptr)\ndeclare i32 @yaza_vfs_v1_open_rw(i64, ptr, ptr, ptr)\ndeclare i32 @yaza_vfs_v1_create_exclusive(i64, ptr, ptr, ptr)\ndeclare i32 @yaza_vfs_v1_list_names(i64, ptr, ptr)\ndeclare i32 @yaza_vfs_v1_lock_exclusive(i64, ptr, ptr, ptr)\ndeclare i32 @yaza_vfs_v1_lock_shared(i64, ptr, ptr, ptr)\ndeclare i32 @yaza_vfs_v1_file_size(i64, ptr, ptr)\ndeclare i32 @yaza_vfs_v1_read_exact(i64, i64, i64, ptr, ptr)\ndeclare i32 @yaza_vfs_v1_write_exact(i64, i64, ptr, ptr, ptr)\ndeclare i32 @yaza_vfs_v1_truncate(i64, i64, ptr)\ndeclare i32 @yaza_vfs_v1_preallocate(i64, i64, ptr)\ndeclare i32 @yaza_vfs_v1_sync(i64, ptr)\ndeclare i32 @yaza_vfs_v1_sync_directory(i64, ptr)\ndeclare i32 @yaza_vfs_v1_remove(i64, ptr, ptr)\ndeclare i32 @yaza_vfs_v1_rename(i64, ptr, ptr, ptr)\ndeclare i32 @yaza_vfs_v1_close(i64, ptr)\n"
-    let net_declarations: Text = "declare i32 @yaza_net_v1_listen(ptr, i64, i64, ptr, ptr)\ndeclare i32 @yaza_net_v1_connect(ptr, i64, i64, ptr, ptr)\ndeclare i32 @yaza_net_v1_accept(i64, i64, ptr, ptr)\ndeclare i32 @yaza_net_v1_read(i64, i64, i64, ptr, ptr)\ndeclare i32 @yaza_net_v1_write(i64, ptr, i64, ptr, ptr)\ndeclare i32 @yaza_net_v1_close(i64, ptr)\ndeclare i32 @yaza_net_v1_pair_create(ptr, ptr)\ndeclare i32 @yaza_net_v1_pair_peer(i64, ptr, ptr)\ndeclare i32 @yaza_net_v1_peer_is_loopback(i64, ptr)\ndeclare i32 @yaza_net_v1_peer_ip_bytes(i64, ptr, ptr)\ndeclare i32 @yaza_net_v1_tls_is_active(i64, ptr)\ndeclare i32 @yaza_net_v1_tls_client_with_ca(i64, ptr, ptr, i64, ptr)\ndeclare i32 @yaza_net_v1_pg_set_cancel_key(i64, i64, i64, ptr)\ndeclare i32 @yaza_net_v1_pg_cancel(i64, i64, ptr)\ndeclare i32 @yaza_net_v1_https_request(ptr, ptr, ptr, ptr, i64, i64, ptr, ptr)\ndeclare i32 @yaza_net_v1_http_client_request(ptr, ptr, ptr, ptr, i64, i64, i64, ptr, ptr)\ndeclare i32 @yaza_net_v1_smtp_secure_send(ptr, ptr, ptr, ptr, ptr, ptr, ptr, i64, ptr)\ndeclare i32 @yaza_reactor_v1_server_create(ptr, i64, i64, i64, ptr, ptr)\ndeclare i32 @yaza_reactor_v1_server_set_direct(i64, i64, ptr)\ndeclare i32 @yaza_reactor_v1_server_set_limits(i64, i64, i64, i64, i64, i64, i64, ptr)\ndeclare i32 @yaza_reactor_v1_server_set_default_profile(i64, i64, i64, i64, i64, i64, ptr)\ndeclare i32 @yaza_reactor_v1_server_add_profile(i64, ptr, i64, i64, i64, i64, i64, i64, ptr, ptr)\ndeclare i32 @yaza_reactor_v1_server_set_profile_work_units(i64, i64, i64, ptr)\ndeclare i32 @yaza_reactor_v1_server_add_route_group(i64, i64, i64, i64, i64, i64, i64, i64, ptr, ptr)\ndeclare i32 @yaza_reactor_v1_server_bind_route(i64, ptr, ptr, i64, i64, i64, ptr)\ndeclare i32 @yaza_reactor_v1_server_start(i64, ptr)\ndeclare i32 @yaza_reactor_v1_server_port(i64, ptr, ptr)\ndeclare i32 @yaza_reactor_v1_server_next_request(i64, i64, ptr, ptr)\ndeclare i32 @yaza_reactor_v1_req_raw(i64, ptr, ptr)\ndeclare i32 @yaza_reactor_v1_req_peer_ip_bytes(i64, ptr, ptr)\ndeclare i32 @yaza_reactor_v1_req_arena_budget(i64, ptr, ptr)\ndeclare i32 @yaza_reactor_v1_req_render_budget(i64, ptr, ptr)\ndeclare i32 @yaza_reactor_v1_req_work_units(i64, ptr, ptr)\ndeclare i32 @yaza_reactor_v1_req_respond(i64, ptr, i64, ptr)\ndeclare i32 @yaza_reactor_v1_server_stop(i64, i64, ptr)\ndeclare i32 @yaza_reactor_v1_server_metrics_prom(i64, ptr, ptr)\ndeclare ptr @yaza_rt_v1_json_escape_fast(ptr)\ndeclare ptr @yaza_rt_v1_html_escape_fast(ptr)\ndeclare i32 @yaza_rt_v1_html_escape_strict(ptr, ptr, ptr)\ndeclare i64 @yaza_rt_v1_tbuf_new(i64)\ndeclare i64 @yaza_rt_v1_tbuf_push(i64, ptr)\ndeclare i64 @yaza_rt_v1_tbuf_push_num(i64, i64)\ndeclare i64 @yaza_rt_v1_tbuf_push_json(i64, ptr)\ndeclare i64 @yaza_rt_v1_tbuf_push_html(i64, ptr)\ndeclare ptr @yaza_rt_v1_tbuf_finish(i64)\ndeclare i32 @yaza_rt_v1_http_wants_close(ptr, i64)\ndeclare i32 @yaza_rt_v1_http_parse_meta(ptr, i64, ptr, ptr)\ndeclare void @yaza_rt_v1_http_format_wire(i64, ptr, ptr, ptr, i64, ptr, i64, ptr, ptr, ptr)\ndeclare void @yaza_rt_v1_web_format_wire(i64, ptr, ptr, ptr, i64, ptr, ptr, ptr, ptr, i64, ptr)\n"
-    let bytes_declarations: Text = "declare ptr @yaza_text_v1_split(ptr, ptr)\ndeclare void @yaza_bytes_v1_from_text(ptr, ptr)\ndeclare i32 @yaza_bytes_v1_try_from_text(ptr, ptr, ptr)\ndeclare i32 @yaza_bytes_v1_try_new_zeroed(i64, ptr, ptr)\ndeclare void @yaza_bytes_v1_from_number(i64, ptr)\ndeclare i32 @yaza_bytes_v1_try_from_number(i64, ptr, ptr)\ndeclare void @yaza_bytes_v1_secure_random(i64, ptr)\ndeclare i32 @yaza_bytes_v1_try_secure_random(i64, ptr, ptr)\ndeclare void @yaza_bytes_v1_slice(ptr, i64, i64, i64, ptr)\ndeclare i32 @yaza_bytes_v1_try_slice(ptr, i64, i64, i64, ptr, ptr)\ndeclare void @yaza_bytes_v1_concat(ptr, i64, ptr, i64, ptr)\ndeclare i32 @yaza_bytes_v1_try_concat(ptr, i64, ptr, i64, ptr, ptr)\ndeclare i32 @yaza_bytes_v1_equal(ptr, i64, ptr, i64)\ndeclare i32 @yaza_bytes_v1_equal_constant_time(ptr, i64, ptr, i64)\ndeclare i32 @yaza_bytes_v1_to_text_checked(ptr, i64, ptr)\ndeclare i32 @yaza_bytes_v1_try_to_text(ptr, i64, ptr, ptr)\ndeclare i32 @yaza_bytes_v1_from_text_bounded(ptr, i64, ptr, ptr)\ndeclare i32 @yaza_bytes_v1_join(ptr, ptr, ptr)\ndeclare i32 @yaza_bytes_v1_try_copy(ptr, i64, i64, ptr, i64)\ndeclare i64 @yaza_bytes_v1_crc32c(ptr, i64)\ndeclare i64 @yaza_bytes_v1_crc32c_zeroed_range(ptr, i64, i64, i64)\ndeclare i64 @yaza_bytes_v1_ydbv1_checksum(ptr, i64)\ndeclare i64 @yaza_bytes_v1_ydbv1_checksum_zeroed_range(ptr, i64, i64, i64)\ndeclare i64 @yaza_bytes_v1_ydbv1_leaf_direct_agg(ptr, i64, ptr, i64)\ndeclare void @yaza_crypto_v1_sha256(ptr, i64, ptr)\ndeclare void @yaza_crypto_v1_hmac_sha256(ptr, i64, ptr, i64, ptr)\ndeclare i32 @yaza_crypto_v1_pbkdf2_sha256(ptr, i64, ptr, i64, i64, i64, ptr, ptr)\ndeclare i32 @yaza_crypto_v1_argon2id_hash(ptr, i64, ptr, i64, ptr, ptr)\ndeclare i32 @yaza_crypto_v1_argon2id_verify(ptr, i64, ptr)\ndeclare i32 @yaza_crypto_v1_argon2id_hash_format_is_current(ptr)\n"
+    let net_declarations: Text = "declare i32 @yaza_net_v1_listen(ptr, i64, i64, ptr, ptr)\ndeclare i32 @yaza_net_v1_connect(ptr, i64, i64, ptr, ptr)\ndeclare i32 @yaza_net_v1_accept(i64, i64, ptr, ptr)\ndeclare i32 @yaza_net_v1_read(i64, i64, i64, ptr, ptr)\ndeclare i32 @yaza_net_v1_write(i64, ptr, i64, ptr, ptr)\ndeclare i32 @yaza_net_v1_close(i64, ptr)\ndeclare i32 @yaza_net_v1_pair_create(ptr, ptr)\ndeclare i32 @yaza_net_v1_pair_peer(i64, ptr, ptr)\ndeclare i32 @yaza_net_v1_peer_is_loopback(i64, ptr)\ndeclare i32 @yaza_net_v1_peer_ip_bytes(i64, ptr, ptr)\ndeclare i32 @yaza_net_v1_tls_is_active(i64, ptr)\ndeclare i32 @yaza_net_v1_tls_client_with_ca(i64, ptr, ptr, i64, ptr)\ndeclare i32 @yaza_net_v1_tls_server_upgrade(i64, ptr, ptr, ptr, i64, ptr)\ndeclare i32 @yaza_net_v1_tls_client_mtls(i64, ptr, ptr, ptr, ptr, i64, ptr)\ndeclare i32 @yaza_net_v1_pg_set_cancel_key(i64, i64, i64, ptr)\ndeclare i32 @yaza_net_v1_pg_cancel(i64, i64, ptr)\ndeclare i32 @yaza_net_v1_https_request(ptr, ptr, ptr, ptr, i64, i64, ptr, ptr)\ndeclare i32 @yaza_net_v1_http_client_request(ptr, ptr, ptr, ptr, i64, i64, i64, ptr, ptr)\ndeclare i32 @yaza_net_v1_smtp_secure_send(ptr, ptr, ptr, ptr, ptr, ptr, ptr, i64, ptr)\ndeclare i32 @yaza_reactor_v1_server_create(ptr, i64, i64, i64, ptr, ptr)\ndeclare i32 @yaza_reactor_v1_server_set_direct(i64, i64, ptr)\ndeclare i32 @yaza_reactor_v1_server_set_limits(i64, i64, i64, i64, i64, i64, i64, ptr)\ndeclare i32 @yaza_reactor_v1_server_set_default_profile(i64, i64, i64, i64, i64, i64, ptr)\ndeclare i32 @yaza_reactor_v1_server_add_profile(i64, ptr, i64, i64, i64, i64, i64, i64, ptr, ptr)\ndeclare i32 @yaza_reactor_v1_server_set_profile_work_units(i64, i64, i64, ptr)\ndeclare i32 @yaza_reactor_v1_server_add_route_group(i64, i64, i64, i64, i64, i64, i64, i64, ptr, ptr)\ndeclare i32 @yaza_reactor_v1_server_bind_route(i64, ptr, ptr, i64, i64, i64, ptr)\ndeclare i32 @yaza_reactor_v1_server_start(i64, ptr)\ndeclare i32 @yaza_reactor_v1_server_port(i64, ptr, ptr)\ndeclare i32 @yaza_reactor_v1_server_next_request(i64, i64, ptr, ptr)\ndeclare i32 @yaza_reactor_v1_req_raw(i64, ptr, ptr)\ndeclare i32 @yaza_reactor_v1_req_peer_ip_bytes(i64, ptr, ptr)\ndeclare i32 @yaza_reactor_v1_req_arena_budget(i64, ptr, ptr)\ndeclare i32 @yaza_reactor_v1_req_render_budget(i64, ptr, ptr)\ndeclare i32 @yaza_reactor_v1_req_work_units(i64, ptr, ptr)\ndeclare i32 @yaza_reactor_v1_req_respond(i64, ptr, i64, ptr)\ndeclare i32 @yaza_reactor_v1_server_stop(i64, i64, ptr)\ndeclare i32 @yaza_reactor_v1_server_metrics_prom(i64, ptr, ptr)\ndeclare ptr @yaza_rt_v1_json_escape_fast(ptr)\ndeclare ptr @yaza_rt_v1_html_escape_fast(ptr)\ndeclare i32 @yaza_rt_v1_html_escape_strict(ptr, ptr, ptr)\ndeclare i64 @yaza_rt_v1_tbuf_new(i64)\ndeclare i64 @yaza_rt_v1_tbuf_push(i64, ptr)\ndeclare i64 @yaza_rt_v1_tbuf_push_num(i64, i64)\ndeclare i64 @yaza_rt_v1_tbuf_push_json(i64, ptr)\ndeclare i64 @yaza_rt_v1_tbuf_push_html(i64, ptr)\ndeclare ptr @yaza_rt_v1_tbuf_finish(i64)\ndeclare i32 @yaza_rt_v1_http_wants_close(ptr, i64)\ndeclare i32 @yaza_rt_v1_http_parse_meta(ptr, i64, ptr, ptr)\ndeclare void @yaza_rt_v1_http_format_wire(i64, ptr, ptr, ptr, i64, ptr, i64, ptr, ptr, ptr)\ndeclare void @yaza_rt_v1_web_format_wire(i64, ptr, ptr, ptr, i64, ptr, ptr, ptr, ptr, i64, ptr)\n"
+    let bytes_declarations: Text = "declare ptr @yaza_text_v1_split(ptr, ptr)\ndeclare void @yaza_bytes_v1_from_text(ptr, ptr)\ndeclare i32 @yaza_bytes_v1_try_from_text(ptr, ptr, ptr)\ndeclare i32 @yaza_bytes_v1_try_new_zeroed(i64, ptr, ptr)\ndeclare void @yaza_bytes_v1_from_number(i64, ptr)\ndeclare i32 @yaza_bytes_v1_try_from_number(i64, ptr, ptr)\ndeclare void @yaza_bytes_v1_secure_random(i64, ptr)\ndeclare i32 @yaza_bytes_v1_try_secure_random(i64, ptr, ptr)\ndeclare void @yaza_bytes_v1_slice(ptr, i64, i64, i64, ptr)\ndeclare i32 @yaza_bytes_v1_try_slice(ptr, i64, i64, i64, ptr, ptr)\ndeclare void @yaza_bytes_v1_concat(ptr, i64, ptr, i64, ptr)\ndeclare i32 @yaza_bytes_v1_try_concat(ptr, i64, ptr, i64, ptr, ptr)\ndeclare i32 @yaza_bytes_v1_equal(ptr, i64, ptr, i64)\ndeclare i32 @yaza_bytes_v1_equal_constant_time(ptr, i64, ptr, i64)\ndeclare i32 @yaza_bytes_v1_to_text_checked(ptr, i64, ptr)\ndeclare i32 @yaza_bytes_v1_try_to_text(ptr, i64, ptr, ptr)\ndeclare i32 @yaza_bytes_v1_from_text_bounded(ptr, i64, ptr, ptr)\ndeclare i32 @yaza_bytes_v1_join(ptr, ptr, ptr)\ndeclare i32 @yaza_bytes_v1_try_copy(ptr, i64, i64, ptr, i64)\ndeclare i64 @yaza_bytes_v1_crc32c(ptr, i64)\ndeclare i64 @yaza_bytes_v1_crc32c_zeroed_range(ptr, i64, i64, i64)\ndeclare i64 @yaza_bytes_v1_crc32_ieee(ptr, i64)\ndeclare i64 @yaza_bytes_v1_ydbv1_checksum(ptr, i64)\ndeclare i64 @yaza_bytes_v1_ydbv1_checksum_zeroed_range(ptr, i64, i64, i64)\ndeclare i64 @yaza_bytes_v1_ydbv1_leaf_direct_agg(ptr, i64, ptr, i64)\ndeclare ptr @yaza_accel_v1_backend_info()\ndeclare i64 @yaza_accel_v1_matmul_f64(ptr, ptr, ptr, ptr)\ndeclare i64 @yaza_accel_v1_matmul_f32_bytes(ptr, i64, ptr, i64, ptr, i64, ptr)\ndeclare void @yaza_crypto_v1_sha256(ptr, i64, ptr)\ndeclare void @yaza_crypto_v1_hmac_sha256(ptr, i64, ptr, i64, ptr)\ndeclare i32 @yaza_crypto_v1_pbkdf2_sha256(ptr, i64, ptr, i64, i64, i64, ptr, ptr)\ndeclare i32 @yaza_crypto_v1_argon2id_hash(ptr, i64, ptr, i64, ptr, ptr)\ndeclare i32 @yaza_crypto_v1_argon2id_verify(ptr, i64, ptr)\ndeclare i32 @yaza_crypto_v1_argon2id_hash_format_is_current(ptr)\n"
     let list_iter_declarations: Text = "declare void @yaza_list_v1_iter_begin_typed(ptr, ptr, i64, ptr)\ndeclare i64 @yaza_list_v1_iter_count(ptr)\ndeclare i32 @yaza_list_v1_iter_get_typed(ptr, i64, ptr)\ndeclare void @yaza_list_v1_iter_end(ptr)\ndeclare void @yaza_list_v1_read_begin_typed(ptr, ptr, i64, ptr)\ndeclare i32 @yaza_list_v1_read_get_typed(ptr, i64, ptr)\ndeclare void @yaza_list_v1_read_end(ptr)\ndeclare void @yaza_list_v1_mut_begin_typed(ptr, ptr, i64, ptr)\ndeclare void @yaza_list_v1_mut_end(ptr)\ndeclare i32 @yaza_list_v1_nested_mut_begin_typed(ptr, ptr, i64, ptr, i64, ptr)\ndeclare void @yaza_list_v1_nested_mut_end(ptr)\n"
     let list_read_share_declarations: Text = "declare ptr @yaza_list_v1_read_begin_or_share_typed(ptr, ptr, i64, ptr, ptr)\ndeclare void @yaza_list_v1_read_release_shared(ptr, ptr)\ndeclare ptr @yaza_list_v1_nested_read_begin_or_share_typed(ptr, ptr, i64, ptr, i64, ptr, ptr)\ndeclare void @yaza_list_v1_nested_read_end(ptr)\ndeclare void @yaza_list_v1_nested_read_release_shared(ptr, ptr)\ndeclare void @yaza_list_v1_read_fail_bounds(ptr, i64)\n"
     let fallible_list_declarations: Text = "declare ptr @yaza_list_v1_try_create_typed(ptr, i64)\ndeclare ptr @yaza_list_v1_try_create_from_buffer_typed(ptr, i64, i64, ptr)\ndeclare ptr @yaza_rt_v1_list_allocation_error()\n"
@@ -6098,13 +6831,13 @@ fn core_llvm_render_module_suffix(program: YirProgram, lines: TextList, strings:
     let fallback_message: Text = "Could not allocate Bytes in the active arena"
     let list_view_declarations: Text = "declare ptr @yaza_list_v1_read_view_begin_typed(ptr, ptr, i64)\ndeclare ptr @yaza_list_v1_read_view_prefix_typed(ptr, ptr, i64, i64)\ndeclare i64 @yaza_list_v1_read_view_count(ptr)\ndeclare void @yaza_list_v1_read_view_end(ptr)\n"
     let concurrency_declarations: Text = "declare i64 @yaza_rt_v1_unix_ms()\ndeclare i32 @yaza_rt_v1_sleep_ms(i64)\ndeclare i32 @yaza_rt_v1_yield()\ndeclare i32 @yaza_rt_v1_install_shutdown_signals()\ndeclare i32 @yaza_rt_v1_shutdown_requested()\ndeclare ptr @yaza_rt_v1_ttl_cache_get(ptr)\ndeclare i32 @yaza_rt_v1_ttl_cache_set(ptr, ptr, i64)\ndeclare i32 @yaza_rt_v1_ttl_cache_remove(ptr)\ndeclare i64 @yaza_rt_v1_ttl_cache_clear()\ndeclare i64 @yaza_rt_v1_rate_limit_create(i64, i64, i64)\ndeclare i64 @yaza_rt_v1_rate_limit_allow(i64, ptr, i64)\ndeclare i32 @yaza_rt_v1_rate_limit_destroy(i64)\ndeclare i32 @yaza_rt_v1_yb_cred_cache_check(ptr)\ndeclare i32 @yaza_rt_v1_yb_cred_cache_put(ptr)\ndeclare i32 @yaza_rt_v1_yb_session_close(ptr, ptr)\ndeclare ptr @yaza_rt_v1_yb_session_query(ptr, ptr, ptr, ptr, ptr)\ndeclare ptr @yaza_rt_v1_task_ctx_alloc(i64)\ndeclare ptr @yaza_rt_v1_task_spawn(ptr, ptr, i64, i32)\ndeclare void @yaza_rt_v1_task_await(ptr, ptr, i64)\ndeclare i64 @yaza_rt_v1_mutex_handle_create()\ndeclare i32 @yaza_rt_v1_mutex_handle_lock(i64)\ndeclare i32 @yaza_rt_v1_mutex_handle_unlock(i64)\ndeclare i32 @yaza_rt_v1_mutex_handle_destroy(i64)\ndeclare i64 @yaza_rt_v1_atomic_handle_create(i64)\ndeclare i64 @yaza_rt_v1_atomic_handle_load(i64)\ndeclare i32 @yaza_rt_v1_atomic_handle_store(i64, i64)\ndeclare i64 @yaza_rt_v1_atomic_handle_add(i64, i64)\ndeclare i32 @yaza_rt_v1_atomic_handle_destroy(i64)\ndeclare i64 @yaza_rt_v1_channel_create(i64)\ndeclare i32 @yaza_rt_v1_channel_send(i64, i64)\ndeclare i32 @yaza_rt_v1_channel_recv(i64, ptr)\ndeclare i32 @yaza_rt_v1_channel_close(i64)\ndeclare i32 @yaza_rt_v1_channel_is_full(i64)\ndeclare i32 @yaza_rt_v1_channel_is_closed(i64)\ndeclare i32 @yaza_rt_v1_channel_destroy(i64)\n"
-    let security_declarations: Text = "declare i32 @yaza_security_v1_login_attempt(ptr, i64, i32)\n"
+    let security_declarations: Text = "declare i32 @yaza_security_v1_login_attempt(ptr, i64, i32)\ndeclare i32 @yaza_ffi_v1_open(ptr, ptr, ptr)\ndeclare i32 @yaza_ffi_v1_close(i64)\ndeclare i32 @yaza_ffi_v1_sym(i64, ptr, ptr, ptr)\ndeclare i64 @yaza_ffi_v1_call_i64(i64, i64, i64, i64, i64, i64, i64, i64)\ndeclare double @yaza_ffi_v1_call_f64_1(i64, double)\ndeclare double @yaza_ffi_v1_call_f64_2(i64, double, double)\ndeclare i64 @yaza_ffi_v1_bytes_ptr(ptr, i64)\ndeclare i64 @yaza_ffi_v1_mem_alloc(i64)\ndeclare void @yaza_ffi_v1_mem_free(i64)\ndeclare i64 @yaza_ffi_v1_cstr_alloc(ptr)\ndeclare ptr @yaza_ffi_v1_cstr_read(i64, i64)\ndeclare i64 @yaza_ffi_v1_mem_read_i64(i64, i64)\ndeclare void @yaza_ffi_v1_mem_write_i64(i64, i64, i64)\ndeclare void @yaza_ffi_v1_mem_read_bytes(i64, i64, ptr)\ndeclare i64 @yaza_ffi_v1_sym_addr(i64)\ndeclare i64 @yaza_ffi_v1_call_ptr_list(i64, ptr)\ndeclare i64 @yaza_ffi_v1_mem_write_bytes(i64, i64, ptr, i64)\ndeclare i32 @yaza_hw_v1_open(i64, ptr, i64, i64, i64, ptr, ptr)\ndeclare i32 @yaza_hw_v1_xfer(i64, i64, ptr, i64, i64, i64, ptr, ptr)\ndeclare i32 @yaza_hw_v1_close(i64)\ndeclare i32 @yaza_rt_preempt_v1_configure(i64, i64, i64, ptr, ptr)\ndeclare i64 @yaza_rt_preempt_v1_sleep_until_ns(i64)\n"
     let fallback_byte_length: Number = bytes_length(bytes_from_text(fallback_message))
     let fallback_storage_length: Number = fallback_byte_length + 1
     let fallback_data_name: Text = "@.yaza.core.result.bytes.fallback.bytes"
     let fallback_data: Text = fallback_data_name + " = private unnamed_addr constant [" + number_text(fallback_storage_length) + " x i8] c\"" + core_llvm_escape_text(fallback_message) + "\", align 1\n"
     let fallback_descriptor: Text = "@.yaza.core.result.bytes.fallback.text = private constant %yaza.text { ptr getelementptr inbounds ([" + number_text(fallback_storage_length) + " x i8], ptr " + fallback_data_name + ", i64 0, i64 0), i64 " + number_text(fallback_byte_length) + " }, align 8\n"
-    return "; Generated from YAZA Core HIR -> YIR.\n" + declarations + fallible_list_declarations + extra_declarations + processor_declaration + concurrency_declarations + copy_declarations + security_declarations + env_get_declaration + console_input_declaration + vfs_declarations + net_declarations + bytes_declarations + list_iter_declarations + list_read_share_declarations + list_view_declarations + arena_metric_declarations + core_llvm_render_shape_types(program.shapes, program.variants) + constants + module_error_constants + core_llvm_render_strings(strings) + fallback_data + fallback_descriptor + text_join(lines, "\n") + "\n"
+    return "; Generated from YAZA Core HIR -> YIR.\n" + declarations + fallible_list_declarations + extra_declarations + processor_declaration + concurrency_declarations + copy_declarations + security_declarations + env_get_declaration + console_input_declaration + vfs_declarations + net_declarations + bytes_declarations + list_iter_declarations + list_read_share_declarations + list_view_declarations + arena_metric_declarations + core_llvm_render_shape_types(program.shapes, program.variants) + core_llvm_render_statics(program.statics) + constants + module_error_constants + core_llvm_render_strings(strings) + fallback_data + fallback_descriptor + text_join(lines, "\n") + "\n"
 
 fn core_llvm_collect_expr_spawns(expression: YirExpr, spawns: List[YirExpr], seen_ids: TextList) -> Number:
     if expression.kind == "spawn":
@@ -6155,7 +6888,15 @@ fn core_llvm_copy_pointer_free(value_type: Text) -> Boolean:
     if value_type == "Number" or value_type == "Int32" or value_type == "Float64" or value_type == "Boolean" or value_type == "Unit": return true
     return false
 
-fn core_llvm_copy_supported(value_type: Text, shapes: List[HirShape], visited: TextList) -> Boolean:
+fn core_llvm_copy_clone_visited(visited: TextList) -> TextList:
+    let copy: TextList = text_list()
+    var i: Number = 0
+    while i < list_count(visited):
+        list_push(copy, list_get(visited, i))
+        set i = i + 1
+    return copy
+
+fn core_llvm_copy_supported(value_type: Text, shapes: List[HirShape], variants: List[HirVariant], visited: TextList) -> Boolean:
     if core_llvm_copy_pointer_free(value_type): return true
     if value_type == "Text": return true
     if value_type == "Bytes": return true
@@ -6165,32 +6906,39 @@ fn core_llvm_copy_supported(value_type: Text, shapes: List[HirShape], visited: T
         set scan = scan + 1
     list_push(visited, value_type)
     let element_type: Text = core_yir_list_element_type(value_type)
-    if element_type != "": return core_llvm_copy_supported(element_type, shapes, visited)
+    if element_type != "": return core_llvm_copy_supported(element_type, shapes, variants, visited)
     let option_payload: Text = core_yir_option_payload_type(value_type)
     if option_payload != "":
-        if core_llvm_type(value_type) == "%yaza.option.bytes": return false
-        return core_llvm_copy_supported(option_payload, shapes, visited)
+        return core_llvm_copy_supported(option_payload, shapes, variants, visited)
     let ok_type: Text = core_yir_result_argument_type(value_type, 0)
     let error_type: Text = core_yir_result_argument_type(value_type, 1)
     if ok_type != "" and error_type != "":
-        if core_llvm_type(value_type) == "%yaza.result.bytes": return false
-        let ok_branch: TextList = text_list()
-        if not core_llvm_copy_supported(ok_type, shapes, ok_branch): return false
-        let error_branch: TextList = text_list()
-        return core_llvm_copy_supported(error_type, shapes, error_branch)
+        if not core_llvm_copy_supported(ok_type, shapes, variants, core_llvm_copy_clone_visited(visited)): return false
+        return core_llvm_copy_supported(error_type, shapes, variants, core_llvm_copy_clone_visited(visited))
     let shape_index: Number = core_yir_find_shape(shapes, value_type)
-    if shape_index < 0: return false
-    let shape: HirShape = list_get(shapes, shape_index)
-    var field_index: Number = 0
-    while field_index < list_count(shape.fields):
-        let field_branch: TextList = text_list()
-        if not core_llvm_copy_supported(list_get(shape.fields, field_index).value_type, shapes, field_branch): return false
-        set field_index = field_index + 1
+    if shape_index >= 0:
+        let shape: HirShape = list_get(shapes, shape_index)
+        var field_index: Number = 0
+        while field_index < list_count(shape.fields):
+            if not core_llvm_copy_supported(list_get(shape.fields, field_index).value_type, shapes, variants, core_llvm_copy_clone_visited(visited)): return false
+            set field_index = field_index + 1
+        return true
+    let variant_index: Number = core_yir_find_variant(variants, value_type)
+    if variant_index < 0: return false
+    let variant: HirVariant = list_get(variants, variant_index)
+    var case_index: Number = 0
+    while case_index < list_count(variant.cases):
+        let vcase: HirVariantCase = list_get(variant.cases, case_index)
+        var cf_index: Number = 0
+        while cf_index < list_count(vcase.fields):
+            if not core_llvm_copy_supported(list_get(vcase.fields, cf_index).value_type, shapes, variants, core_llvm_copy_clone_visited(visited)): return false
+            set cf_index = cf_index + 1
+        set case_index = case_index + 1
     return true
 
-fn core_llvm_copy_guard(value_type: Text, shapes: List[HirShape]) -> Boolean:
+fn core_llvm_copy_guard(value_type: Text, shapes: List[HirShape], variants: List[HirVariant]) -> Boolean:
     let visited: TextList = text_list()
-    return core_llvm_copy_supported(value_type, shapes, visited)
+    return core_llvm_copy_supported(value_type, shapes, variants, visited)
 
 fn core_llvm_copy_worklist_add(types: TextList, value_type: Text) -> Number:
     var index: Number = 0
@@ -6200,7 +6948,7 @@ fn core_llvm_copy_worklist_add(types: TextList, value_type: Text) -> Number:
     list_push(types, value_type)
     return 0
 
-fn core_llvm_emit_copy_fields(shape: HirShape, source: Text, destination: Text, body: TextList, serial: TextList, shapes: List[HirShape], worklist: TextList) -> Number:
+fn core_llvm_emit_copy_fields(shape: HirShape, source: Text, destination: Text, body: TextList, serial: TextList, shapes: List[HirShape], variants: List[HirVariant], worklist: TextList) -> Number:
     let shape_type: Text = "%yaza.shape." + shape.name
     var field_index: Number = 0
     while field_index < list_count(shape.fields):
@@ -6210,16 +6958,75 @@ fn core_llvm_emit_copy_fields(shape: HirShape, source: Text, destination: Text, 
         let field_index_text: Text = number_text(field_index)
         list_push(body, "  " + source_field + " = getelementptr inbounds " + shape_type + ", ptr " + source + ", i32 0, i32 " + field_index_text)
         list_push(body, "  " + destination_field + " = getelementptr inbounds " + shape_type + ", ptr " + destination + ", i32 0, i32 " + field_index_text)
-        if core_llvm_emit_copy_value(field_type, source_field, destination_field, body, serial, shapes, worklist) == 0: return 0
+        if core_llvm_emit_copy_value(field_type, source_field, destination_field, body, serial, shapes, variants, worklist) == 0: return 0
         set field_index = field_index + 1
     return 1
 
-fn core_llvm_emit_copy_payload(payload_type: Text, source: Text, destination: Text, body: TextList, serial: TextList, shapes: List[HirShape], worklist: TextList) -> Number:
+fn core_llvm_emit_copy_variant(variant: HirVariant, source: Text, destination: Text, body: TextList, serial: TextList, shapes: List[HirShape], variants: List[HirVariant], worklist: TextList) -> Number:
+    let variant_type: Text = "%yaza.shape." + variant.name
+    let src_tag_ptr: Text = core_llvm_temp(serial)
+    let dst_tag_ptr: Text = core_llvm_temp(serial)
+    let tag: Text = core_llvm_temp(serial)
+    let src_pay_slot: Text = core_llvm_temp(serial)
+    let dst_pay_slot: Text = core_llvm_temp(serial)
+    let src_pay: Text = core_llvm_temp(serial)
+    list_push(body, "  " + src_tag_ptr + " = getelementptr inbounds " + variant_type + ", ptr " + source + ", i32 0, i32 0")
+    list_push(body, "  " + dst_tag_ptr + " = getelementptr inbounds " + variant_type + ", ptr " + destination + ", i32 0, i32 0")
+    list_push(body, "  " + tag + " = load i32, ptr " + src_tag_ptr)
+    list_push(body, "  store i32 " + tag + ", ptr " + dst_tag_ptr)
+    list_push(body, "  " + src_pay_slot + " = getelementptr inbounds " + variant_type + ", ptr " + source + ", i32 0, i32 1")
+    list_push(body, "  " + dst_pay_slot + " = getelementptr inbounds " + variant_type + ", ptr " + destination + ", i32 0, i32 1")
+    list_push(body, "  " + src_pay + " = load ptr, ptr " + src_pay_slot)
+    let done_label: Text = core_llvm_label(serial, "copy.var.done.")
+    let case_labels: TextList = text_list()
+    var ci: Number = 0
+    while ci < list_count(variant.cases):
+        list_push(case_labels, core_llvm_label(serial, "copy.var.c" + number_text(ci) + "."))
+        set ci = ci + 1
+    var arms: Text = ""
+    set ci = 0
+    while ci < list_count(variant.cases):
+        set arms = arms + " i32 " + number_text(ci) + ", label %" + list_get(case_labels, ci)
+        set ci = ci + 1
+    list_push(body, "  switch i32 " + tag + ", label %" + done_label + " [" + arms + " ]")
+    set ci = 0
+    while ci < list_count(variant.cases):
+        let vcase: HirVariantCase = list_get(variant.cases, ci)
+        list_push(body, list_get(case_labels, ci) + ":")
+        if list_count(vcase.fields) == 0:
+            list_push(body, "  store ptr null, ptr " + dst_pay_slot)
+        else:
+            let payload_type: Text = "%yaza.variantpayload." + variant.name + "." + number_text(ci)
+            let size_ptr: Text = core_llvm_temp(serial)
+            let pay_size: Text = core_llvm_temp(serial)
+            let dst_pay: Text = core_llvm_temp(serial)
+            let whole: Text = core_llvm_temp(serial)
+            list_push(body, "  " + size_ptr + " = getelementptr " + payload_type + ", ptr null, i32 1")
+            list_push(body, "  " + pay_size + " = ptrtoint ptr " + size_ptr + " to i64")
+            list_push(body, "  " + dst_pay + " = call ptr @yaza_rt_v1_value_alloc_current(i64 " + pay_size + ")")
+            list_push(body, "  " + whole + " = load " + payload_type + ", ptr " + src_pay)
+            list_push(body, "  store " + payload_type + " " + whole + ", ptr " + dst_pay)
+            var fi: Number = 0
+            while fi < list_count(vcase.fields):
+                let ftype: Text = list_get(vcase.fields, fi).value_type
+                let sfp: Text = core_llvm_temp(serial)
+                let dfp: Text = core_llvm_temp(serial)
+                list_push(body, "  " + sfp + " = getelementptr inbounds " + payload_type + ", ptr " + src_pay + ", i32 0, i32 " + number_text(fi))
+                list_push(body, "  " + dfp + " = getelementptr inbounds " + payload_type + ", ptr " + dst_pay + ", i32 0, i32 " + number_text(fi))
+                if core_llvm_emit_copy_value(ftype, sfp, dfp, body, serial, shapes, variants, worklist) == 0: return 0
+                set fi = fi + 1
+            list_push(body, "  store ptr " + dst_pay + ", ptr " + dst_pay_slot)
+        list_push(body, "  br label %" + done_label)
+        set ci = ci + 1
+    list_push(body, done_label + ":")
+    return 1
+
+fn core_llvm_emit_copy_payload(payload_type: Text, source: Text, destination: Text, body: TextList, serial: TextList, shapes: List[HirShape], variants: List[HirVariant], worklist: TextList) -> Number:
     if core_llvm_copy_pointer_free(payload_type): return 1
     # Text and List payloads are stored as a bare pointer; every other payload is a boxed value.
     if payload_type == "Text" or core_yir_list_element_type(payload_type) != "":
-        return core_llvm_emit_copy_value(payload_type, source, destination, body, serial, shapes, worklist)
-    if not core_llvm_copy_guard(payload_type, shapes): return 0
+        return core_llvm_emit_copy_value(payload_type, source, destination, body, serial, shapes, variants, worklist)
+    if not core_llvm_copy_guard(payload_type, shapes, variants): return 0
     core_llvm_copy_worklist_add(worklist, payload_type)
     let payload_size: Text = core_llvm_size_of(payload_type, body, serial)
     let packed_pointer: Text = core_llvm_temp(serial)
@@ -6230,11 +7037,11 @@ fn core_llvm_emit_copy_payload(payload_type: Text, source: Text, destination: Te
     let packed_value: Text = core_llvm_temp(serial)
     list_push(body, "  " + packed_value + " = load " + payload_type_name + ", ptr " + packed_pointer)
     list_push(body, "  store " + payload_type_name + " " + packed_value + ", ptr " + boxed_pointer)
-    if core_llvm_emit_copy_value(payload_type, packed_pointer, boxed_pointer, body, serial, shapes, worklist) == 0: return 0
+    if core_llvm_emit_copy_value(payload_type, packed_pointer, boxed_pointer, body, serial, shapes, variants, worklist) == 0: return 0
     list_push(body, "  store ptr " + boxed_pointer + ", ptr " + destination)
     return 1
 
-fn core_llvm_emit_copy_sum(value_type: Text, source: Text, destination: Text, body: TextList, serial: TextList, shapes: List[HirShape], worklist: TextList) -> Number:
+fn core_llvm_emit_copy_sum(value_type: Text, source: Text, destination: Text, body: TextList, serial: TextList, shapes: List[HirShape], variants: List[HirVariant], worklist: TextList) -> Number:
     let is_option: Boolean = core_yir_option_payload_type(value_type) != ""
     var success_type: Text = ""
     var failure_type: Text = ""
@@ -6244,10 +7051,10 @@ fn core_llvm_emit_copy_sum(value_type: Text, source: Text, destination: Text, bo
         set success_type = core_yir_result_argument_type(value_type, 0)
         set failure_type = core_yir_result_argument_type(value_type, 1)
     let descriptor_type: Text = core_llvm_type(value_type)
-    if descriptor_type != "%yaza.option" and descriptor_type != "%yaza.result": return 0
-    if not core_llvm_copy_guard(success_type, shapes): return 0
+    if descriptor_type != "%yaza.option" and descriptor_type != "%yaza.result" and descriptor_type != "%yaza.option.bytes" and descriptor_type != "%yaza.result.bytes": return 0
+    if not core_llvm_copy_guard(success_type, shapes, variants): return 0
     if not is_option:
-        if not core_llvm_copy_guard(failure_type, shapes): return 0
+        if not core_llvm_copy_guard(failure_type, shapes, variants): return 0
     let whole: Text = core_llvm_temp(serial)
     list_push(body, "  " + whole + " = load " + descriptor_type + ", ptr " + source)
     list_push(body, "  store " + descriptor_type + " " + whole + ", ptr " + destination)
@@ -6264,7 +7071,10 @@ fn core_llvm_emit_copy_sum(value_type: Text, source: Text, destination: Text, bo
     let destination_success: Text = core_llvm_temp(serial)
     list_push(body, "  " + source_success + " = getelementptr inbounds " + descriptor_type + ", ptr " + source + ", i32 0, i32 1")
     list_push(body, "  " + destination_success + " = getelementptr inbounds " + descriptor_type + ", ptr " + destination + ", i32 0, i32 1")
-    if core_llvm_emit_copy_payload(success_type, source_success, destination_success, body, serial, shapes, worklist) == 0: return 0
+    if success_type == "Bytes":
+        list_push(body, "  call void @yaza_rt_v1_bytes_clone_current(ptr " + source_success + ", ptr " + destination_success + ")")
+    else:
+        if core_llvm_emit_copy_payload(success_type, source_success, destination_success, body, serial, shapes, variants, worklist) == 0: return 0
     list_push(body, "  br label %" + done_label)
     list_push(body, failure_label + ":")
     if failure_type != "":
@@ -6272,12 +7082,15 @@ fn core_llvm_emit_copy_sum(value_type: Text, source: Text, destination: Text, bo
         let destination_failure: Text = core_llvm_temp(serial)
         list_push(body, "  " + source_failure + " = getelementptr inbounds " + descriptor_type + ", ptr " + source + ", i32 0, i32 1")
         list_push(body, "  " + destination_failure + " = getelementptr inbounds " + descriptor_type + ", ptr " + destination + ", i32 0, i32 1")
-        if core_llvm_emit_copy_payload(failure_type, source_failure, destination_failure, body, serial, shapes, worklist) == 0: return 0
+        if failure_type == "Bytes":
+            list_push(body, "  call void @yaza_rt_v1_bytes_clone_current(ptr " + source_failure + ", ptr " + destination_failure + ")")
+        else:
+            if core_llvm_emit_copy_payload(failure_type, source_failure, destination_failure, body, serial, shapes, variants, worklist) == 0: return 0
     list_push(body, "  br label %" + done_label)
     list_push(body, done_label + ":")
     return 1
 
-fn core_llvm_emit_copy_value(value_type: Text, source: Text, destination: Text, body: TextList, serial: TextList, shapes: List[HirShape], worklist: TextList) -> Number:
+fn core_llvm_emit_copy_value(value_type: Text, source: Text, destination: Text, body: TextList, serial: TextList, shapes: List[HirShape], variants: List[HirVariant], worklist: TextList) -> Number:
     if core_llvm_copy_pointer_free(value_type): return 1
     if value_type == "Text":
         let loaded: Text = core_llvm_temp(serial)
@@ -6291,19 +7104,22 @@ fn core_llvm_emit_copy_value(value_type: Text, source: Text, destination: Text, 
         return 1
     let element_type: Text = core_yir_list_element_type(value_type)
     if element_type != "":
-        if not core_llvm_copy_guard(element_type, shapes): return 0
+        if not core_llvm_copy_guard(element_type, shapes, variants): return 0
         core_llvm_copy_worklist_add(worklist, element_type)
         let loaded: Text = core_llvm_temp(serial)
         list_push(body, "  " + loaded + " = load ptr, ptr " + source)
         list_push(body, "  call void @yaza_rt_v1_list_clone_current(ptr " + destination + ", ptr " + loaded + ", ptr " + core_llvm_copy_symbol(element_type) + ")")
         return 1
     if core_yir_option_payload_type(value_type) != "" or core_yir_result_argument_type(value_type, 0) != "":
-        return core_llvm_emit_copy_sum(value_type, source, destination, body, serial, shapes, worklist)
+        return core_llvm_emit_copy_sum(value_type, source, destination, body, serial, shapes, variants, worklist)
     let shape_index: Number = core_yir_find_shape(shapes, value_type)
-    if shape_index < 0: return 0
-    let shape: HirShape = list_get(shapes, shape_index)
-    # The caller already copied the whole value; only the pointed-to fields need new memory.
-    return core_llvm_emit_copy_fields(shape, source, destination, body, serial, shapes, worklist)
+    if shape_index >= 0:
+        let shape: HirShape = list_get(shapes, shape_index)
+        # The caller already copied the whole value; only the pointed-to fields need new memory.
+        return core_llvm_emit_copy_fields(shape, source, destination, body, serial, shapes, variants, worklist)
+    let variant_index: Number = core_yir_find_variant(variants, value_type)
+    if variant_index < 0: return 0
+    return core_llvm_emit_copy_variant(list_get(variants, variant_index), source, destination, body, serial, shapes, variants, worklist)
 
 fn core_llvm_collect_expr_awaits(expression: YirExpr, types: TextList) -> Number:
     if expression.kind == "await":
@@ -6353,7 +7169,7 @@ fn core_llvm_emit_copy_fns(program: YirProgram, lines: TextList) -> Number:
         let serial: TextList = text_list()
         list_push(serial, "0")
         let body: TextList = text_list()
-        let supported: Number = core_llvm_emit_copy_value(value_type, "%src", "%dst", body, serial, program.shapes, types)
+        let supported: Number = core_llvm_emit_copy_value(value_type, "%src", "%dst", body, serial, program.shapes, program.variants, types)
         list_push(lines, "define i32 " + core_llvm_copy_symbol(value_type) + "(ptr %dst, ptr %src) {")
         list_push(lines, "entry:")
         if supported == 1:
@@ -6535,6 +7351,143 @@ fn lower_core_yir_to_llvm_module(program: YirProgram, export_name: Text) -> Text
         set function_index = function_index + 1
     core_llvm_emit_number_export_wrapper(export_function, lines)
     return core_llvm_render_module_suffix(program, lines, strings)
+
+fn core_llvm_static_elem_ir_type(elem_type: Text) -> Text:
+    if elem_type == "U8" or elem_type == "Byte" or elem_type == "I8": return "i8"
+    if elem_type == "U16" or elem_type == "I16": return "i16"
+    if elem_type == "U32" or elem_type == "I32" or elem_type == "Int32": return "i32"
+    return "i64"
+
+fn core_llvm_render_statics(statics: List[HirStatic]) -> Text:
+    let out: TextList = text_list()
+    let used_syms: TextList = text_list()
+    var i: Number = 0
+    while i < list_count(statics):
+        let st: HirStatic = list_get(statics, i)
+        let sym: Text = core_yir_static_symbol(st)
+        let elem_ir: Text = core_llvm_static_elem_ir_type(st.element_type)
+        var linkage: Text = "internal "
+        if st.is_no_mangle or st.export_name != "": set linkage = ""
+        var kind_kw: Text = "global"
+        if st.is_const: set kind_kw = "constant"
+        var ty_ir: Text = elem_ir
+        var init_ir: Text = "0"
+        if st.element_count > 0:
+            set ty_ir = "[" + number_text(st.element_count) + " x " + elem_ir + "]"
+            if list_count(st.init_values) == 0:
+                set init_ir = "zeroinitializer"
+            else:
+                let items: TextList = text_list()
+                var k: Number = 0
+                while k < list_count(st.init_values):
+                    list_push(items, elem_ir + " " + list_get(st.init_values, k))
+                    set k = k + 1
+                set init_ir = "[" + text_join(items, ", ") + "]"
+        elif list_count(st.init_values) > 0:
+            set init_ir = list_get(st.init_values, 0)
+        var line: Text = sym + " = " + linkage + kind_kw + " " + ty_ir + " " + init_ir
+        if st.section_name != "": set line = line + ", section \"" + st.section_name + "\""
+        if st.align_bytes > 0: set line = line + ", align " + number_text(st.align_bytes)
+        list_push(out, line + "\n")
+        if st.is_used: list_push(used_syms, "ptr " + sym)
+        set i = i + 1
+    if list_count(used_syms) > 0:
+        list_push(out, "@llvm.used = appending global [" + number_text(list_count(used_syms)) + " x ptr] [" + text_join(used_syms, ", ") + "], section \"llvm.metadata\"\n")
+    return text_join(out, "")
+
+fn core_llvm_freestanding_builtin_allowed(name: Text) -> Boolean:
+    if core_yir_bit_builtin(name) or core_yir_baremetal_builtin(name) or core_yir_layout_internal_builtin(name) or core_yir_range_check_builtin(name): return true
+    if name == "number_wrapping_add" or name == "number_wrapping_sub" or name == "number_wrapping_mul": return true
+    if name == "int32_from_number" or name == "number_from_int32" or name == "float64_from_number" or name == "number_from_float64" or name == "float64_bits" or name == "float64_from_bits": return true
+    return false
+
+fn core_llvm_validate_freestanding_expr(expr: YirExpr, functions: List[YirFunction]) -> Number:
+    let k: Text = expr.kind
+    if k == "spawn" or k == "await" or k == "list_create" or k == "list_literal" or k == "list_try_create" or k == "list_try_literal" or k == "list_count" or k == "list_push" or k == "list_try_push" or k == "list_try_reserve" or k == "list_get" or k == "list_try_get" or k == "list_set" or k == "list_try_set" or k == "index" or k == "interpolate" or k == "fallible_interpolate" or k == "fallible_list_try_get" or k == "fallible_sum" or k == "fallible_variant":
+        fail("freestanding mode: hosted operation '" + k + "' is not allowed without an OS" + core_yir_yir_expression_location(expr))
+    if k == "variant_create" and list_count(expr.children) > 0:
+        fail("freestanding mode: allocating variant payload construction is not allowed without an OS" + core_yir_yir_expression_location(expr))
+    if k == "binary" and list_count(expr.children) >= 1 and list_get(expr.children, 0).value_type == "Text":
+        fail("freestanding mode: hosted Text operator '" + expr.value + "' is not allowed without an OS" + core_yir_yir_expression_location(expr))
+    if k == "call":
+        let cname: Text = expr.value
+        if not core_llvm_freestanding_builtin_allowed(cname) and core_yir_find_lowered_function(functions, cname) < 0:
+            fail("freestanding mode: hosted call '" + cname + "' is not allowed without an OS" + core_yir_yir_expression_location(expr))
+    var ci: Number = 0
+    while ci < list_count(expr.children):
+        core_llvm_validate_freestanding_expr(list_get(expr.children, ci), functions)
+        set ci = ci + 1
+    return 0
+
+fn core_llvm_validate_freestanding_block(block: List[YirStatement], functions: List[YirFunction]) -> Number:
+    var i: Number = 0
+    while i < list_count(block):
+        let st: YirStatement = list_get(block, i)
+        if st.kind == "say" or st.kind == "arena_scope":
+            fail("freestanding mode: hosted statement '" + st.kind + "' is not allowed without an OS" + core_yir_yir_statement_location(st))
+        core_llvm_validate_freestanding_expr(st.expression, functions)
+        core_llvm_validate_freestanding_expr(st.expression2, functions)
+        core_llvm_validate_freestanding_block(st.body, functions)
+        core_llvm_validate_freestanding_block(st.alternate, functions)
+        var bi: Number = 0
+        while bi < list_count(st.branches):
+            let br: YirBranch = list_get(st.branches, bi)
+            core_llvm_validate_freestanding_expr(br.condition, functions)
+            core_llvm_validate_freestanding_block(br.body, functions)
+            set bi = bi + 1
+        var ai: Number = 0
+        while ai < list_count(st.match_arms):
+            let arm: YirMatchArm = list_get(st.match_arms, ai)
+            core_llvm_validate_freestanding_expr(arm.pattern_value, functions)
+            core_llvm_validate_freestanding_expr(arm.result_expression, functions)
+            core_llvm_validate_freestanding_block(arm.body, functions)
+            set ai = ai + 1
+        set i = i + 1
+    return 0
+
+fn core_llvm_validate_freestanding(program: YirProgram) -> Number:
+    var fi: Number = 0
+    while fi < list_count(program.functions):
+        core_llvm_validate_freestanding_block(list_get(program.functions, fi).body, program.functions)
+        set fi = fi + 1
+    core_llvm_validate_freestanding_block(program.body, program.functions)
+    return 0
+
+fn core_llvm_freestanding_attr_line(index_id: Text, no_red_zone: Boolean, general_regs_only: Boolean, target_triple: Text, code_model: Text, naked: Boolean) -> Text:
+    let parts: TextList = text_list()
+    list_push(parts, "nounwind")
+    list_push(parts, "\"no-builtins\"")
+    if no_red_zone: list_push(parts, "noredzone")
+    if naked: list_push(parts, "naked")
+    if general_regs_only:
+        if text_find(target_triple, "x86_64") >= 0 or text_find(target_triple, "amd64") >= 0:
+            list_push(parts, "\"target-features\"=\"-mmx,-sse,-sse2,-sse3,-ssse3,-sse4.1,-sse4.2,-avx,-avx2,+soft-float\"")
+        elif text_find(target_triple, "aarch64") >= 0 or text_find(target_triple, "arm64") >= 0:
+            list_push(parts, "\"target-features\"=\"-fp-armv8,-neon\"")
+        elif text_find(target_triple, "riscv") >= 0:
+            list_push(parts, "\"target-features\"=\"-f,-d\"")
+    if code_model != "":
+        list_push(parts, "\"code-model\"=\"" + code_model + "\"")
+    return "attributes #" + index_id + " = { " + text_join(parts, " ") + " }"
+
+fn lower_core_yir_to_llvm_freestanding(program: YirProgram, target_triple: Text, no_red_zone: Boolean, general_regs_only: Boolean, code_model: Text) -> Text:
+    core_llvm_validate_freestanding(program)
+    let lines: TextList = text_list()
+    let strings: TextList = text_list()
+    var has_naked: Boolean = false
+    var fi: Number = 0
+    while fi < list_count(program.functions):
+        let f: YirFunction = list_get(program.functions, fi)
+        if f.is_naked: set has_naked = true
+        core_llvm_emit_function(f, lines, strings, program.functions, program.body)
+        set fi = fi + 1
+    list_push(lines, core_llvm_freestanding_attr_line("0", no_red_zone, general_regs_only, target_triple, code_model, false))
+    if has_naked:
+        list_push(lines, core_llvm_freestanding_attr_line("1", no_red_zone, general_regs_only, target_triple, code_model, true))
+    var intrinsics: Text = "declare void @llvm.trap()\ndeclare { i64, i1 } @llvm.sadd.with.overflow.i64(i64, i64)\ndeclare { i64, i1 } @llvm.ssub.with.overflow.i64(i64, i64)\ndeclare { i64, i1 } @llvm.smul.with.overflow.i64(i64, i64)\ndeclare { i32, i1 } @llvm.sadd.with.overflow.i32(i32, i32)\ndeclare { i32, i1 } @llvm.ssub.with.overflow.i32(i32, i32)\ndeclare { i32, i1 } @llvm.smul.with.overflow.i32(i32, i32)\n"
+    if not general_regs_only:
+        set intrinsics = intrinsics + "declare i1 @llvm.is.fpclass.f64(double, i32)\n"
+    return "; Generated from YAZA Core HIR -> YIR (freestanding).\n" + intrinsics + core_llvm_render_shape_types(program.shapes, program.variants) + core_llvm_render_statics(program.statics) + core_llvm_render_strings(strings) + text_join(lines, "\n") + "\n"
 
 fn lower_core_yir_to_llvm_request_module(program: YirProgram, export_name: Text) -> Text:
     # YIR is already verified in load_core_yir before lowering.

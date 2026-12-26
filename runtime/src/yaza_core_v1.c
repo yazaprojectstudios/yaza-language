@@ -2138,7 +2138,11 @@ int32_t yaza_core_v1_db_query_json(YazaCoreDbV1 *db,
                         char tbuf[8];
                         memcpy(tbuf, meta_start + mp, tok_len);
                         tbuf[tok_len] = '\0';
-                        tid = atoi(tbuf);
+                        char *endp = NULL;
+                        long parsed = strtol(tbuf, &endp, 10);
+                        if (endp != tbuf && *endp == '\0' && parsed >= 0 && parsed <= 1000) {
+                            tid = (int)parsed;
+                        }
                     }
                     col_types[col_type_count++] = tid;
                     mp += tok_len + (comma ? 1U : 0U);

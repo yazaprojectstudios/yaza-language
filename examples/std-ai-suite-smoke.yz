@@ -1,0 +1,527 @@
+use "std/image"
+use "std/audio"
+use "std/math"
+use "std/ai/tensor"
+use "std/ai/nn"
+use "std/ai/tokenizer"
+use "std/ai/embedding"
+use "std/ai/rag"
+use "std/ai/llm"
+use "std/ai/ocr"
+use "std/ai/eval"
+use "std/json"
+
+fn test_image_and_ocr() -> Result[Boolean, Text]:
+    # 1. Image BMP round-trip + preprocessing
+    let img: ImageBuffer = image_new(16, 12, 3)?
+    let _p1: Boolean = image_set_pixel(img, 4, 5, 0, 200)
+    let _p2: Boolean = image_set_pixel(img, 4, 5, 1, 100)
+    let _p3: Boolean = image_set_pixel(img, 4, 5, 2, 50)
+    let bmp: Bytes = image_encode_bmp(img)?
+    let decoded: ImageBuffer = image_decode_bmp(bmp)?
+    assert(decoded.width == 16 and decoded.height == 12)
+    assert(image_get_pixel(decoded, 4, 5, 0) == 200)
+    assert(image_get_pixel(decoded, 4, 5, 1) == 100)
+    assert(image_get_pixel(decoded, 4, 5, 2) == 50)
+    let gray: ImageBuffer = image_to_grayscale(decoded)?
+    let blur: ImageBuffer = image_box_blur(gray)?
+    let gblur: ImageBuffer = image_gaussian_blur(gray)?
+    assert(gblur.width == 16 and gblur.height == 12)
+    let er: ImageBuffer = image_erode(gray)?
+    let dl: ImageBuffer = image_dilate(er)?
+    assert(dl.width == 16 and dl.height == 12)
+    let eq: ImageBuffer = image_equalize_histogram(decoded)?
+    assert(eq.channels == 1 and eq.width == 16)
+    let edges: ImageBuffer = image_sobel_edges(blur)?
+    let resized: ImageBuffer = image_resize_nearest(edges, 8, 6)?
+    let bil: ImageBuffer = image_resize_bilinear(decoded, 8, 6)?
+    assert(bil.width == 8 and bil.height == 6 and bil.channels == 3)
+    let cropped: ImageBuffer = image_crop(resized, 1, 1, 4, 4)?
+    assert(cropped.width == 4 and cropped.height == 4)
+    let t_gray: List[Float64] = image_to_tensor_gray(cropped)?
+    assert(list_count(t_gray) == 16)
+    # PNM encoder (P5 gray + P6 RGB)
+    let pgm: Bytes = image_encode_pnm(gray)?
+    assert(bytes_get(pgm, 0) == 80 and bytes_get(pgm, 1) == 53)
+    let ppm: Bytes = image_encode_pnm(decoded)?
+    assert(bytes_get(ppm, 0) == 80 and bytes_get(ppm, 1) == 54)
+
+    # 2. OCR full pipeline: render -> BMP encode -> BMP decode -> recognize -> CER == 0.0
+    let target: Text = "YAZA 1.6.1 OK"
+    let rendered: ImageBuffer = ocr_render_text_bitmap(target, 2)?
+    let ocr_bmp: Bytes = image_encode_bmp(rendered)?
+    let ocr_img: ImageBuffer = image_decode_bmp(ocr_bmp)?
+    let ocr_res: OcrResult = ocr_recognize_image(ocr_img)?
+    assert(eval_exact_match(ocr_res.full_text, target))
+    assert(eval_cer(ocr_res.full_text, target) == 0.0)
+    assert(ocr_res.avg_confidence >= 0.9)
+
+    # 3. Dark-background auto-invert OCR
+    let dark_img: ImageBuffer = image_invert(rendered)?
+    let dark_res: OcrResult = ocr_recognize_image(dark_img)?
+    assert(eval_exact_match(dark_res.full_text, target))
+
+    # 4. Multi-line OCR (including line ending with '.' punctuation)
+    let multi_target: Text = "YAZA\n2026"
+    let multi_img: ImageBuffer = ocr_render_text_bitmap(multi_target, 2)?
+    let multi_res: OcrResult = ocr_recognize_image(multi_img)?
+    assert(eval_exact_match(multi_res.full_text, multi_target))
+    let dot_target: Text = "OK: 99.50\n2026"
+    let dot_img: ImageBuffer = ocr_render_text_bitmap(dot_target, 2)?
+    let dot_res: OcrResult = ocr_recognize_image(dot_img)?
+    assert(eval_exact_match(dot_res.full_text, dot_target))
+
+    # 5. Adversarial bounds & overflow checks
+    let big_img: Result[ImageBuffer, Text] = image_new(1000000000, 1000000000, 3)
+    assert(not result_is_ok(big_img))
+    let bad_bmp: Bytes = bytes_try_new_zeroed(64)?
+    let _bm0: Boolean = bytes_try_set(bad_bmp, 0, 66)
+    let _bm1: Boolean = bytes_try_set(bad_bmp, 1, 77)
+    # pixel_offset left as 0 (< 54) -> must return err
+    let _bw: Boolean = image_write_u32_le(bad_bmp, 18, 1)
+    let _bh: Boolean = image_write_u32_le(bad_bmp, 22, 1)
+    let _bbpp: Boolean = image_write_u16_le(bad_bmp, 28, 24)
+    assert(not result_is_ok(image_decode_bmp(bad_bmp)))
+
+    # 6. Object/blob detection (4-connected BFS) + IoU + rectangle drawing
+    let scene: ImageBuffer = image_new(32, 24, 3)?
+    var sy: Number = 0
+    while sy < 24:
+        var sx: Number = 0
+        while sx < 32:
+            let _wr: Boolean = image_set_pixel(scene, sx, sy, 0, 255)
+            let _wg: Boolean = image_set_pixel(scene, sx, sy, 1, 255)
+            let _wb: Boolean = image_set_pixel(scene, sx, sy, 2, 255)
+            set sx = sx + 1
+        set sy = sy + 1
+    set sy = 2
+    while sy < 8:
+        var sx: Number = 3
+        while sx < 9:
+            let _dr: Boolean = image_set_pixel(scene, sx, sy, 0, 10)
+            let _dg: Boolean = image_set_pixel(scene, sx, sy, 1, 10)
+            let _db: Boolean = image_set_pixel(scene, sx, sy, 2, 10)
+            set sx = sx + 1
+        set sy = sy + 1
+    let s_gray: ImageBuffer = image_to_grayscale(scene)?
+    let blobs: List[ImageBBox] = image_detect_blobs(s_gray, 127, 10)?
+    assert(list_count(blobs) == 1)
+    let gt: ImageBBox = ImageBBox(3, 2, 6, 6, 36)
+    assert(image_bbox_iou(list_get(blobs, 0), gt) > 0.999)
+    assert(image_draw_rect(scene, 3, 2, 6, 6, 0, 220, 0))
+
+    let args: TextList = ocr_tesseract_args("receipt.png", "eng")
+    assert(list_count(args) == 4)
+    return ok(true)
+
+fn test_audio() -> Result[Boolean, Text]:
+    let tone: AudioBuffer = audio_sine_wave(440.0, 50, 8000, 0.5)?
+    let rms: Float64 = audio_rms_energy(tone)
+    assert(rms > 0.30 and rms < 0.40)
+    let norm: AudioBuffer = audio_normalize_peak(tone, 0.9)
+    assert(audio_peak_amplitude(norm) > 0.85)
+    let wav: Bytes = audio_encode_wav_pcm16(tone)?
+    let dec: AudioBuffer = audio_decode_wav_pcm16(wav)?
+    assert(dec.sample_rate == 8000 and list_count(dec.samples) == list_count(tone.samples))
+    let trimmed: AudioBuffer = audio_trim_silence(dec, 0.01)
+    assert(list_count(trimmed.samples) > 100)
+    let zcr: Float64 = audio_zero_crossing_rate(dec.samples)
+    assert(zcr > 0.08 and zcr < 0.14)
+    # Pre-emphasis filter
+    let pre: List[Float64] = audio_preemphasis(dec.samples, 0.97)
+    assert(list_count(pre) == list_count(dec.samples))
+    # Voice Activity Detection (VAD)
+    assert(audio_is_speech_frame(dec.samples, 0.1, 0.3))
+    let silence: List[Float64] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    assert(not audio_is_speech_frame(silence, 0.05, 0.3))
+
+    let frame: List[Float64] = audio_apply_hann_window(dec.samples, 0, 128)
+    let dft_spec: List[Float64] = audio_dft_magnitude(frame)
+    let fft_spec: List[Float64] = audio_fft_magnitude(frame)?
+    assert(list_count(fft_spec) == list_count(dft_spec))
+    # 440 Hz at 8000 Hz SR / 128-pt FFT => bin 440*128/8000 = 7.04 => peak at bin 7
+    var peak_bin: Number = 0
+    var peak_val: Float64 = -1.0
+    var k: Number = 0
+    while k < list_count(fft_spec):
+        let v: Float64 = list_get(fft_spec, k)
+        let d: Float64 = list_get(dft_spec, k)
+        assert(math_abs_float64(v - d) < 0.0001)
+        if v > peak_val:
+            set peak_val = v
+            set peak_bin = k
+        set k = k + 1
+    assert(peak_bin == 7)
+    # Mel filterbank energies
+    let mels: List[Float64] = audio_mel_energies(fft_spec, 8000, 16)?
+    assert(list_count(mels) == 16)
+    var mel_sum: Float64 = 0.0
+    set k = 0
+    while k < list_count(mels):
+        let mv: Float64 = list_get(mels, k)
+        assert(mv >= 0.0)
+        set mel_sum = mel_sum + mv
+        set k = k + 1
+    assert(mel_sum > 0.0)
+
+    # Adversarial bounds: duration_ms, negative Hann offset, WAV with JUNK chunk before data
+    assert(not result_is_ok(audio_sine_wave(440.0, 0, 8000, 0.5)))
+    assert(not result_is_ok(audio_sine_wave(440.0, 9999999, 8000, 0.5)))
+    let neg_hann: List[Float64] = audio_apply_hann_window(dec.samples, -4, 16)
+    assert(list_count(neg_hann) == 16 and list_get(neg_hann, 0) == 0.0 and list_get(neg_hann, 3) == 0.0)
+    # Insert a 12-byte "JUNK" chunk (4 id + 4 size + 4 payload) between fmt (byte 36) and data
+    let junk_len: Number = 12
+    let orig_wav_len: Number = bytes_length(wav)
+    let junk_wav: Bytes = bytes_try_new_zeroed(orig_wav_len + junk_len)?
+    var wi: Number = 0
+    while wi < 36:
+        let _cp1: Boolean = bytes_try_set(junk_wav, wi, bytes_get(wav, wi))
+        set wi = wi + 1
+    let _rsz: Boolean = audio_write_u32_le(junk_wav, 4, (orig_wav_len + junk_len) - 8)
+    let _j0: Boolean = bytes_try_set(junk_wav, 36, 74)
+    let _j1: Boolean = bytes_try_set(junk_wav, 37, 85)
+    let _j2: Boolean = bytes_try_set(junk_wav, 38, 78)
+    let _j3: Boolean = bytes_try_set(junk_wav, 39, 75)
+    let _jsz: Boolean = audio_write_u32_le(junk_wav, 40, 4)
+    set wi = 36
+    while wi < orig_wav_len:
+        let _cp2: Boolean = bytes_try_set(junk_wav, wi + junk_len, bytes_get(wav, wi))
+        set wi = wi + 1
+    let junk_dec: AudioBuffer = audio_decode_wav_pcm16(junk_wav)?
+    assert(junk_dec.sample_rate == 8000 and list_count(junk_dec.samples) == list_count(tone.samples))
+    return ok(true)
+
+fn test_tensor_and_nn() -> Result[Boolean, Text]:
+    let a_dims: List[Number] = [2, 2]
+    let a_vals: List[Float64] = [1.0, 2.0, 3.0, 4.0]
+    let a: Tensor = tensor_from_list(a_dims, a_vals)?
+    let at: Tensor = tensor_transpose_2d(a)?
+    assert(tensor_get_2d(at, 0, 1) == 3.0)
+    let mm: Tensor = tensor_matmul(a, at)?
+    assert(tensor_get_2d(mm, 0, 0) == 5.0 and tensor_get_2d(mm, 1, 1) == 25.0)
+    let g: Tensor = tensor_gelu(a)
+    assert(list_get(g.data, 0) > 0.8 and list_get(g.data, 0) < 0.9)
+    let sm: Tensor = tensor_softmax(a)
+    let sm_sum: Float64 = tensor_sum(sm)
+    assert(sm_sum > 0.999 and sm_sum < 1.001)
+    let ln: Tensor = tensor_layer_norm(a, 0.00001)
+    assert(math_abs_float64(tensor_mean(ln)) < 0.0001)
+
+    # Numerical stability checks: extreme tanh / sigmoid must not overflow or produce NaN
+    let ext_dims: List[Number] = [2]
+    let ext_vals: List[Float64] = [500.0, -500.0]
+    let ext: Tensor = tensor_from_list(ext_dims, ext_vals)?
+    let th: Tensor = tensor_tanh(ext)
+    assert(list_get(th.data, 0) == 1.0 and list_get(th.data, 1) == -1.0)
+    let sg: Tensor = tensor_sigmoid(ext)
+    assert(list_get(sg.data, 0) == 1.0 and list_get(sg.data, 1) == 0.0)
+    # Overflow & zero-eps stability checks
+    let big_dims: List[Number] = [1000000000, 1000000000, 1000000000]
+    assert(not result_is_ok(tensor_zeros(big_dims)))
+    let z_dims: List[Number] = [4]
+    let z_t: Tensor = tensor_zeros(z_dims)?
+    let z_ln: Tensor = tensor_layer_norm(z_t, 0.0)
+    let z_rn: Tensor = tensor_rms_norm(z_t, 0.0)?
+    assert(list_get(z_ln.data, 0) == 0.0 and math_is_finite_float64(list_get(z_ln.data, 0)))
+    assert(list_get(z_rn.data, 0) == 0.0 and math_is_finite_float64(list_get(z_rn.data, 0)))
+
+    # SiLU / Swish + RMSNorm
+    let sl: Tensor = tensor_silu(a)
+    assert(list_get(sl.data, 0) > 0.72 and list_get(sl.data, 0) < 0.74)
+    let rn: Tensor = tensor_rms_norm(a, 0.00001)?
+    assert(list_get(rn.data, 0) > 0.0 and list_get(rn.data, 1) > list_get(rn.data, 0))
+    let rn_w: List[Float64] = [1.0, 1.0]
+    let rn_layer: Tensor = nn_rmsnorm_forward(a, rn_w, 0.00001)?
+    assert(math_abs_float64(list_get(rn_layer.data, 0) - list_get(rn.data, 0)) < 0.00001)
+
+    # Transformer Scaled Dot-Product Attention
+    let qkv_dims: List[Number] = [2, 2]
+    let q_vals: List[Float64] = [1.0, 0.0, 0.0, 1.0]
+    let q: Tensor = tensor_from_list(qkv_dims, q_vals)?
+    let k: Tensor = tensor_from_list(qkv_dims, q_vals)?
+    let v_vals: List[Float64] = [10.0, 0.0, 0.0, 20.0]
+    let v: Tensor = tensor_from_list(qkv_dims, v_vals)?
+    let attn: Tensor = nn_attention_forward(q, k, v)?
+    assert(list_get(attn.dims, 0) == 2 and list_get(attn.dims, 1) == 2)
+    assert(tensor_get_2d(attn, 0, 0) > tensor_get_2d(attn, 0, 1))
+    assert(tensor_get_2d(attn, 1, 1) > tensor_get_2d(attn, 1, 0))
+
+    # 2-layer MLP classification test
+    let l1_w: List[Float64] = [1.0, -1.0, -1.0, 1.0]
+    let l1_b: List[Float64] = [0.0, 0.0]
+    let l1: LinearLayer = nn_linear_new(2, 2, l1_w, l1_b)?
+    let l2_w: List[Float64] = [2.0, -2.0, -2.0, 2.0]
+    let l2_b: List[Float64] = [0.0, 0.0]
+    let l2: LinearLayer = nn_linear_new(2, 2, l2_w, l2_b)?
+    let x_dims: List[Number] = [1, 2]
+    let x_vals: List[Float64] = [3.0, 1.0]
+    let x: Tensor = tensor_from_list(x_dims, x_vals)?
+    let probs: Tensor = nn_mlp_2layer_forward(l1, l2, x)?
+    let pred: NnPrediction = nn_predict_class(probs)
+    assert(pred.class_index == 0 and pred.confidence > 0.9)
+
+    # SwiGLU FFN block
+    let sw_out: Tensor = nn_swiglu_forward(x, l1, l1, l2)?
+    assert(list_get(sw_out.dims, 0) == 1 and list_get(sw_out.dims, 1) == 2)
+
+    # Conv2D + MaxPool2D
+    let inp_dims: List[Number] = [4, 4]
+    let inp_vals: List[Float64] = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0, 11.0, 12.0, 13.0, 14.0, 15.0, 16.0]
+    let inp: Tensor = tensor_from_list(inp_dims, inp_vals)?
+    let ker_dims: List[Number] = [2, 2]
+    let ker_vals: List[Float64] = [1.0, 0.0, 0.0, 1.0]
+    let ker: Tensor = tensor_from_list(ker_dims, ker_vals)?
+    let conv: Tensor = nn_conv2d_valid(inp, ker)?
+    assert(list_get(conv.dims, 0) == 3 and tensor_get_2d(conv, 0, 0) == 7.0)
+    let pooled: Tensor = nn_maxpool2d(inp, 2)?
+    assert(list_get(pooled.dims, 0) == 2 and tensor_get_2d(pooled, 1, 1) == 16.0)
+    return ok(true)
+
+fn test_tokenizer_embedding_rag_llm_eval() -> Result[Boolean, Text]:
+    # Tokenizer & BPE round-trip
+    var vocab: BpeVocab = bpe_vocab_new()
+    set vocab = bpe_add_merge(vocab, "y", "a")
+    set vocab = bpe_add_merge(vocab, "ya", "z")
+    set vocab = bpe_add_merge(vocab, "yaz", "a")
+    let enc: TextList = bpe_encode(vocab, "yaza")
+    assert(list_count(enc) == 1 and bpe_decode(enc) == "yaza")
+    assert(tokenizer_count_words("Hello, YAZA 1.6.1!") == 5)
+    let chunks: List[TextChunk] = tokenizer_chunk_text("abcdefghij", 4, 1)
+    assert(list_count(chunks) == 3)
+    let sent_chunks: TextList = tokenizer_sentence_chunk("First sentence. Second sentence! Third sentence?", 34, 1)
+    assert(list_count(sent_chunks) >= 2)
+
+    # Embedding & RAG dense + hybrid retrieval
+    let store: RagStore = rag_store_new(128)
+    let _c1: Number = rag_store_add_document(store, RagDocument("doc-sql", "YazaBase", "YazaBase is a clustered BTree SQL database with WAL recovery"), 80, 10)
+    let _c2: Number = rag_store_add_document(store, RagDocument("doc-ocr", "OCR", "OCR pipeline converts image grayscale otsu binarize and glyph match"), 80, 10)
+    let _c3: Number = rag_store_add_document(store, RagDocument("doc-aud", "Audio", "Audio DSP supports WAV PCM16 sine wave and DFT spectrum"), 80, 10)
+    let matches: List[EmbeddingMatch] = rag_retrieve(store, "BTree SQL database recovery", 2)
+    assert(list_count(matches) == 2)
+    assert(text_starts_with(list_get(matches, 0).id, "doc-sql"))
+    let hyb: List[EmbeddingMatch] = rag_retrieve_hybrid(store, "BTree SQL database recovery", 2, 0.7)
+    assert(list_count(hyb) == 2)
+    assert(text_starts_with(list_get(hyb, 0).id, "doc-sql"))
+    let prompt: Text = rag_build_prompt("What is YazaBase?", hyb)
+    assert(text_find(prompt, "BTree") >= 0)
+
+    # LLM payloads & reply extraction
+    let msgs: List[LlmMessage] = List[LlmMessage]()
+    list_push(msgs, LlmMessage("user", prompt))
+    let oa_payload: Text = llm_build_chat_payload(llm_config_openai("sk-test", "gpt-4o-mini"), msgs)
+    assert(text_find(oa_payload, "gpt-4o-mini") >= 0)
+    let gem_payload: Text = llm_build_chat_payload(llm_config_gemini("gm-test", "gemini-2.5-flash"), msgs)
+    assert(text_find(gem_payload, "contents") >= 0)
+    let ol_payload: Text = llm_build_chat_payload(llm_config_ollama("http://127.0.0.1:11434", "llama3"), msgs)
+    assert(text_find(ol_payload, "llama3") >= 0)
+    let oa_msg: JsonObject = { content: "Hello from YAZA" }
+    let oa_choice: JsonObject = { message: oa_msg }
+    let oa_mock: JsonObject = { choices: JsonRaw("[" + oa_choice.encoded + "]") }
+    let oa_reply: Text = llm_extract_reply_text("openai", oa_mock.encoded)?
+    assert(oa_reply == "Hello from YAZA")
+    let gm_part: JsonObject = { text: "Gemini OK" }
+    let gm_content: JsonObject = { parts: JsonRaw("[" + gm_part.encoded + "]") }
+    let gm_cand: JsonObject = { content: gm_content }
+    let gm_mock: JsonObject = { candidates: JsonRaw("[" + gm_cand.encoded + "]") }
+    let gm_reply: Text = llm_extract_reply_text("gemini", gm_mock.encoded)?
+    assert(gm_reply == "Gemini OK")
+    let emb_payload: Text = llm_build_embedding_payload("text-embedding-3-small", "hello")
+    assert(text_find(emb_payload, "text-embedding-3-small") >= 0)
+    let tool_params: JsonObject = { type: "object" }
+    let tool_json: Text = llm_build_tool_schema("calc", "Adds numbers", tool_params.encoded)
+    assert(text_find(tool_json, "calc") >= 0)
+
+    # JSON typed boolean & float64 extractors (no backslash escaping needed)
+    let sample_obj: JsonObject = { flag_t: true, flag_f: false, f_pos: 0.75, f_neg: -12.5, f_int: 42, label: "ok" }
+    let s_json: Text = sample_obj.encoded
+    let bt: Option[Boolean] = json_extract_boolean(s_json, "flag_t")
+    let bf: Option[Boolean] = json_extract_boolean(s_json, "flag_f")
+    let bm: Option[Boolean] = json_extract_boolean(s_json, "missing")
+    let bn: Option[Boolean] = json_extract_boolean(s_json, "label")
+    assert(option_is_some(bt) and option_unwrap(bt))
+    assert(option_is_some(bf) and not option_unwrap(bf))
+    assert(not option_is_some(bm) and not option_is_some(bn))
+    let fp: Option[Float64] = json_extract_float64(s_json, "f_pos")
+    let fn_opt: Option[Float64] = json_extract_float64(s_json, "f_neg")
+    let fi: Option[Float64] = json_extract_float64(s_json, "f_int")
+    let fs: Option[Float64] = json_extract_float64(s_json, "label")
+    assert(option_is_some(fp) and math_abs_float64(option_unwrap(fp) - 0.75) < 0.0001)
+    assert(option_is_some(fn_opt) and math_abs_float64(option_unwrap(fn_opt) + 12.5) < 0.0001)
+    assert(option_is_some(fi) and math_abs_float64(option_unwrap(fi) - 42.0) < 0.0001)
+    assert(not option_is_some(fs))
+
+    # Eval metrics (classification + token F1 + Recall@K + MRR)
+    let preds: List[Number] = [1, 1, 0, 1]
+    let golds: List[Number] = [1, 0, 0, 1]
+    let m: EvalClassificationMetrics = eval_binary_metrics(preds, golds)?
+    assert(m.tp == 2 and m.fp == 1 and m.tn == 1 and m.fn_count == 0)
+    assert(eval_token_f1("fast native llvm", "fast llvm runtime") > 0.6)
+    let ret_ids: TextList = text_list()
+    list_push(ret_ids, "doc-ocr")
+    list_push(ret_ids, "doc-sql")
+    list_push(ret_ids, "doc-aud")
+    let rel_ids: TextList = text_list()
+    list_push(rel_ids, "doc-sql")
+    list_push(rel_ids, "doc-aud")
+    assert(eval_recall_at_k(ret_ids, rel_ids, 2) == 0.5)
+    assert(eval_recall_at_k(ret_ids, rel_ids, 3) == 1.0)
+    assert(eval_mrr(ret_ids, rel_ids) == 0.5)
+    return ok(true)
+
+fn run_one_soak_cycle() -> Result[Boolean, Text]:
+    # Image + OCR pipeline
+    let img: ImageBuffer = ocr_render_text_bitmap("OK: 1", 1)?
+    let bmp: Bytes = image_encode_bmp(img)?
+    let dec: ImageBuffer = image_decode_bmp(bmp)?
+    let _blur: ImageBuffer = image_gaussian_blur(image_to_grayscale(dec)?)?
+    let ocr_r: OcrResult = ocr_recognize_image(dec)?
+    assert(eval_exact_match(ocr_r.full_text, "OK: 1"))
+
+    # Audio DSP pipeline (WAV + Hann + Radix-2 FFT + Mel)
+    let tone: AudioBuffer = audio_sine_wave(440.0, 20, 8000, 0.5)?
+    let wav: Bytes = audio_encode_wav_pcm16(tone)?
+    let adec: AudioBuffer = audio_decode_wav_pcm16(wav)?
+    let frame: List[Float64] = audio_apply_hann_window(adec.samples, 0, 64)
+    let spec: List[Float64] = audio_fft_magnitude(frame)?
+    let mels: List[Float64] = audio_mel_energies(spec, 8000, 8)?
+    assert(list_count(mels) == 8)
+
+    # Tensor + Attention + RMSNorm + SiLU
+    let qdims: List[Number] = [2, 2]
+    let qvals: List[Float64] = [1.0, 0.0, 0.0, 1.0]
+    let qt: Tensor = tensor_from_list(qdims, qvals)?
+    let att: Tensor = tensor_scaled_dot_product_attention(qt, qt, qt)?
+    let rn: Tensor = tensor_rms_norm(att, 0.00001)?
+    let sl: Tensor = tensor_silu(rn)
+    assert(tensor_numel(sl) == 4)
+
+    # RAG hybrid retrieval + JSON typed extraction
+    let store: RagStore = rag_store_new(64)
+    let _cnt: Number = rag_store_add_document(store, RagDocument(id = "d1", title = "T", content = "BTree SQL WAL"), 64, 8)
+    let hits: List[EmbeddingMatch] = rag_retrieve_hybrid(store, "BTree WAL", 1, 0.7)
+    assert(list_count(hits) == 1)
+    let jo: JsonObject = { ok: true, score: 0.75 }
+    let jt: Text = jo.encoded
+    assert(option_unwrap(json_extract_boolean(jt, "ok")))
+    assert(math_abs_float64(option_unwrap(json_extract_float64(jt, "score")) - 0.75) < 0.0001)
+    return ok(true)
+
+fn test_arena_soak_zero_leak() -> Result[Boolean, Text]:
+    let scopes_before: Number = arena_live_scopes()
+    let used_before: Number = arena_used()
+    var iter: Number = 0
+    while iter < 500:
+        var cycle_ok: Boolean = false
+        arena_scope 16777216:
+            let cr: Result[Boolean, Text] = run_one_soak_cycle()
+            set cycle_ok = result_is_ok(cr)
+        assert(cycle_ok)
+        set iter = iter + 1
+    assert(arena_live_scopes() == scopes_before)
+    assert(arena_used() == used_before)
+    return ok(true)
+
+fn make_brace_pair_text(inner: Text) -> Text:
+    let lb_r: Result[Bytes, Text] = bytes_try_new_zeroed(1)
+    let rb_r: Result[Bytes, Text] = bytes_try_new_zeroed(1)
+    if not result_is_ok(lb_r) or not result_is_ok(rb_r):
+        return ""
+    let lb: Bytes = result_unwrap(lb_r)
+    let rb: Bytes = result_unwrap(rb_r)
+    let _s1: Boolean = bytes_try_set(lb, 0, 123)
+    let _s2: Boolean = bytes_try_set(rb, 0, 125)
+    return bytes_to_text(lb) + inner + bytes_to_text(rb)
+
+fn make_open_brace_text(tail: Text) -> Text:
+    let lb_r: Result[Bytes, Text] = bytes_try_new_zeroed(1)
+    if not result_is_ok(lb_r):
+        return ""
+    let lb: Bytes = result_unwrap(lb_r)
+    let _s1: Boolean = bytes_try_set(lb, 0, 123)
+    return bytes_to_text(lb) + tail
+
+fn test_malformed_and_truncation_fuzz() -> Result[Boolean, Text]:
+    # 1. Byte-by-byte truncation fuzz for BMP decoder (0 .. full_len - 1)
+    let small_img: ImageBuffer = image_new(4, 4, 3)?
+    let valid_bmp: Bytes = image_encode_bmp(small_img)?
+    let bmp_len: Number = bytes_length(valid_bmp)
+    var cut: Number = 0
+    while cut < bmp_len:
+        let trunc_bmp: Bytes = bytes_slice(valid_bmp, 0, cut)
+        assert(not result_is_ok(image_decode_bmp(trunc_bmp)))
+        set cut = cut + 1
+
+    # 2. Byte-by-byte truncation fuzz for WAV decoder (0 .. full_len - 1)
+    let small_tone: AudioBuffer = audio_sine_wave(440.0, 10, 8000, 0.5)?
+    let valid_wav: Bytes = audio_encode_wav_pcm16(small_tone)?
+    let wav_len: Number = bytes_length(valid_wav)
+    set cut = 0
+    while cut < wav_len:
+        let trunc_wav: Bytes = bytes_slice(valid_wav, 0, cut)
+        assert(not result_is_ok(audio_decode_wav_pcm16(trunc_wav)))
+        set cut = cut + 1
+
+    # 3. Crafted huge WAV chunk_size = 2147483647 must return err
+    let bad_wav: Bytes = bytes_slice(valid_wav, 0, wav_len)
+    let _huge: Boolean = audio_write_u32_le(bad_wav, 16, 2147483647)
+    assert(not result_is_ok(audio_decode_wav_pcm16(bad_wav)))
+
+    # 4. Malformed / adversarial JSON inputs for boolean & float64 extractors
+    let empty_obj: Text = make_brace_pair_text("")
+    let trunc_obj: Text = make_open_brace_text("bad")
+    assert(not option_is_some(json_extract_boolean("", "k")))
+    assert(not option_is_some(json_extract_boolean(empty_obj, "k")))
+    assert(not option_is_some(json_extract_boolean(trunc_obj, "k")))
+    assert(not option_is_some(json_extract_float64("", "k")))
+    assert(not option_is_some(json_extract_float64(empty_obj, "k")))
+    assert(not option_is_some(json_extract_float64(trunc_obj, "k")))
+
+    let bad_b1: JsonObject = { a: JsonRaw("true1"), b: JsonRaw("falsex"), c: JsonRaw("null"), d: "true" }
+    let bb: Text = bad_b1.encoded
+    assert(not option_is_some(json_extract_boolean(bb, "a")))
+    assert(not option_is_some(json_extract_boolean(bb, "b")))
+    assert(not option_is_some(json_extract_boolean(bb, "c")))
+    assert(not option_is_some(json_extract_boolean(bb, "d")))
+
+    let bad_f1: JsonObject = { a: JsonRaw("1."), b: JsonRaw("1e"), c: JsonRaw("1e+"), d: JsonRaw("null") }
+    let bf_json: Text = bad_f1.encoded
+    assert(not option_is_some(json_extract_float64(bf_json, "a")))
+    assert(not option_is_some(json_extract_float64(bf_json, "b")))
+    assert(not option_is_some(json_extract_float64(bf_json, "c")))
+    assert(not option_is_some(json_extract_float64(bf_json, "d")))
+
+    # 5. Malformed LLM reply JSON must return err cleanly
+    assert(not result_is_ok(llm_extract_reply_text("openai", "")))
+    assert(not result_is_ok(llm_extract_reply_text("openai", empty_obj)))
+    assert(not result_is_ok(llm_extract_reply_text("openai", trunc_obj)))
+    assert(not result_is_ok(llm_extract_reply_text("gemini", "")))
+    assert(not result_is_ok(llm_extract_reply_text("gemini", empty_obj)))
+    assert(not result_is_ok(llm_extract_reply_text("gemini", trunc_obj)))
+    return ok(true)
+
+start:
+    let r1: Result[Boolean, Text] = test_image_and_ocr()
+    if not result_is_ok(r1):
+        say "FAIL r1: " + result_unwrap_error(r1)
+        exit(1)
+    let r2: Result[Boolean, Text] = test_audio()
+    if not result_is_ok(r2):
+        say "FAIL r2: " + result_unwrap_error(r2)
+        exit(1)
+    let r3: Result[Boolean, Text] = test_tensor_and_nn()
+    if not result_is_ok(r3):
+        say "FAIL r3: " + result_unwrap_error(r3)
+        exit(1)
+    let r4: Result[Boolean, Text] = test_tokenizer_embedding_rag_llm_eval()
+    if not result_is_ok(r4):
+        say "FAIL r4: " + result_unwrap_error(r4)
+        exit(1)
+    let r5: Result[Boolean, Text] = test_arena_soak_zero_leak()
+    if not result_is_ok(r5):
+        say "FAIL r5: " + result_unwrap_error(r5)
+        exit(1)
+    let r6: Result[Boolean, Text] = test_malformed_and_truncation_fuzz()
+    if not result_is_ok(r6):
+        say "FAIL r6: " + result_unwrap_error(r6)
+        exit(1)
+    say "YAZA_STD_AI_SUITE_SMOKE: PASS"

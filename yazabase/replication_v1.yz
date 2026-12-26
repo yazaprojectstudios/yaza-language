@@ -579,3 +579,152 @@ fn yaza_db_replication_http_read_response_v1(conn: Number, timeout_ms: Number) -
     let body_start: Number = end_pos + 4
     let body_slice: Bytes = bytes_try_slice(full, body_start, bytes_length(full) - body_start)?
     return bytes_try_to_text(body_slice)
+
+shape YazaDbReplicationEndpointV1:
+    host: Text
+    port: Number
+    host_header: Text
+
+shape YazaDbReplicationHttpRespV1:
+    status_code: Number
+    body_text: Text
+
+shape YazaDbReplicationPullResultV1:
+    session: YazaDbSessionV1
+    applied_records: Number
+    applied_lsn: Number
+    primary_reachable: Boolean
+    error_message: Text
+
+fn yaza_db_replication_parse_endpoint_v1(endpoint: Text) -> Result[YazaDbReplicationEndpointV1, Text]:
+    var raw: Text = text_trim(endpoint)
+    if text_starts_with(raw, "http://"):
+        set raw = text_slice(raw, 7, text_length(raw) - 7)
+    let slash: Number = text_find(raw, "/")
+    if slash >= 0:
+        set raw = text_slice(raw, 0, slash)
+    if raw == "":
+        return err("YDBv1 replication endpoint is empty")
+    let colon: Number = text_find(raw, ":")
+    if colon < 0:
+        return ok(YazaDbReplicationEndpointV1(raw, 8080, raw + ":8080"))
+    let host: Text = text_trim(text_slice(raw, 0, colon))
+    let port_txt: Text = text_trim(text_slice(raw, colon + 1, text_length(raw) - (colon + 1)))
+    if host == "":
+        return err("YDBv1 replication endpoint host is empty")
+    let port_num: Number = number_try_parse(port_txt)?
+    if port_num < 1 or port_num > 65535:
+        return err("YDBv1 replication endpoint port out of range")
+    return ok(YazaDbReplicationEndpointV1(host, port_num, host + ":" + number_text(port_num)))
+
+fn yaza_db_replication_http_request_with_auth_v1(method: Text, target: Text, host_header: Text, auth_token: Text, body_json: Text) -> Bytes:
+    let body_bytes: Bytes = bytes_from_text(body_json)
+    var headers: Text = method + " " + target + " HTTP/1.1\r\nHost: " + host_header + "\r\nConnection: close\r\nContent-Type: application/json\r\n"
+    if auth_token != "":
+        set headers = headers + "Authorization: Bearer " + auth_token + "\r\n"
+    set headers = headers + "Content-Length: " + number_text(bytes_length(body_bytes)) + "\r\n\r\n"
+    return bytes_concat(bytes_from_text(headers), body_bytes)
+
+fn yaza_db_replication_http_read_status_and_body_v1(conn: Number, timeout_ms: Number) -> Result[YazaDbReplicationHttpRespV1, Text]:
+    let chunks_res: Result[List[Bytes], Text] = list_try_new()
+    if not result_is_ok(chunks_res):
+        return err("YDBv1 replication HTTP client buffer allocation failed")
+    let chunks: List[Bytes] = result_unwrap(chunks_res)
+    var deadline_ms: Number = monotonic_ms() + timeout_ms
+    var header_end: Number = -1
+    var expected_total: Number = -1
+    var total_len: Number = 0
+    while true:
+        let rem: Number = deadline_ms - monotonic_ms()
+        if rem <= 0:
+            return err("YDBv1 replication HTTP client timed out")
+        let part_res: Result[Bytes, Text] = tcp_read(conn, 65536, rem)
+        if not result_is_ok(part_res):
+            return err(result_unwrap_error(part_res))
+        let part: Bytes = result_unwrap(part_res)
+        if bytes_length(part) == 0:
+            break
+        if not list_try_push(chunks, part):
+            return err("YDBv1 replication HTTP response append failed")
+        set total_len = total_len + bytes_length(part)
+        let joined: Bytes = bytes_join(chunks)?
+        if header_end < 0:
+            set header_end = http_find_header_end_bytes(joined)
+            if header_end >= 0:
+                let hdr_bytes: Bytes = bytes_try_slice(joined, 0, header_end)?
+                let hdr_text: Text = bytes_try_to_text(hdr_bytes)?
+                var cl_idx: Number = text_find(hdr_text, "Content-Length:")
+                if cl_idx < 0:
+                    set cl_idx = text_find(hdr_text, "content-length:")
+                if cl_idx >= 0:
+                    let after_cl: Text = text_slice(hdr_text, cl_idx + 15, text_length(hdr_text) - (cl_idx + 15))
+                    let eol_idx: Number = text_find(after_cl, "\r\n")
+                    var cl_str: Text = after_cl
+                    if eol_idx >= 0:
+                        set cl_str = text_slice(after_cl, 0, eol_idx)
+                    let cl_num: Result[Number, Text] = number_try_parse(text_trim(cl_str))
+                    if result_is_ok(cl_num):
+                        set expected_total = header_end + 4 + result_unwrap(cl_num)
+        if expected_total >= 0 and total_len >= expected_total:
+            break
+    if list_count(chunks) == 0:
+        return err("YDBv1 replication HTTP response was empty")
+    let full: Bytes = bytes_join(chunks)?
+    let end_pos: Number = http_find_header_end_bytes(full)
+    if end_pos < 0:
+        return err("YDBv1 replication HTTP response missing header terminator")
+    let hdr_slice: Bytes = bytes_try_slice(full, 0, end_pos)?
+    let hdr_txt: Text = bytes_try_to_text(hdr_slice)?
+    var status_code: Number = 0
+    let sp1: Number = text_find(hdr_txt, " ")
+    if sp1 >= 0 and sp1 + 4 <= text_length(hdr_txt):
+        let code_res: Result[Number, Text] = number_try_parse(text_trim(text_slice(hdr_txt, sp1 + 1, 3)))
+        if result_is_ok(code_res):
+            set status_code = result_unwrap(code_res)
+    let body_start: Number = end_pos + 4
+    let body_slice: Bytes = bytes_try_slice(full, body_start, bytes_length(full) - body_start)?
+    let body_txt: Text = bytes_try_to_text(body_slice)?
+    return ok(YazaDbReplicationHttpRespV1(status_code, body_txt))
+
+fn yaza_db_replication_http_pull_and_apply_v1(session: YazaDbSessionV1, endpoint: Text, auth_token: Text, replica_id: Text) -> YazaDbReplicationPullResultV1:
+    let ep_res: Result[YazaDbReplicationEndpointV1, Text] = yaza_db_replication_parse_endpoint_v1(endpoint)
+    if not result_is_ok(ep_res):
+        return YazaDbReplicationPullResultV1(session, 0, session.wal.next_lsn, false, result_unwrap_error(ep_res))
+    let ep: YazaDbReplicationEndpointV1 = result_unwrap(ep_res)
+    let conn_res: Result[Number, Text] = tcp_connect(ep.host, ep.port, 1500)
+    if not result_is_ok(conn_res):
+        return YazaDbReplicationPullResultV1(session, 0, session.wal.next_lsn, false, result_unwrap_error(conn_res))
+    let conn: Number = result_unwrap(conn_res)
+    let target: Text = "/api/v1/replication/wal?from_lsn=" + number_text(session.wal.next_lsn) + "&max_bytes=1048576"
+    let req_wire: Bytes = yaza_db_replication_http_request_with_auth_v1("GET", target, ep.host_header, auth_token, "")
+    let wr_res: Result[Number, Text] = tcp_write(conn, req_wire, 1500)
+    if not result_is_ok(wr_res):
+        let _cl: Result[Boolean, Text] = tcp_close(conn)
+        return YazaDbReplicationPullResultV1(session, 0, session.wal.next_lsn, false, result_unwrap_error(wr_res))
+    let resp_res: Result[YazaDbReplicationHttpRespV1, Text] = yaza_db_replication_http_read_status_and_body_v1(conn, 2000)
+    let _cl2: Result[Boolean, Text] = tcp_close(conn)
+    if not result_is_ok(resp_res):
+        return YazaDbReplicationPullResultV1(session, 0, session.wal.next_lsn, false, result_unwrap_error(resp_res))
+    let resp: YazaDbReplicationHttpRespV1 = result_unwrap(resp_res)
+    if resp.status_code != 200:
+        return YazaDbReplicationPullResultV1(session, 0, session.wal.next_lsn, false, "primary returned HTTP " + number_text(resp.status_code))
+    let chunk_res: Result[YazaDbWalChunkV1, Text] = yaza_db_replication_parse_wal_chunk_json_v1(resp.body_text)
+    if not result_is_ok(chunk_res):
+        return YazaDbReplicationPullResultV1(session, 0, session.wal.next_lsn, true, result_unwrap_error(chunk_res))
+    let chunk: YazaDbWalChunkV1 = result_unwrap(chunk_res)
+    if chunk.record_count == 0:
+        return YazaDbReplicationPullResultV1(session, 0, session.wal.next_lsn, true, "")
+    let apply_res: Result[YazaDbReplicationApplyOutcomeV1, Text] = yaza_db_replication_apply_wal_chunk_v1(session, chunk)
+    if not result_is_ok(apply_res):
+        return YazaDbReplicationPullResultV1(session, 0, session.wal.next_lsn, true, result_unwrap_error(apply_res))
+    let applied: YazaDbReplicationApplyOutcomeV1 = result_unwrap(apply_res)
+    # Best-effort ack back to primary
+    let ack_conn_res: Result[Number, Text] = tcp_connect(ep.host, ep.port, 1000)
+    if result_is_ok(ack_conn_res):
+        let ack_conn: Number = result_unwrap(ack_conn_res)
+        let ack_body: Text = "{\"replica_id\":\"" + json_escape_text(replica_id) + "\",\"applied_lsn\":" + number_text(applied.applied_lsn) + "}"
+        let ack_req: Bytes = yaza_db_replication_http_request_with_auth_v1("POST", "/api/v1/replication/ack", ep.host_header, auth_token, ack_body)
+        let _aw: Result[Number, Text] = tcp_write(ack_conn, ack_req, 1000)
+        let _ar: Result[YazaDbReplicationHttpRespV1, Text] = yaza_db_replication_http_read_status_and_body_v1(ack_conn, 1000)
+        let _ac: Result[Boolean, Text] = tcp_close(ack_conn)
+    return YazaDbReplicationPullResultV1(applied.session, applied.applied_records, applied.applied_lsn, true, "")

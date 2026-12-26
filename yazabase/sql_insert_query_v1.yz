@@ -143,12 +143,47 @@ fn yaza_db_prepare_insert_query_v1(storage: YazaDbStorageHandleV1, read_header: 
     let prepared: YazaDbSqlInsertPreparedWithPlanV1 = yaza_db_prepare_insert_query_with_plan_cache_v1(storage, read_header, source, parameters, cached_catalog, cached_index_rows, none)?
     return ok(prepared.bound)
 
+fn yaza_db_sql_insert_chunk_slice_v1(batch: YazaSqlInsertMaterializedV1, start: Number, count: Number) -> Result[YazaSqlInsertMaterializedV1, Text]:
+    let rows_res: Result[List[YazaSqlInsertMaterializedRowV1], Text] = list_try_new()
+    if not result_is_ok(rows_res): return err("YDBv1 SQL INSERT chunk could not allocate row slice")
+    let sub_rows: List[YazaSqlInsertMaterializedRowV1] = result_unwrap(rows_res)
+    if not list_try_reserve(sub_rows, count): return err("YDBv1 SQL INSERT chunk could not reserve row slice")
+    var idx: Number = 0
+    while idx < count:
+        if not list_try_push(sub_rows, list_get(batch.rows, start + idx)): return err("YDBv1 SQL INSERT chunk could not append row")
+        set idx = idx + 1
+    return ok(YazaSqlInsertMaterializedV1(batch.table_id, batch.catalog_version, batch.columns, sub_rows))
+
+fn yaza_db_sql_insert_write_chunked_v1(storage: YazaDbStorageHandleV1, wal: YazaDbWalLogV1, bound: YazaDbSqlInsertBoundQueryV1, defer_checkpoint: Boolean, sync_commit_wal: Boolean) -> Result[YazaDbWriteCommitV1, Text]:
+    let total: Number = list_count(bound.batch.rows)
+    if total <= 900:
+        let committed: YazaDbWriteCommitV1 = yaza_db_sql_insert_write_with_indexes_sync_policy_for_schema_v1(storage, wal, bound.table_root_page_id, bound.key_ordinals, bound.table_schema_version, bound.batch, bound.indexes, defer_checkpoint, sync_commit_wal)?
+        return ok(YazaDbWriteCommitV1(committed.storage, committed.wal, committed.txn_id, committed.commit_ts, total))
+    var cur_storage: YazaDbStorageHandleV1 = storage
+    var cur_wal: YazaDbWalLogV1 = wal
+    var last_txn: Number = 0
+    var last_ts: Number = 0
+    var offset: Number = 0
+    while offset < total:
+        var count: Number = 900
+        if total - offset < count: set count = total - offset
+        let is_last: Boolean = (offset + count >= total)
+        let sub_batch: YazaSqlInsertMaterializedV1 = yaza_db_sql_insert_chunk_slice_v1(bound.batch, offset, count)?
+        let chunk_defer: Boolean = defer_checkpoint or (not is_last)
+        let chunk_sync: Boolean = sync_commit_wal and is_last
+        let committed: YazaDbWriteCommitV1 = yaza_db_sql_insert_write_with_indexes_sync_policy_for_schema_v1(cur_storage, cur_wal, bound.table_root_page_id, bound.key_ordinals, bound.table_schema_version, sub_batch, bound.indexes, chunk_defer, chunk_sync)?
+        set cur_storage = committed.storage
+        set cur_wal = committed.wal
+        set last_txn = committed.txn_id
+        set last_ts = committed.commit_ts
+        set offset = offset + count
+    return ok(YazaDbWriteCommitV1(cur_storage, cur_wal, last_txn, last_ts, total))
+
 fn yaza_db_execute_insert_with_plan_cache_v1(storage: YazaDbStorageHandleV1, wal: YazaDbWalLogV1, source: Text, parameters: List[YazaSqlValueV1], defer_checkpoint: Boolean, sync_commit_wal: Boolean, cached_catalog: Option[YazaDbCatalogSnapshotWithRootsV1], cached_index_rows: Option[List[YazaDbRowV1]], cached_entry: Option[YazaDbWritePlanCacheEntryV1]) -> Result[YazaDbSqlInsertCachedCommitV1, Text]:
     if storage.root != wal.root or not bytes_equal(storage.header.db_uuid, wal.db_uuid): return err("YDBv1 SQL INSERT storage and WAL handles belong to different databases")
     let prepared: YazaDbSqlInsertPreparedWithPlanV1 = yaza_db_prepare_insert_query_with_plan_cache_v1(storage, storage.header, source, parameters, cached_catalog, cached_index_rows, cached_entry)?
-    let bound: YazaDbSqlInsertBoundQueryV1 = prepared.bound
-    let committed: YazaDbWriteCommitV1 = yaza_db_sql_insert_write_with_indexes_sync_policy_for_schema_v1(storage, wal, bound.table_root_page_id, bound.key_ordinals, bound.table_schema_version, bound.batch, bound.indexes, defer_checkpoint, sync_commit_wal)?
-    return ok(YazaDbSqlInsertCachedCommitV1(YazaDbWriteCommitV1(committed.storage, committed.wal, committed.txn_id, committed.commit_ts, list_count(bound.batch.rows)), prepared.cache_entry))
+    let committed: YazaDbWriteCommitV1 = yaza_db_sql_insert_write_chunked_v1(storage, wal, prepared.bound, defer_checkpoint, sync_commit_wal)?
+    return ok(YazaDbSqlInsertCachedCommitV1(committed, prepared.cache_entry))
 
 fn yaza_db_execute_insert_with_sync_policy_v1(storage: YazaDbStorageHandleV1, wal: YazaDbWalLogV1, source: Text, parameters: List[YazaSqlValueV1], defer_checkpoint: Boolean, sync_commit_wal: Boolean, cached_catalog: Option[YazaDbCatalogSnapshotWithRootsV1], cached_index_rows: Option[List[YazaDbRowV1]]) -> Result[YazaDbWriteCommitV1, Text]:
     let res: YazaDbSqlInsertCachedCommitV1 = yaza_db_execute_insert_with_plan_cache_v1(storage, wal, source, parameters, defer_checkpoint, sync_commit_wal, cached_catalog, cached_index_rows, none)?
@@ -162,11 +197,39 @@ fn yaza_db_prepare_insert_in_tx_v1(transaction: YazaDbWriteTransactionV1, source
 
 fn yaza_db_execute_insert_in_tx_v1(transaction: YazaDbWriteTransactionV1, source: Text, parameters: List[YazaSqlValueV1], cached_catalog: Option[YazaDbCatalogSnapshotWithRootsV1], cached_index_rows: Option[List[YazaDbRowV1]]) -> Result[YazaDbTxDmlResultV1, Text]:
     let bound: YazaDbSqlInsertBoundQueryV1 = yaza_db_prepare_insert_in_tx_v1(transaction, source, parameters, cached_catalog, cached_index_rows)?
-    return yaza_db_sql_insert_write_in_tx_for_schema_v1(transaction, bound.table_root_page_id, bound.key_ordinals, bound.table_schema_version, bound.batch, bound.indexes)
+    let total: Number = list_count(bound.batch.rows)
+    if total <= 900:
+        return yaza_db_sql_insert_write_in_tx_for_schema_v1(transaction, bound.table_root_page_id, bound.key_ordinals, bound.table_schema_version, bound.batch, bound.indexes)
+    var cur_tx: YazaDbWriteTransactionV1 = transaction
+    var offset: Number = 0
+    while offset < total:
+        var count: Number = 900
+        if total - offset < count: set count = total - offset
+        let sub_batch: YazaSqlInsertMaterializedV1 = yaza_db_sql_insert_chunk_slice_v1(bound.batch, offset, count)?
+        let step: YazaDbTxDmlResultV1 = yaza_db_sql_insert_write_in_tx_for_schema_v1(cur_tx, bound.table_root_page_id, bound.key_ordinals, bound.table_schema_version, sub_batch, bound.indexes)?
+        set cur_tx = step.transaction
+        set offset = offset + count
+    return ok(YazaDbTxDmlResultV1(cur_tx, total))
 
 fn yaza_db_execute_insert_in_tx_with_overlay_v1(transaction: YazaDbWriteTransactionV1, source: Text, parameters: List[YazaSqlValueV1], cached_catalog: Option[YazaDbCatalogSnapshotWithRootsV1], cached_index_rows: Option[List[YazaDbRowV1]], overlay: YazaDbDirtyPageOverlayV1) -> Result[YazaDbTxOverlayDmlResultV1, Text]:
     let bound: YazaDbSqlInsertBoundQueryV1 = yaza_db_prepare_insert_in_tx_v1(transaction, source, parameters, cached_catalog, cached_index_rows)?
-    return yaza_db_sql_insert_write_in_tx_with_overlay_v1(transaction, bound.table_root_page_id, bound.key_ordinals, bound.table_schema_version, bound.batch, bound.indexes, overlay)
+    let total: Number = list_count(bound.batch.rows)
+    if total <= 900:
+        return yaza_db_sql_insert_write_in_tx_with_overlay_v1(transaction, bound.table_root_page_id, bound.key_ordinals, bound.table_schema_version, bound.batch, bound.indexes, overlay)
+    var cur_tx: YazaDbWriteTransactionV1 = transaction
+    var cur_ov: YazaDbDirtyPageOverlayV1 = overlay
+    var all_handled: Boolean = true
+    var offset: Number = 0
+    while offset < total:
+        var count: Number = 900
+        if total - offset < count: set count = total - offset
+        let sub_batch: YazaSqlInsertMaterializedV1 = yaza_db_sql_insert_chunk_slice_v1(bound.batch, offset, count)?
+        let step: YazaDbTxOverlayDmlResultV1 = yaza_db_sql_insert_write_in_tx_with_overlay_v1(cur_tx, bound.table_root_page_id, bound.key_ordinals, bound.table_schema_version, sub_batch, bound.indexes, cur_ov)?
+        set cur_tx = step.transaction
+        set cur_ov = step.overlay
+        if not step.handled: set all_handled = false
+        set offset = offset + count
+    return ok(YazaDbTxOverlayDmlResultV1(cur_tx, cur_ov, total, all_handled))
 
 fn yaza_db_execute_insert_in_tx_with_overlay_cached_v1(transaction: YazaDbWriteTransactionV1, source: Text, parameters: List[YazaSqlValueV1], cached_catalog: Option[YazaDbCatalogSnapshotWithRootsV1], cached_index_rows: Option[List[YazaDbRowV1]], overlay: YazaDbDirtyPageOverlayV1, cached_entry: Option[YazaDbWritePlanCacheEntryV1]) -> Result[YazaDbTxOverlayCachedDmlResultV1, Text]:
     if not transaction.active or transaction.storage.root != transaction.wal.root or not bytes_equal(transaction.storage.header.db_uuid, transaction.wal.db_uuid):
@@ -174,16 +237,31 @@ fn yaza_db_execute_insert_in_tx_with_overlay_cached_v1(transaction: YazaDbWriteT
     let read_header: YazaDbFileHeaderV1 = YazaDbFileHeaderV1(transaction.storage.header.db_uuid, transaction.storage.header.checkpoint_lsn, transaction.storage.header.next_txn_id, transaction.commit_ts + 1, transaction.storage.header.catalog_root, transaction.storage.header.page_count, transaction.storage.header.flags)
     let prepared: YazaDbSqlInsertPreparedWithPlanV1 = yaza_db_prepare_insert_query_with_plan_cache_v1(transaction.storage, read_header, source, parameters, cached_catalog, cached_index_rows, cached_entry)?
     let bound: YazaDbSqlInsertBoundQueryV1 = prepared.bound
-    let dml: YazaDbTxOverlayDmlResultV1 = yaza_db_sql_insert_write_in_tx_with_overlay_v1(transaction, bound.table_root_page_id, bound.key_ordinals, bound.table_schema_version, bound.batch, bound.indexes, overlay)?
-    return ok(YazaDbTxOverlayCachedDmlResultV1(dml, prepared.cache_entry))
+    let total: Number = list_count(bound.batch.rows)
+    if total <= 900:
+        let dml: YazaDbTxOverlayDmlResultV1 = yaza_db_sql_insert_write_in_tx_with_overlay_v1(transaction, bound.table_root_page_id, bound.key_ordinals, bound.table_schema_version, bound.batch, bound.indexes, overlay)?
+        return ok(YazaDbTxOverlayCachedDmlResultV1(dml, prepared.cache_entry))
+    var cur_tx: YazaDbWriteTransactionV1 = transaction
+    var cur_ov: YazaDbDirtyPageOverlayV1 = overlay
+    var all_handled: Boolean = true
+    var offset: Number = 0
+    while offset < total:
+        var count: Number = 900
+        if total - offset < count: set count = total - offset
+        let sub_batch: YazaSqlInsertMaterializedV1 = yaza_db_sql_insert_chunk_slice_v1(bound.batch, offset, count)?
+        let step: YazaDbTxOverlayDmlResultV1 = yaza_db_sql_insert_write_in_tx_with_overlay_v1(cur_tx, bound.table_root_page_id, bound.key_ordinals, bound.table_schema_version, sub_batch, bound.indexes, cur_ov)?
+        set cur_tx = step.transaction
+        set cur_ov = step.overlay
+        if not step.handled: set all_handled = false
+        set offset = offset + count
+    return ok(YazaDbTxOverlayCachedDmlResultV1(YazaDbTxOverlayDmlResultV1(cur_tx, cur_ov, total, all_handled), prepared.cache_entry))
 
 fn yaza_db_execute_insert_with_policy_v1(storage: YazaDbStorageHandleV1, wal: YazaDbWalLogV1, source: Text, parameters: List[YazaSqlValueV1], defer_checkpoint: Boolean, cached_catalog: Option[YazaDbCatalogSnapshotWithRootsV1], cached_index_rows: Option[List[YazaDbRowV1]]) -> Result[YazaDbWriteCommitV1, Text]:
     return yaza_db_execute_insert_with_sync_policy_v1(storage, wal, source, parameters, defer_checkpoint, true, cached_catalog, cached_index_rows)
 
 fn yaza_db_execute_insert_bound_with_sync_policy_v1(storage: YazaDbStorageHandleV1, wal: YazaDbWalLogV1, bound: YazaDbSqlInsertBoundQueryV1, defer_checkpoint: Boolean, sync_commit_wal: Boolean) -> Result[YazaDbWriteCommitV1, Text]:
     if storage.root != wal.root or not bytes_equal(storage.header.db_uuid, wal.db_uuid): return err("YDBv1 SQL INSERT storage and WAL handles belong to different databases")
-    let committed: YazaDbWriteCommitV1 = yaza_db_sql_insert_write_with_indexes_sync_policy_for_schema_v1(storage, wal, bound.table_root_page_id, bound.key_ordinals, bound.table_schema_version, bound.batch, bound.indexes, defer_checkpoint, sync_commit_wal)?
-    return ok(YazaDbWriteCommitV1(committed.storage, committed.wal, committed.txn_id, committed.commit_ts, list_count(bound.batch.rows)))
+    return yaza_db_sql_insert_write_chunked_v1(storage, wal, bound, defer_checkpoint, sync_commit_wal)
 
 fn yaza_db_execute_insert_session_with_overlay_v1(storage: YazaDbStorageHandleV1, wal: YazaDbWalLogV1, source: Text, parameters: List[YazaSqlValueV1], cached_catalog: Option[YazaDbCatalogSnapshotWithRootsV1], cached_index_rows: Option[List[YazaDbRowV1]], overlay: YazaDbDirtyPageOverlayV1, cached_entry: Option[YazaDbWritePlanCacheEntryV1], sync_commit_wal: Boolean) -> Result[YazaDbSqlInsertSessionOverlayAttemptV1, Text]:
     if storage.root != wal.root or not bytes_equal(storage.header.db_uuid, wal.db_uuid):
@@ -195,6 +273,8 @@ fn yaza_db_execute_insert_session_with_overlay_v1(storage: YazaDbStorageHandleV1
         return err(result_unwrap_error(prep_res))
     let prepared: YazaDbSqlInsertPreparedWithPlanV1 = result_unwrap(prep_res)
     let bound: YazaDbSqlInsertBoundQueryV1 = prepared.bound
+    if list_count(bound.batch.rows) > 900:
+        return ok(YazaDbSqlInsertSessionOverlayAttemptV1(YazaDbSqlInsertOverlayAttemptV1(false, none, overlay), prepared.cache_entry, some(bound)))
     let exec_res: Result[YazaDbSqlInsertOverlayAttemptV1, Text] = yaza_db_sql_insert_try_execute_overlay_with_sync_v1(storage, wal, bound.table_root_page_id, bound.key_ordinals, bound.table_schema_version, bound.batch, bound.indexes, overlay, sync_commit_wal)
     if not result_is_ok(exec_res):
         let err_msg: Text = result_unwrap_error(exec_res)

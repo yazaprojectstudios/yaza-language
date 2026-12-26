@@ -1,0 +1,359 @@
+use "std/math"
+use "std/ai/tensor"
+use "std/ai/nn"
+use "std/ai/autograd"
+use "std/ai/gguf"
+use "std/ai/onnx"
+
+fn test_autograd_finite_diff() -> Result[Boolean, Text]:
+    # 1. Verify MatMul + AddBias2D + Tanh + Sigmoid + SiLU + MSE gradients against central finite difference
+    let eps: Float64 = 0.0001
+    let x_d: List[Number] = [1, 2]
+    let x_v: List[Float64] = [0.8, -0.5]
+    let w_d: List[Number] = [2, 2]
+    let w_v: List[Float64] = [0.5, -0.4, 0.3, 0.7]
+    let b_d: List[Number] = [2]
+    let b_v: List[Float64] = [0.1, -0.2]
+    let t_v: List[Float64] = [0.6, 0.2]
+
+    let x_t: Tensor = tensor_from_list(x_d, x_v)?
+    let w_t: Tensor = tensor_from_list(w_d, w_v)?
+    let b_t: Tensor = tensor_from_list(b_d, b_v)?
+    let t_t: Tensor = tensor_from_list(x_d, t_v)?
+
+    let tape: AutogradTape = ag_tape_new()
+    let xi: Number = ag_leaf(tape, x_t, false)
+    let wi: Number = ag_leaf(tape, w_t, true)
+    let bi: Number = ag_leaf(tape, b_t, true)
+    let ti: Number = ag_leaf(tape, t_t, false)
+    let mm: Number = ag_matmul(tape, xi, wi)?
+    let ab: Number = ag_add_bias_2d(tape, mm, bi)?
+    let act1: Number = ag_tanh(tape, ab)
+    let act2: Number = ag_silu(tape, act1)
+    let act3: Number = ag_sigmoid(tape, act2)
+    let loss: Number = ag_mse_loss(tape, act3, ti)?
+    let _bw: Boolean = ag_backward(tape, loss)?
+    let analytic_gw: List[Float64] = ag_node_grad(tape, wi)
+
+    var idx: Number = 0
+    while idx < 4:
+        let wp: List[Float64] = [w_v[0], w_v[1], w_v[2], w_v[3]]
+        let wm: List[Float64] = [w_v[0], w_v[1], w_v[2], w_v[3]]
+        let _sp: Boolean = list_try_set(wp, idx, list_get(wp, idx) + eps)
+        let _sm: Boolean = list_try_set(wm, idx, list_get(wm, idx) - eps)
+        let tp: AutogradTape = ag_tape_new()
+        let lp_id: Number = ag_mse_loss(tp, ag_sigmoid(tp, ag_silu(tp, ag_tanh(tp, ag_add_bias_2d(tp, ag_matmul(tp, ag_leaf(tp, x_t, false), ag_leaf(tp, tensor_from_list(w_d, wp)?, false))?, ag_leaf(tp, b_t, false))?))), ag_leaf(tp, t_t, false))?
+        let tm: AutogradTape = ag_tape_new()
+        let lm_id: Number = ag_mse_loss(tm, ag_sigmoid(tm, ag_silu(tm, ag_tanh(tm, ag_add_bias_2d(tm, ag_matmul(tm, ag_leaf(tm, x_t, false), ag_leaf(tm, tensor_from_list(w_d, wm)?, false))?, ag_leaf(tm, b_t, false))?))), ag_leaf(tm, t_t, false))?
+        let num_g: Float64 = (list_get(ag_node_value(tp, lp_id).data, 0) - list_get(ag_node_value(tm, lm_id).data, 0)) / (2.0 * eps)
+        assert(math_abs_float64(list_get(analytic_gw, idx) - num_g) < 0.001)
+        set idx = idx + 1
+
+    # 2. Cross-entropy loss gradient check
+    let ce_d: List[Number] = [3]
+    let ce_v: List[Float64] = [1.0, 2.0, -0.5]
+    let ce_tape: AutogradTape = ag_tape_new()
+    let ce_l: Number = ag_leaf(ce_tape, tensor_from_list(ce_d, ce_v)?, true)
+    let ce_loss: Number = ag_cross_entropy_loss(ce_tape, ce_l, 1)?
+    let _cbw: Boolean = ag_backward(ce_tape, ce_loss)?
+    let ce_g: List[Float64] = ag_node_grad(ce_tape, ce_l)
+    set idx = 0
+    while idx < 3:
+        let cp: List[Float64] = [ce_v[0], ce_v[1], ce_v[2]]
+        let cm: List[Float64] = [ce_v[0], ce_v[1], ce_v[2]]
+        let _sp2: Boolean = list_try_set(cp, idx, list_get(cp, idx) + eps)
+        let _sm2: Boolean = list_try_set(cm, idx, list_get(cm, idx) - eps)
+        let tp2: AutogradTape = ag_tape_new()
+        let lp2: Number = ag_cross_entropy_loss(tp2, ag_leaf(tp2, tensor_from_list(ce_d, cp)?, false), 1)?
+        let tm2: AutogradTape = ag_tape_new()
+        let lm2: Number = ag_cross_entropy_loss(tm2, ag_leaf(tm2, tensor_from_list(ce_d, cm)?, false), 1)?
+        let num_ce: Float64 = (list_get(ag_node_value(tp2, lp2).data, 0) - list_get(ag_node_value(tm2, lm2).data, 0)) / (2.0 * eps)
+        assert(math_abs_float64(list_get(ce_g, idx) - num_ce) < 0.001)
+        set idx = idx + 1
+
+    # 3. Invalid node ID and AdamW hyperparameter guards
+    assert(not result_is_ok(ag_add(ce_tape, 99, 0)))
+    assert(not result_is_ok(ag_matmul(ce_tape, -1, 0)))
+    assert(not result_is_ok(ag_mse_loss(ce_tape, 0, 99)))
+    let bad_st: AdamWState = ag_adamw_new(2)
+    let bp: List[Float64] = [1.0, 2.0]
+    let bg: List[Float64] = [0.1, 0.2]
+    assert(not result_is_ok(ag_adamw_step(bad_st, bp, bg, 0.01, 1.0, 0.999, 0.00000001, 0.0)))
+    assert(not result_is_ok(ag_adamw_step(bad_st, bp, bg, -0.01, 0.9, 0.999, 0.00000001, 0.0)))
+    return ok(true)
+
+fn test_autograd_xor_training() -> Result[Boolean, Text]:
+    # Train a [2 -> 4 -> 1] MLP with tanh + sigmoid + AdamW on XOR
+    let x_dims: List[Number] = [4, 2]
+    let x_vals: List[Float64] = [0.0, 0.0, 0.0, 1.0, 1.0, 0.0, 1.0, 1.0]
+    let y_dims: List[Number] = [4, 1]
+    let y_vals: List[Float64] = [0.0, 1.0, 1.0, 0.0]
+    let x_t: Tensor = tensor_from_list(x_dims, x_vals)?
+    let y_t: Tensor = tensor_from_list(y_dims, y_vals)?
+
+    let w1_d: List[Number] = [2, 4]
+    let w1: Tensor = tensor_from_list(w1_d, [0.9, -0.7, 0.6, -0.8, -0.8, 0.9, 0.7, -0.5])?
+    let b1_d: List[Number] = [4]
+    let b1: Tensor = tensor_from_list(b1_d, [0.1, -0.1, 0.2, -0.2])?
+    let w2_d: List[Number] = [4, 1]
+    let w2: Tensor = tensor_from_list(w2_d, [0.8, 0.7, -0.6, 0.5])?
+    let b2_d: List[Number] = [1]
+    let b2: Tensor = tensor_from_list(b2_d, [0.0])?
+
+    var st_w1: AdamWState = ag_adamw_new(8)
+    var st_b1: AdamWState = ag_adamw_new(4)
+    var st_w2: AdamWState = ag_adamw_new(4)
+    var st_b2: AdamWState = ag_adamw_new(1)
+
+    var last_loss: Float64 = 1.0
+    var epoch: Number = 0
+    while epoch < 250:
+        let tape: AutogradTape = ag_tape_new()
+        let xi: Number = ag_leaf(tape, x_t, false)
+        let yi: Number = ag_leaf(tape, y_t, false)
+        let w1i: Number = ag_leaf(tape, w1, true)
+        let b1i: Number = ag_leaf(tape, b1, true)
+        let w2i: Number = ag_leaf(tape, w2, true)
+        let b2i: Number = ag_leaf(tape, b2, true)
+        let h: Number = ag_tanh(tape, ag_add_bias_2d(tape, ag_matmul(tape, xi, w1i)?, b1i)?)
+        let pred: Number = ag_sigmoid(tape, ag_add_bias_2d(tape, ag_matmul(tape, h, w2i)?, b2i)?)
+        let loss: Number = ag_mse_loss(tape, pred, yi)?
+        set last_loss = list_get(ag_node_value(tape, loss).data, 0)
+        let _bw: Boolean = ag_backward(tape, loss)?
+        set st_w1 = ag_adamw_step(st_w1, w1.data, ag_node_grad(tape, w1i), 0.06, 0.9, 0.999, 0.00000001, 0.0)?
+        set st_b1 = ag_adamw_step(st_b1, b1.data, ag_node_grad(tape, b1i), 0.06, 0.9, 0.999, 0.00000001, 0.0)?
+        set st_w2 = ag_adamw_step(st_w2, w2.data, ag_node_grad(tape, w2i), 0.06, 0.9, 0.999, 0.00000001, 0.0)?
+        set st_b2 = ag_adamw_step(st_b2, b2.data, ag_node_grad(tape, b2i), 0.06, 0.9, 0.999, 0.00000001, 0.0)?
+        set epoch = epoch + 1
+
+    assert(last_loss < 0.02)
+    let h_eval: Tensor = tensor_tanh(tensor_add_bias_2d(tensor_matmul(x_t, w1)?, b1)?)
+    let p_eval: Tensor = tensor_sigmoid(tensor_add_bias_2d(tensor_matmul(h_eval, w2)?, b2)?)
+    assert(list_get(p_eval.data, 0) < 0.2)
+    assert(list_get(p_eval.data, 1) > 0.8)
+    assert(list_get(p_eval.data, 2) > 0.8)
+    assert(list_get(p_eval.data, 3) < 0.2)
+    return ok(true)
+
+fn test_gguf_and_onnx() -> Result[Boolean, Text]:
+    # 1. GGUF F32 encode -> parse -> load round-trip
+    let t1_d: List[Number] = [2, 2]
+    let t1: Tensor = tensor_from_list(t1_d, [1.5, -2.25, 0.0, 3.75])?
+    let t2_d: List[Number] = [2]
+    let t2: Tensor = tensor_from_list(t2_d, [-0.5, 4.0])?
+    let names: TextList = text_list()
+    list_push(names, "layer0.weight")
+    list_push(names, "layer0.bias")
+    let tensors: List[Tensor] = List[Tensor]()
+    list_push(tensors, t1)
+    list_push(tensors, t2)
+    let gguf_bytes: Bytes = gguf_encode_f32_model("yaza-mlp", "smoke-net", names, tensors)?
+    let gm: GgufModel = gguf_parse(gguf_bytes)?
+    assert(gm.version == 3 and list_count(gm.tensors) == 2 and list_count(gm.kvs) == 2)
+    let loaded_t1: Tensor = gguf_load_tensor(gm, gguf_bytes, "layer0.weight")?
+    assert(math_abs_float64(list_get(loaded_t1.data, 0) - 1.5) < 0.0001)
+    assert(math_abs_float64(list_get(loaded_t1.data, 1) + 2.25) < 0.0001)
+    assert(math_abs_float64(list_get(loaded_t1.data, 2)) < 0.0001)
+    assert(math_abs_float64(list_get(loaded_t1.data, 3) - 3.75) < 0.0001)
+    # Overflow / OOB tensor offset guard
+    let bad_info_list: List[GgufTensorInfo] = List[GgufTensorInfo]()
+    list_push(bad_info_list, GgufTensorInfo("oob", t1_d, 0, 9223372036854775800))
+    let bad_gm: GgufModel = GgufModel(3, 32, gm.data_offset, gm.kvs, bad_info_list)
+    assert(not result_is_ok(gguf_load_tensor(bad_gm, gguf_bytes, "oob")))
+
+    # 2. F16 + Q8_0 + Q4_0 codec & dequantization checks
+    let f16_buf: Bytes = bytes_try_new_zeroed(4)?
+    let _ef1: Boolean = gguf_encode_f16_le(f16_buf, 0, 1.5)
+    let _ef2: Boolean = gguf_encode_f16_le(f16_buf, 2, -0.5)
+    assert(math_abs_float64(gguf_decode_f16_le(f16_buf, 0) - 1.5) < 0.001)
+    assert(math_abs_float64(gguf_decode_f16_le(f16_buf, 2) + 0.5) < 0.001)
+
+    # Build minimal GGUF v3 containing one Q8_0 (32 elems = 34B) and one Q4_0 (32 elems = 18B) tensor
+    let hdr_out: List[Number] = List[Number]()
+    list_push(hdr_out, 71)
+    list_push(hdr_out, 71)
+    list_push(hdr_out, 85)
+    list_push(hdr_out, 70)
+    let _gv: Boolean = gguf_buf_push_u32(hdr_out, 3)
+    let _gtc: Boolean = gguf_buf_push_u64(hdr_out, 2)
+    let _gkc: Boolean = gguf_buf_push_u64(hdr_out, 0)
+    let _n1: Boolean = gguf_buf_push_string(hdr_out, "q8_t")
+    let _d1: Boolean = gguf_buf_push_u32(hdr_out, 1)
+    let _ds1: Boolean = gguf_buf_push_u64(hdr_out, 32)
+    let _gt1: Boolean = gguf_buf_push_u32(hdr_out, 8) # Q8_0
+    let _go1: Boolean = gguf_buf_push_u64(hdr_out, 0)
+    let _n2: Boolean = gguf_buf_push_string(hdr_out, "q4_t")
+    let _d2: Boolean = gguf_buf_push_u32(hdr_out, 1)
+    let _ds2: Boolean = gguf_buf_push_u64(hdr_out, 32)
+    let _gt2: Boolean = gguf_buf_push_u32(hdr_out, 2) # Q4_0
+    let _go2: Boolean = gguf_buf_push_u64(hdr_out, 34)
+    let rem: Number = list_count(hdr_out) % 32
+    if rem != 0:
+        var pad: Number = 32 - rem
+        while pad > 0:
+            list_push(hdr_out, 0)
+            set pad = pad - 1
+    let hlen: Number = list_count(hdr_out)
+    let qbuf: Bytes = bytes_try_new_zeroed(hlen + 34 + 18)?
+    var i: Number = 0
+    while i < hlen:
+        let _w: Boolean = bytes_try_set(qbuf, i, list_get(hdr_out, i))
+        set i = i + 1
+    # Q8_0 block: scale = 0.5, q[0] = 4 (-> 2.0), q[1] = -2 (254 -> -1.0)
+    let _s8: Boolean = gguf_encode_f16_le(qbuf, hlen, 0.5)
+    let _q8_0: Boolean = bytes_try_set(qbuf, hlen + 2, 4)
+    let _q8_1: Boolean = bytes_try_set(qbuf, hlen + 3, 254)
+    # Q4_0 block: scale = 0.5, packed byte 0 = 0x3A (lo=10 -> (10-8)*0.5=1.0, hi=3 -> (3-8)*0.5=-2.5)
+    let _s4: Boolean = gguf_encode_f16_le(qbuf, hlen + 34, 0.5)
+    let _q4_0: Boolean = bytes_try_set(qbuf, hlen + 36, 58)
+    let qm: GgufModel = gguf_parse(qbuf)?
+    let qt8: Tensor = gguf_load_tensor(qm, qbuf, "q8_t")?
+    assert(math_abs_float64(list_get(qt8.data, 0) - 2.0) < 0.001)
+    assert(math_abs_float64(list_get(qt8.data, 1) + 1.0) < 0.001)
+    let qt4: Tensor = gguf_load_tensor(qm, qbuf, "q4_t")?
+    assert(math_abs_float64(list_get(qt4.data, 0) - 1.0) < 0.001)
+    assert(math_abs_float64(list_get(qt4.data, 16) + 2.5) < 0.001)
+
+    # 3. ONNX Protobuf encode -> parse -> execute 2-layer MLP graph and compare with std/ai/nn
+    let l1_w: List[Float64] = [1.0, -1.0, -1.0, 1.0]
+    let l1_b: List[Float64] = [0.0, 0.0]
+    let l2_w: List[Float64] = [2.0, -2.0, -2.0, 2.0]
+    let l2_b: List[Float64] = [0.0, 0.0]
+    let l1: LinearLayer = nn_linear_new(2, 2, l1_w, l1_b)?
+    let l2: LinearLayer = nn_linear_new(2, 2, l2_w, l2_b)?
+    let x_d: List[Number] = [1, 2]
+    let x_in: Tensor = tensor_from_list(x_d, [3.0, 1.0])?
+    let ref_probs: Tensor = nn_mlp_2layer_forward(l1, l2, x_in)?
+
+    let nodes: List[OnnxNode] = List[OnnxNode]()
+    let n1_in: TextList = text_list()
+    list_push(n1_in, "x")
+    list_push(n1_in, "w1")
+    list_push(n1_in, "b1")
+    let n1_out: TextList = text_list()
+    list_push(n1_out, "h1")
+    list_push(nodes, OnnxNode("Gemm", "fc1", n1_in, n1_out))
+
+    let n2_in: TextList = text_list()
+    list_push(n2_in, "h1")
+    let n2_out: TextList = text_list()
+    list_push(n2_out, "a1")
+    list_push(nodes, OnnxNode("Relu", "act1", n2_in, n2_out))
+
+    let n3_in: TextList = text_list()
+    list_push(n3_in, "a1")
+    list_push(n3_in, "w2")
+    list_push(n3_in, "b2")
+    let n3_out: TextList = text_list()
+    list_push(n3_out, "logits")
+    list_push(nodes, OnnxNode("Gemm", "fc2", n3_in, n3_out))
+
+    let n4_in: TextList = text_list()
+    list_push(n4_in, "logits")
+    let n4_out: TextList = text_list()
+    list_push(n4_out, "probs")
+    list_push(nodes, OnnxNode("Softmax", "sm", n4_in, n4_out))
+
+    let inits: List[OnnxTensor] = List[OnnxTensor]()
+    let w_d: List[Number] = [2, 2]
+    let b_d: List[Number] = [2]
+    list_push(inits, OnnxTensor("w1", w_d, 1, l1_w))
+    list_push(inits, OnnxTensor("b1", b_d, 1, l1_b))
+    list_push(inits, OnnxTensor("w2", w_d, 1, l2_w))
+    list_push(inits, OnnxTensor("b2", b_d, 1, l2_b))
+
+    let onnx_model: OnnxModel = OnnxModel(8, "yaza", "mlp_smoke", nodes, inits)
+    let onnx_raw: Bytes = onnx_encode_model(onnx_model)?
+    let parsed_onnx: OnnxModel = onnx_parse_model(onnx_raw)?
+    let out_probs: Tensor = onnx_run_single_input(parsed_onnx, "x", x_in, "probs")?
+    assert(math_abs_float64(list_get(out_probs.data, 0) - list_get(ref_probs.data, 0)) < 0.00001)
+    assert(math_abs_float64(list_get(out_probs.data, 1) - list_get(ref_probs.data, 1)) < 0.00001)
+    return ok(true)
+
+fn run_one_phase2_soak_cycle() -> Result[Boolean, Text]:
+    let d: List[Number] = [2, 2]
+    let t: Tensor = tensor_from_list(d, [1.0, 2.0, -1.0, 0.5])?
+    let tape: AutogradTape = ag_tape_new()
+    let ti: Number = ag_leaf(tape, t, true)
+    let loss: Number = ag_mse_loss(tape, ag_tanh(tape, ti), ag_leaf(tape, t, false))?
+    let _bw: Boolean = ag_backward(tape, loss)?
+    let names: TextList = text_list()
+    list_push(names, "w")
+    let ts: List[Tensor] = List[Tensor]()
+    list_push(ts, t)
+    let gb: Bytes = gguf_encode_f32_model("a", "b", names, ts)?
+    let gm: GgufModel = gguf_parse(gb)?
+    let _gl: Tensor = gguf_load_tensor(gm, gb, "w")?
+    let nodes: List[OnnxNode] = List[OnnxNode]()
+    let ni: TextList = text_list()
+    list_push(ni, "x")
+    let no: TextList = text_list()
+    list_push(no, "y")
+    list_push(nodes, OnnxNode("Relu", "r", ni, no))
+    let om: OnnxModel = OnnxModel(8, "yaza", "s", nodes, List[OnnxTensor]())
+    let ob: Bytes = onnx_encode_model(om)?
+    let pm: OnnxModel = onnx_parse_model(ob)?
+    let _yo: Tensor = onnx_run_single_input(pm, "x", t, "y")?
+    return ok(true)
+
+fn test_soak_and_fuzz() -> Result[Boolean, Text]:
+    let scopes_before: Number = arena_live_scopes()
+    let used_before: Number = arena_used()
+    var iter: Number = 0
+    while iter < 200:
+        var ok_flag: Boolean = false
+        arena_scope 16777216:
+            let cr: Result[Boolean, Text] = run_one_phase2_soak_cycle()
+            set ok_flag = result_is_ok(cr)
+        assert(ok_flag)
+        set iter = iter + 1
+    assert(arena_live_scopes() == scopes_before)
+    assert(arena_used() == used_before)
+
+    # Byte-by-byte truncation fuzz for GGUF and ONNX parsers
+    let d: List[Number] = [2]
+    let t: Tensor = tensor_from_list(d, [1.0, 2.0])?
+    let names: TextList = text_list()
+    list_push(names, "w")
+    let ts: List[Tensor] = List[Tensor]()
+    list_push(ts, t)
+    let gb: Bytes = gguf_encode_f32_model("a", "b", names, ts)?
+    var cut: Number = 0
+    while cut < bytes_length(gb):
+        let res_g: Result[GgufModel, Text] = gguf_parse(bytes_slice(gb, 0, cut))
+        # Header truncation must error; if header already ended before data, load_tensor must error
+        if result_is_ok(res_g):
+            assert(not result_is_ok(gguf_load_tensor(result_unwrap(res_g), bytes_slice(gb, 0, cut), "w")))
+        set cut = cut + 1
+
+    let nodes: List[OnnxNode] = List[OnnxNode]()
+    let ni: TextList = text_list()
+    list_push(ni, "x")
+    let no: TextList = text_list()
+    list_push(no, "y")
+    list_push(nodes, OnnxNode("Relu", "r", ni, no))
+    let ob: Bytes = onnx_encode_model(OnnxModel(8, "yaza", "f", nodes, List[OnnxTensor]()))?
+    set cut = 0
+    while cut < bytes_length(ob):
+        assert(not result_is_ok(onnx_parse_model(bytes_slice(ob, 0, cut))))
+        set cut = cut + 1
+    return ok(true)
+
+start:
+    let r1: Result[Boolean, Text] = test_autograd_finite_diff()
+    if not result_is_ok(r1):
+        say "FAIL r1: " + result_unwrap_error(r1)
+        exit(1)
+    let r2: Result[Boolean, Text] = test_autograd_xor_training()
+    if not result_is_ok(r2):
+        say "FAIL r2: " + result_unwrap_error(r2)
+        exit(1)
+    let r3: Result[Boolean, Text] = test_gguf_and_onnx()
+    if not result_is_ok(r3):
+        say "FAIL r3: " + result_unwrap_error(r3)
+        exit(1)
+    let r4: Result[Boolean, Text] = test_soak_and_fuzz()
+    if not result_is_ok(r4):
+        say "FAIL r4: " + result_unwrap_error(r4)
+        exit(1)
+    say "YAZA_STD_AI_PHASE2_SMOKE: PASS"

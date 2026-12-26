@@ -816,7 +816,7 @@ fn yaza_db_pg_server_handle_startup_v1(conn: Number, session: YazaDbSessionV1, c
             return err("PG password authentication failed")
 
     var resp: Bytes = yaza_db_pg_encode_auth_ok_v1()?
-    let ps1: Bytes = yaza_db_pg_encode_param_status_v1("server_version", "16.0 (YazaBase 1.6.1)")?
+    let ps1: Bytes = yaza_db_pg_encode_param_status_v1("server_version", "16.0 (YazaBase 1.6.2)")?
     let ps2: Bytes = yaza_db_pg_encode_param_status_v1("client_encoding", "UTF8")?
     let ps3: Bytes = yaza_db_pg_encode_param_status_v1("server_encoding", "UTF8")?
     let ps4: Bytes = yaza_db_pg_encode_param_status_v1("standard_conforming_strings", "on")?
@@ -1194,7 +1194,16 @@ fn yaza_db_pg_text_list_contains_v1(items: TextList, target: Text) -> Boolean:
 fn yaza_db_pg_session_can_scoped_read_v1(session: YazaDbSessionV1) -> Boolean:
     return session.is_open and not yaza_db_session_has_dirty_overlay_v1(session) and option_is_some(session.plan_cache) and option_is_some(session.catalog_cache) and option_is_some(session.index_rows_cache) and not option_is_some(session.explicit_tx)
 
-fn yaza_db_pg_try_scoped_step_v1(conn: Number, state: YazaDbPgConnectionStateV1, warm_sqls: TextList, scratch: Bytes) -> Number:
+fn yaza_db_pg_sql_is_scoped_readonly_v1(source: Text) -> Boolean:
+    let lex_res: Result[List[YazaSqlTokenV1], Text] = yaza_sql_lex_v1(source)
+    if not result_is_ok(lex_res): return false
+    let tokens: List[YazaSqlTokenV1] = result_unwrap(lex_res)
+    if list_count(tokens) < 1: return false
+    if yaza_sql_v2_is_keyword(source, tokens, 0, "INSERT") or yaza_sql_v2_is_keyword(source, tokens, 0, "UPDATE") or yaza_sql_v2_is_keyword(source, tokens, 0, "DELETE") or yaza_sql_v2_is_keyword(source, tokens, 0, "CREATE") or yaza_sql_v2_is_keyword(source, tokens, 0, "DROP") or yaza_sql_v2_is_keyword(source, tokens, 0, "ALTER") or yaza_sql_v2_is_keyword(source, tokens, 0, "BEGIN") or yaza_sql_v2_is_keyword(source, tokens, 0, "START") or yaza_sql_v2_is_keyword(source, tokens, 0, "COMMIT") or yaza_sql_v2_is_keyword(source, tokens, 0, "ROLLBACK") or yaza_sql_v2_is_keyword(source, tokens, 0, "SAVEPOINT") or yaza_sql_v2_is_keyword(source, tokens, 0, "RELEASE"):
+        return false
+    return yaza_sql_v2_is_keyword(source, tokens, 0, "SELECT") or yaza_sql_v2_is_keyword(source, tokens, 0, "EXPLAIN") or yaza_sql_v2_is_keyword(source, tokens, 0, "WITH")
+
+fn yaza_db_pg_try_scoped_step_v1(conn: Number, state: YazaDbPgConnectionStateV1, warm_sqls: TextList, total_warms: Number, scratch: Bytes) -> Number:
     # Return codes: 1 = handled in scoped arena, 2 = clean close, -1 = error/EOF,
     # 0 = buffered in scratch[0..5+plen], 3 = hdr in scratch[0..5] & read plen directly.
     if state.closed:
@@ -1241,7 +1250,7 @@ fn yaza_db_pg_try_scoped_step_v1(conn: Number, state: YazaDbPgConnectionStateV1,
                                 if result_is_ok(sql_parts_r):
                                     let sql: Text = list_get(result_unwrap(sql_parts_r), 0)
                                     let can_ro: Boolean = text_trim(sql) == "" or (state.config.read_only and yaza_db_pg_sql_is_write_v1(sql))
-                                    let can_warm: Boolean = yaza_db_pg_session_can_scoped_read_v1(state.session) and yaza_db_pg_text_list_contains_v1(warm_sqls, sql)
+                                    let can_warm: Boolean = yaza_db_pg_session_can_scoped_read_v1(state.session) and yaza_db_pg_sql_is_scoped_readonly_v1(sql) and (yaza_db_pg_text_list_contains_v1(warm_sqls, sql) or list_count(warm_sqls) >= 64 or total_warms >= 64)
                                     if can_ro or can_warm:
                                         let out_r: Result[YazaDbPgExecBytesOutcomeV1, Text] = yaza_db_pg_run_statement_bytes_v1(state.session, state.config, sql, List[YazaSqlValueV1](), true)
                                         if result_is_ok(out_r):
@@ -1268,7 +1277,7 @@ fn yaza_db_pg_try_scoped_step_v1(conn: Number, state: YazaDbPgConnectionStateV1,
                                     else:
                                         let portal: YazaDbPgPortalV1 = list_get(state.portals, p_idx)
                                         let can_ro_e: Boolean = text_trim(portal.sql) == "" or (state.config.read_only and yaza_db_pg_sql_is_write_v1(portal.sql))
-                                        let can_warm_e: Boolean = yaza_db_pg_session_can_scoped_read_v1(state.session) and yaza_db_pg_text_list_contains_v1(warm_sqls, portal.sql)
+                                        let can_warm_e: Boolean = yaza_db_pg_session_can_scoped_read_v1(state.session) and yaza_db_pg_sql_is_scoped_readonly_v1(portal.sql) and (yaza_db_pg_text_list_contains_v1(warm_sqls, portal.sql) or list_count(warm_sqls) >= 64 or total_warms >= 64)
                                         if can_ro_e or can_warm_e:
                                             let out_re: Result[YazaDbPgExecBytesOutcomeV1, Text] = yaza_db_pg_run_statement_bytes_v1(state.session, state.config, portal.sql, portal.params, false)
                                             if result_is_ok(out_re):
@@ -1301,8 +1310,9 @@ fn yaza_db_pg_extract_warm_sql_for_msg_v1(tag: Number, payload: Bytes, state: Ya
 fn yaza_db_pg_server_handle_connection_with_scratch_v1(conn: Number, session: YazaDbSessionV1, config: YazaDbPgServerConfigV1, scratch: Bytes) -> Result[YazaDbSessionV1, Text]:
     var st: YazaDbPgConnectionStateV1 = yaza_db_pg_server_handle_startup_v1(conn, session, config, true)?
     var warm_sqls: TextList = text_list()
+    var total_warms: Number = 0
     while not st.closed:
-        let scoped_rc: Number = yaza_db_pg_try_scoped_step_v1(conn, st, warm_sqls, scratch)
+        let scoped_rc: Number = yaza_db_pg_try_scoped_step_v1(conn, st, warm_sqls, total_warms, scratch)
         if scoped_rc == 1:
             continue
         if scoped_rc == 2 or scoped_rc < 0:
@@ -1331,10 +1341,12 @@ fn yaza_db_pg_server_handle_connection_with_scratch_v1(conn: Number, session: Ya
         if tag == 81 or tag == 69:
             let q_sql: Text = yaza_db_pg_extract_warm_sql_for_msg_v1(tag, payload, prev_state)
             if text_length(q_sql) > 0 and not yaza_db_pg_sql_is_write_v1(q_sql) and yaza_db_pg_session_can_scoped_read_v1(st.session):
-                if list_count(warm_sqls) < 64 and not yaza_db_pg_text_list_contains_v1(warm_sqls, q_sql):
+                if total_warms < 64 and list_count(warm_sqls) < 64 and not yaza_db_pg_text_list_contains_v1(warm_sqls, q_sql):
                     list_push(warm_sqls, q_sql)
-            else:
-                set warm_sqls = text_list()
+                    set total_warms = total_warms + 1
+            elif yaza_db_pg_sql_is_write_v1(q_sql):
+                if st.session.storage.header.catalog_root != prev_state.session.storage.header.catalog_root:
+                    set warm_sqls = text_list()
     var out_session: YazaDbSessionV1 = st.session
     if out_session.is_open and option_is_some(out_session.explicit_tx):
         let rb_res: Result[YazaDbSessionStatementV1, Text] = yaza_db_session_execute_v1(out_session, "ROLLBACK;", List[YazaSqlValueV1]())

@@ -1,0 +1,422 @@
+# YAZA Standard Library — ONNX Protobuf Codec & Inference Graph Executor (Zero External Dependencies).
+# Pure-YAZA protobuf wire reader/writer for ModelProto/GraphProto/NodeProto/TensorProto (F32).
+# Executes MatMul, Add (with 2D bias broadcast), Sub, Mul, Gemm, Relu, Sigmoid, Tanh, Silu, Softmax.
+
+use "std/ai/tensor"
+use "std/ai/gguf"
+
+shape PbVarint:
+    value: Number
+    next_pos: Number
+
+shape OnnxTensor:
+    name: Text
+    dims: List[Number]
+    data_type: Number
+    data: List[Float64]
+
+shape OnnxNode:
+    op_type: Text
+    name: Text
+    inputs: TextList
+    outputs: TextList
+
+shape OnnxModel:
+    ir_version: Number
+    producer_name: Text
+    graph_name: Text
+    nodes: List[OnnxNode]
+    initializers: List[OnnxTensor]
+
+shape OnnxEnvEntry:
+    name: Text
+    tensor: Tensor
+
+fn pb_read_varint(buf: Bytes, pos: Number) -> Result[PbVarint, Text]:
+    let n: Number = bytes_length(buf)
+    var cur: Number = pos
+    var result: Number = 0
+    var mult: Number = 1
+    var step: Number = 0
+    while step < 9:
+        if cur >= n:
+            return err("protobuf unexpected EOF reading varint")
+        let b: Number = bytes_get(buf, cur)
+        set cur = cur + 1
+        let low: Number = b % 128
+        if step == 8 and low > 127:
+            return err("protobuf varint overflow")
+        set result = result + low * mult
+        if b < 128:
+            return ok(PbVarint(result, cur))
+        set mult = mult * 128
+        set step = step + 1
+    return err("protobuf varint too long")
+
+fn pb_skip_field(buf: Bytes, pos: Number, wire_type: Number) -> Result[Number, Text]:
+    let n: Number = bytes_length(buf)
+    if wire_type == 0: # varint
+        let v: PbVarint = pb_read_varint(buf, pos)?
+        return ok(v.next_pos)
+    if wire_type == 1: # 64-bit
+        if 8 > n - pos: return err("protobuf fixed64 truncated")
+        return ok(pos + 8)
+    if wire_type == 2: # length-delimited
+        let ln: PbVarint = pb_read_varint(buf, pos)?
+        if ln.value < 0 or ln.value > n - ln.next_pos:
+            return err("protobuf length-delimited field truncated")
+        return ok(ln.next_pos + ln.value)
+    if wire_type == 5: # 32-bit
+        if 4 > n - pos: return err("protobuf fixed32 truncated")
+        return ok(pos + 4)
+    return err("protobuf unsupported wire_type: " + number_text(wire_type))
+
+fn pb_read_string(buf: Bytes, pos: Number) -> Result[GgufReadText, Text]:
+    let ln: PbVarint = pb_read_varint(buf, pos)?
+    if ln.value < 0 or ln.value > bytes_length(buf) - ln.next_pos:
+        return err("protobuf string truncated")
+    let tr: Result[Text, Text] = bytes_try_to_text(bytes_slice(buf, ln.next_pos, ln.value))
+    if not result_is_ok(tr):
+        return err("protobuf string invalid UTF-8")
+    return ok(GgufReadText(result_unwrap(tr), ln.next_pos + ln.value))
+
+fn onnx_parse_tensor_proto(buf: Bytes) -> Result[OnnxTensor, Text]:
+    let n: Number = bytes_length(buf)
+    var pos: Number = 0
+    var name: Text = ""
+    var data_type: Number = 1
+    let dims: List[Number] = List[Number]()
+    let data: List[Float64] = List[Float64]()
+    while pos < n:
+        let tag: PbVarint = pb_read_varint(buf, pos)?
+        set pos = tag.next_pos
+        let field_no: Number = tag.value / 8
+        let wire: Number = tag.value % 8
+        if field_no == 1 and wire == 0: # dims (unpacked int64)
+            let dv: PbVarint = pb_read_varint(buf, pos)?
+            set pos = dv.next_pos
+            list_push(dims, dv.value)
+        elif field_no == 1 and wire == 2: # dims (packed int64)
+            let ln: PbVarint = pb_read_varint(buf, pos)?
+            if ln.value < 0 or ln.value > n - ln.next_pos: return err("ONNX packed dims truncated")
+            var p: Number = ln.next_pos
+            let end_p: Number = ln.next_pos + ln.value
+            while p < end_p:
+                let dv: PbVarint = pb_read_varint(buf, p)?
+                list_push(dims, dv.value)
+                set p = dv.next_pos
+            set pos = end_p
+        elif field_no == 2 and wire == 0: # data_type
+            let dt: PbVarint = pb_read_varint(buf, pos)?
+            set data_type = dt.value
+            set pos = dt.next_pos
+        elif field_no == 4 and wire == 5: # float_data unpacked
+            if 4 > n - pos: return err("ONNX float_data truncated")
+            list_push(data, gguf_decode_f32_le(buf, pos))
+            set pos = pos + 4
+        elif field_no == 4 and wire == 2: # float_data packed
+            let ln: PbVarint = pb_read_varint(buf, pos)?
+            if ln.value < 0 or (ln.value % 4) != 0 or ln.value > n - ln.next_pos:
+                return err("ONNX packed float_data invalid")
+            var p: Number = ln.next_pos
+            let end_p: Number = ln.next_pos + ln.value
+            while p < end_p:
+                list_push(data, gguf_decode_f32_le(buf, p))
+                set p = p + 4
+            set pos = end_p
+        elif field_no == 8 and wire == 2: # name
+            let nr: GgufReadText = pb_read_string(buf, pos)?
+            set name = nr.value
+            set pos = nr.next_pos
+        elif field_no == 9 and wire == 2: # raw_data (F32 LE)
+            let ln: PbVarint = pb_read_varint(buf, pos)?
+            if ln.value < 0 or (ln.value % 4) != 0 or ln.value > n - ln.next_pos:
+                return err("ONNX raw_data invalid")
+            var p: Number = ln.next_pos
+            let end_p: Number = ln.next_pos + ln.value
+            while p < end_p:
+                list_push(data, gguf_decode_f32_le(buf, p))
+                set p = p + 4
+            set pos = end_p
+        else:
+            set pos = pb_skip_field(buf, pos, wire)?
+    return ok(OnnxTensor(name, dims, data_type, data))
+
+fn onnx_parse_node_proto(buf: Bytes) -> Result[OnnxNode, Text]:
+    let n: Number = bytes_length(buf)
+    var pos: Number = 0
+    let inputs: TextList = text_list()
+    let outputs: TextList = text_list()
+    var name: Text = ""
+    var op_type: Text = ""
+    while pos < n:
+        let tag: PbVarint = pb_read_varint(buf, pos)?
+        set pos = tag.next_pos
+        let field_no: Number = tag.value / 8
+        let wire: Number = tag.value % 8
+        if field_no == 1 and wire == 2:
+            let s: GgufReadText = pb_read_string(buf, pos)?
+            list_push(inputs, s.value)
+            set pos = s.next_pos
+        elif field_no == 2 and wire == 2:
+            let s: GgufReadText = pb_read_string(buf, pos)?
+            list_push(outputs, s.value)
+            set pos = s.next_pos
+        elif field_no == 3 and wire == 2:
+            let s: GgufReadText = pb_read_string(buf, pos)?
+            set name = s.value
+            set pos = s.next_pos
+        elif field_no == 4 and wire == 2:
+            let s: GgufReadText = pb_read_string(buf, pos)?
+            set op_type = s.value
+            set pos = s.next_pos
+        else:
+            set pos = pb_skip_field(buf, pos, wire)?
+    return ok(OnnxNode(op_type, name, inputs, outputs))
+
+fn onnx_parse_graph_proto(buf: Bytes, ir_version: Number, producer: Text) -> Result[OnnxModel, Text]:
+    let n: Number = bytes_length(buf)
+    var pos: Number = 0
+    var graph_name: Text = ""
+    let nodes: List[OnnxNode] = List[OnnxNode]()
+    let initializers: List[OnnxTensor] = List[OnnxTensor]()
+    while pos < n:
+        let tag: PbVarint = pb_read_varint(buf, pos)?
+        set pos = tag.next_pos
+        let field_no: Number = tag.value / 8
+        let wire: Number = tag.value % 8
+        if field_no == 1 and wire == 2: # node
+            let ln: PbVarint = pb_read_varint(buf, pos)?
+            if ln.value < 0 or ln.value > n - ln.next_pos: return err("ONNX node truncated")
+            list_push(nodes, onnx_parse_node_proto(bytes_slice(buf, ln.next_pos, ln.value))?)
+            set pos = ln.next_pos + ln.value
+        elif field_no == 2 and wire == 2: # name
+            let s: GgufReadText = pb_read_string(buf, pos)?
+            set graph_name = s.value
+            set pos = s.next_pos
+        elif field_no == 5 and wire == 2: # initializer
+            let ln: PbVarint = pb_read_varint(buf, pos)?
+            if ln.value < 0 or ln.value > n - ln.next_pos: return err("ONNX initializer truncated")
+            list_push(initializers, onnx_parse_tensor_proto(bytes_slice(buf, ln.next_pos, ln.value))?)
+            set pos = ln.next_pos + ln.value
+        else:
+            set pos = pb_skip_field(buf, pos, wire)?
+    return ok(OnnxModel(ir_version, producer, graph_name, nodes, initializers))
+
+fn onnx_parse_model(raw: Bytes) -> Result[OnnxModel, Text]:
+    let n: Number = bytes_length(raw)
+    if n == 0:
+        return err("ONNX buffer is empty")
+    var pos: Number = 0
+    var ir_version: Number = 0
+    var producer: Text = ""
+    var has_graph: Boolean = false
+    var graph_bytes: Bytes = bytes_empty()
+    while pos < n:
+        let tag: PbVarint = pb_read_varint(raw, pos)?
+        set pos = tag.next_pos
+        let field_no: Number = tag.value / 8
+        let wire: Number = tag.value % 8
+        if field_no == 1 and wire == 0: # ir_version
+            let iv: PbVarint = pb_read_varint(raw, pos)?
+            set ir_version = iv.value
+            set pos = iv.next_pos
+        elif field_no == 2 and wire == 2: # producer_name
+            let s: GgufReadText = pb_read_string(raw, pos)?
+            set producer = s.value
+            set pos = s.next_pos
+        elif field_no == 7 and wire == 2: # graph
+            let ln: PbVarint = pb_read_varint(raw, pos)?
+            if ln.value < 0 or ln.value > n - ln.next_pos: return err("ONNX graph payload truncated")
+            set graph_bytes = bytes_slice(raw, ln.next_pos, ln.value)
+            set has_graph = true
+            set pos = ln.next_pos + ln.value
+        else:
+            set pos = pb_skip_field(raw, pos, wire)?
+    if not has_graph:
+        return err("ONNX model missing graph field")
+    return onnx_parse_graph_proto(graph_bytes, ir_version, producer)
+
+# Protobuf writer helpers
+fn pb_write_varint(out: List[Number], v: Number) -> Boolean:
+    var u: Number = v
+    if u < 0: set u = 0
+    while u >= 128:
+        list_push(out, (u % 128) + 128)
+        set u = u / 128
+    list_push(out, u)
+    return true
+
+fn pb_write_bytes_list(out: List[Number], field_no: Number, payload: List[Number]) -> Boolean:
+    let _t: Boolean = pb_write_varint(out, field_no * 8 + 2)
+    let _l: Boolean = pb_write_varint(out, list_count(payload))
+    var i: Number = 0
+    while i < list_count(payload):
+        list_push(out, list_get(payload, i))
+        set i = i + 1
+    return true
+
+fn pb_write_string(out: List[Number], field_no: Number, s: Text) -> Boolean:
+    let sb: Bytes = bytes_from_text(s)
+    let n: Number = bytes_length(sb)
+    let _t: Boolean = pb_write_varint(out, field_no * 8 + 2)
+    let _l: Boolean = pb_write_varint(out, n)
+    var i: Number = 0
+    while i < n:
+        list_push(out, bytes_get(sb, i))
+        set i = i + 1
+    return true
+
+fn pb_list_to_bytes(src: List[Number]) -> Result[Bytes, Text]:
+    let n: Number = list_count(src)
+    let buf: Bytes = bytes_try_new_zeroed(n)?
+    var i: Number = 0
+    while i < n:
+        let _ok: Boolean = bytes_try_set(buf, i, list_get(src, i))
+        set i = i + 1
+    return ok(buf)
+
+fn onnx_encode_tensor_proto(t: OnnxTensor) -> Result[List[Number], Text]:
+    let out: List[Number] = List[Number]()
+    var i: Number = 0
+    while i < list_count(t.dims):
+        let _t: Boolean = pb_write_varint(out, 1 * 8 + 0)
+        let _d: Boolean = pb_write_varint(out, list_get(t.dims, i))
+        set i = i + 1
+    let _t2: Boolean = pb_write_varint(out, 2 * 8 + 0)
+    let _dt: Boolean = pb_write_varint(out, 1) # FLOAT
+    let _nm: Boolean = pb_write_string(out, 8, t.name)
+    let count: Number = list_count(t.data)
+    let raw_f32: Bytes = bytes_try_new_zeroed(count * 4)?
+    set i = 0
+    while i < count:
+        let _ef: Boolean = gguf_encode_f32_le(raw_f32, i * 4, list_get(t.data, i))
+        set i = i + 1
+    let _t9: Boolean = pb_write_varint(out, 9 * 8 + 2)
+    let _l9: Boolean = pb_write_varint(out, count * 4)
+    set i = 0
+    while i < count * 4:
+        list_push(out, bytes_get(raw_f32, i))
+        set i = i + 1
+    return ok(out)
+
+fn onnx_encode_node_proto(node: OnnxNode) -> List[Number]:
+    let out: List[Number] = List[Number]()
+    var i: Number = 0
+    while i < list_count(node.inputs):
+        let _in: Boolean = pb_write_string(out, 1, list_get(node.inputs, i))
+        set i = i + 1
+    set i = 0
+    while i < list_count(node.outputs):
+        let _ou: Boolean = pb_write_string(out, 2, list_get(node.outputs, i))
+        set i = i + 1
+    if node.name != "":
+        let _nm: Boolean = pb_write_string(out, 3, node.name)
+    let _op: Boolean = pb_write_string(out, 4, node.op_type)
+    return out
+
+fn onnx_encode_model(model: OnnxModel) -> Result[Bytes, Text]:
+    let graph: List[Number] = List[Number]()
+    var i: Number = 0
+    while i < list_count(model.nodes):
+        let nb: List[Number] = onnx_encode_node_proto(list_get(model.nodes, i))
+        let _wn: Boolean = pb_write_bytes_list(graph, 1, nb)
+        set i = i + 1
+    if model.graph_name != "":
+        let _gn: Boolean = pb_write_string(graph, 2, model.graph_name)
+    set i = 0
+    while i < list_count(model.initializers):
+        let tb: List[Number] = onnx_encode_tensor_proto(list_get(model.initializers, i))?
+        let _wi: Boolean = pb_write_bytes_list(graph, 5, tb)
+        set i = i + 1
+
+    let root: List[Number] = List[Number]()
+    let _ir_t: Boolean = pb_write_varint(root, 1 * 8 + 0)
+    let _ir_v: Boolean = pb_write_varint(root, model.ir_version)
+    if model.producer_name != "":
+        let _pr: Boolean = pb_write_string(root, 2, model.producer_name)
+    let _gr: Boolean = pb_write_bytes_list(root, 7, graph)
+    return pb_list_to_bytes(root)
+
+fn onnx_env_get(env: List[OnnxEnvEntry], name: Text) -> Result[Tensor, Text]:
+    var i: Number = list_count(env) - 1
+    while i >= 0:
+        let e: OnnxEnvEntry = list_get(env, i)
+        if e.name == name:
+            return ok(e.tensor)
+        set i = i - 1
+    return err("ONNX missing tensor in graph environment: " + name)
+
+# Execute a loaded ONNX graph with one input tensor and return the requested output tensor
+fn onnx_run_single_input(model: OnnxModel, input_name: Text, input_tensor: Tensor, output_name: Text) -> Result[Tensor, Text]:
+    let env: List[OnnxEnvEntry] = List[OnnxEnvEntry]()
+    var i: Number = 0
+    while i < list_count(model.initializers):
+        let it: OnnxTensor = list_get(model.initializers, i)
+        let t: Tensor = tensor_from_list(it.dims, it.data)?
+        list_push(env, OnnxEnvEntry(it.name, t))
+        set i = i + 1
+    list_push(env, OnnxEnvEntry(input_name, input_tensor))
+
+    set i = 0
+    while i < list_count(model.nodes):
+        let node: OnnxNode = list_get(model.nodes, i)
+        if list_count(node.outputs) == 0:
+            return err("ONNX node has no outputs: " + node.op_type)
+        let out_name: Text = list_get(node.outputs, 0)
+        if node.op_type == "MatMul":
+            if list_count(node.inputs) < 2: return err("ONNX MatMul requires 2 inputs")
+            let a: Tensor = onnx_env_get(env, list_get(node.inputs, 0))?
+            let b: Tensor = onnx_env_get(env, list_get(node.inputs, 1))?
+            list_push(env, OnnxEnvEntry(out_name, tensor_matmul(a, b)?))
+        elif node.op_type == "Add":
+            if list_count(node.inputs) < 2: return err("ONNX Add requires 2 inputs")
+            let a: Tensor = onnx_env_get(env, list_get(node.inputs, 0))?
+            let b: Tensor = onnx_env_get(env, list_get(node.inputs, 1))?
+            if tensor_dims_equal(a.dims, b.dims):
+                list_push(env, OnnxEnvEntry(out_name, tensor_add(a, b)?))
+            else:
+                list_push(env, OnnxEnvEntry(out_name, tensor_add_bias_2d(a, b)?))
+        elif node.op_type == "Sub":
+            if list_count(node.inputs) < 2: return err("ONNX Sub requires 2 inputs")
+            let a: Tensor = onnx_env_get(env, list_get(node.inputs, 0))?
+            let b: Tensor = onnx_env_get(env, list_get(node.inputs, 1))?
+            list_push(env, OnnxEnvEntry(out_name, tensor_sub(a, b)?))
+        elif node.op_type == "Mul":
+            if list_count(node.inputs) < 2: return err("ONNX Mul requires 2 inputs")
+            let a: Tensor = onnx_env_get(env, list_get(node.inputs, 0))?
+            let b: Tensor = onnx_env_get(env, list_get(node.inputs, 1))?
+            list_push(env, OnnxEnvEntry(out_name, tensor_mul(a, b)?))
+        elif node.op_type == "Gemm":
+            if list_count(node.inputs) < 2: return err("ONNX Gemm requires at least 2 inputs")
+            let a: Tensor = onnx_env_get(env, list_get(node.inputs, 0))?
+            let b: Tensor = onnx_env_get(env, list_get(node.inputs, 1))?
+            var res: Tensor = tensor_matmul(a, b)?
+            if list_count(node.inputs) >= 3:
+                let c: Tensor = onnx_env_get(env, list_get(node.inputs, 2))?
+                set res = tensor_add_bias_2d(res, c)?
+            list_push(env, OnnxEnvEntry(out_name, res))
+        elif node.op_type == "Relu":
+            if list_count(node.inputs) < 1: return err("ONNX Relu requires 1 input")
+            let x: Tensor = onnx_env_get(env, list_get(node.inputs, 0))?
+            list_push(env, OnnxEnvEntry(out_name, tensor_relu(x)))
+        elif node.op_type == "Sigmoid":
+            if list_count(node.inputs) < 1: return err("ONNX Sigmoid requires 1 input")
+            let x: Tensor = onnx_env_get(env, list_get(node.inputs, 0))?
+            list_push(env, OnnxEnvEntry(out_name, tensor_sigmoid(x)))
+        elif node.op_type == "Tanh":
+            if list_count(node.inputs) < 1: return err("ONNX Tanh requires 1 input")
+            let x: Tensor = onnx_env_get(env, list_get(node.inputs, 0))?
+            list_push(env, OnnxEnvEntry(out_name, tensor_tanh(x)))
+        elif node.op_type == "Silu":
+            if list_count(node.inputs) < 1: return err("ONNX Silu requires 1 input")
+            let x: Tensor = onnx_env_get(env, list_get(node.inputs, 0))?
+            list_push(env, OnnxEnvEntry(out_name, tensor_silu(x)))
+        elif node.op_type == "Softmax":
+            if list_count(node.inputs) < 1: return err("ONNX Softmax requires 1 input")
+            let x: Tensor = onnx_env_get(env, list_get(node.inputs, 0))?
+            list_push(env, OnnxEnvEntry(out_name, tensor_softmax(x)))
+        else:
+            return err("unsupported ONNX op_type: " + node.op_type)
+        set i = i + 1
+    return onnx_env_get(env, output_name)

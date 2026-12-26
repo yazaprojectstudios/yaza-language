@@ -1,0 +1,229 @@
+# Fase 3 Ecosystem Verification:
+# 1) std/db/sqlite.yz in-process C-FFI (500-row tx insert + 10,000 prepared point SELECT benchmark)
+# 2) Live loopback mock servers for NATS, Kafka, AMQP 0-9-1, MySQL v10, ClickHouse, Elasticsearch
+use "std/async"
+use "std/db/clickhouse"
+use "std/db/elasticsearch"
+use "std/db/sqlite"
+use "std/encoding/codec"
+use "std/fs"
+use "std/mq/amqp"
+use "std/mq/kafka"
+use "std/mq/nats"
+use "std/mysql/client"
+use "std/mysql/protocol"
+use "std/net"
+use "std/time"
+
+async fn mock_nats_server(listener: Number) -> Boolean:
+    let c: Number = result_unwrap(tcp_accept(listener, 5000))
+    let _i: Number = result_unwrap(tcp_write(c, bytes_from_text("INFO {\"server_id\":\"mock\"}\r\n"), 5000))
+    let _r1: Bytes = result_unwrap(tcp_read(c, 4096, 5000))
+    let _p1: Number = result_unwrap(tcp_write(c, bytes_from_text("PONG\r\n"), 5000))
+    let _r2: Bytes = result_unwrap(tcp_read(c, 4096, 5000))
+    let _m: Number = result_unwrap(tcp_write(c, bytes_from_text("MSG orders.new 1 5\r\nhello\r\n"), 5000))
+    let _cl: Result[Boolean, Text] = tcp_close(c)
+    return true
+
+async fn mock_kafka_server(listener: Number) -> Boolean:
+    let c: Number = result_unwrap(tcp_accept(listener, 5000))
+    let req1: Bytes = result_unwrap(tcp_read(c, 4096, 5000))
+    # Echo correlation_id (bytes 8..11) + empty payload
+    let cid1: Bytes = bytes_slice(req1, 8, 4)
+    let _w1: Number = result_unwrap(tcp_write(c, bytes_concat(pack_u32_be(6), bytes_concat(cid1, pack_u16_be(0))), 5000))
+    let req2: Bytes = result_unwrap(tcp_read(c, 4096, 5000))
+    let cid2: Bytes = bytes_slice(req2, 8, 4)
+    let _w2: Number = result_unwrap(tcp_write(c, bytes_concat(pack_u32_be(8), bytes_concat(cid2, bytes_from_text("OKOK"))), 5000))
+    let _cl: Result[Boolean, Text] = tcp_close(c)
+    return true
+
+async fn mock_amqp_server(listener: Number) -> Boolean:
+    let c: Number = result_unwrap(tcp_accept(listener, 5000))
+    let _hdr: Bytes = result_unwrap(tcp_read(c, 8, 5000))
+    # Send Connection.Start (10,10)
+    let _s: Boolean = result_unwrap(amqp_write_frame(AmqpConn(c, 5000), 1, 0, bytes_concat(pack_u16_be(10), pack_u16_be(10))))
+    let _sok: AmqpFrame = result_unwrap(amqp_read_frame(AmqpConn(c, 5000)))
+    # Send Connection.Tune (10,30)
+    let _t: Boolean = result_unwrap(amqp_write_frame(AmqpConn(c, 5000), 1, 0, bytes_concat(pack_u16_be(10), pack_u16_be(30))))
+    let _tok: AmqpFrame = result_unwrap(amqp_read_frame(AmqpConn(c, 5000)))
+    let _op: AmqpFrame = result_unwrap(amqp_read_frame(AmqpConn(c, 5000)))
+    # Send Connection.Open-Ok (10,41)
+    let _ook: Boolean = result_unwrap(amqp_write_frame(AmqpConn(c, 5000), 1, 0, bytes_concat(pack_u16_be(10), pack_u16_be(41))))
+    let _ch: AmqpFrame = result_unwrap(amqp_read_frame(AmqpConn(c, 5000)))
+    # Send Channel.Open-Ok (20,11)
+    let _cok: Boolean = result_unwrap(amqp_write_frame(AmqpConn(c, 5000), 1, 1, bytes_concat(pack_u16_be(20), pack_u16_be(11))))
+    let _bm: AmqpFrame = result_unwrap(amqp_read_frame(AmqpConn(c, 5000)))
+    let _bh: AmqpFrame = result_unwrap(amqp_read_frame(AmqpConn(c, 5000)))
+    let _bb: AmqpFrame = result_unwrap(amqp_read_frame(AmqpConn(c, 5000)))
+    let _cc: AmqpFrame = result_unwrap(amqp_read_frame(AmqpConn(c, 5000)))
+    let _cl: Result[Boolean, Text] = tcp_close(c)
+    return true
+
+async fn mock_mysql_server(listener: Number) -> Boolean:
+    let c: Number = result_unwrap(tcp_accept(listener, 5000))
+    # Build minimal HandshakeV10 payload
+    let salt8: Bytes = bytes_from_text("12345678")
+    let salt12: Bytes = bytes_from_text("abcdefghijkl")
+    let hs: Bytes = bytes_concat(
+        bytes_concat(bytes_from_number(10), bytes_concat(bytes_from_text("8.0.36"), bytes_from_number(0))),
+        bytes_concat(
+            bytes_concat(bytes_concat(result_unwrap(mysql_u32_le(1)), salt8), bytes_from_number(0)),
+            bytes_concat(
+                bytes_concat(result_unwrap(mysql_u16_le(65535)), bytes_from_number(33)),
+                bytes_concat(
+                    bytes_concat(result_unwrap(mysql_u16_le(2)), result_unwrap(mysql_u16_le(0))),
+                    bytes_concat(
+                        bytes_concat(bytes_from_number(21), result_unwrap(bytes_try_new_zeroed(10))),
+                        bytes_concat(salt12, bytes_concat(bytes_from_number(0), bytes_concat(bytes_from_text("caching_sha2_password"), bytes_from_number(0))))
+                    )
+                )
+            )
+        )
+    )
+    let _w1: Number = result_unwrap(tcp_write(c, result_unwrap(mysql_packet(0, hs)), 5000))
+    let _auth: Bytes = result_unwrap(tcp_read(c, 4096, 5000))
+    # Send OK packet
+    let ok_p: Bytes = bytes_concat(bytes_from_number(0), bytes_concat(bytes_from_number(0), bytes_concat(bytes_from_number(0), bytes_concat(result_unwrap(mysql_u16_le(2)), result_unwrap(mysql_u16_le(0))))))
+    let _w2: Number = result_unwrap(tcp_write(c, result_unwrap(mysql_packet(2, ok_p)), 5000))
+    # Read COM_QUERY -> reply OK (affected_rows = 7)
+    let _q: Bytes = result_unwrap(tcp_read(c, 4096, 5000))
+    let ok_q: Bytes = bytes_concat(bytes_from_number(0), bytes_concat(bytes_from_number(7), bytes_concat(bytes_from_number(0), bytes_concat(result_unwrap(mysql_u16_le(2)), result_unwrap(mysql_u16_le(0))))))
+    let _w3: Number = result_unwrap(tcp_write(c, result_unwrap(mysql_packet(1, ok_q)), 5000))
+    let _quit: Bytes = result_unwrap(tcp_read(c, 256, 5000))
+    let _cl: Result[Boolean, Text] = tcp_close(c)
+    return true
+
+async fn mock_http_json_server(listener: Number, expected_count: Number, reply_body: Text) -> Boolean:
+    var i: Number = 0
+    while i < expected_count:
+        let c: Number = result_unwrap(tcp_accept(listener, 5000))
+        let _r: Bytes = result_unwrap(tcp_read(c, 8192, 5000))
+        let resp: Text = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: " + number_text(text_length(reply_body)) + "\r\nConnection: close\r\n\r\n" + reply_body
+        let _w: Number = result_unwrap(tcp_write(c, bytes_from_text(resp), 5000))
+        let _cl: Result[Boolean, Text] = tcp_close(c)
+        set i = i + 1
+    return true
+
+start:
+    # 1. std/db/sqlite.yz in-process C-FFI
+    let db_path: Text = "/tmp/fase3_sqlite_" + number_text(monotonic_ns()) + ".db"
+    let db: SqliteDb = result_unwrap(sqlite_open(db_path))
+    let ver: Text = sqlite_version(db)
+    let _ddl: Number = result_unwrap(sqlite_exec(db, "CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT, score REAL, note TEXT)"))
+    let _beg: Number = result_unwrap(sqlite_exec(db, "BEGIN"))
+    let ins: SqliteStmt = result_unwrap(sqlite_prepare(db, "INSERT INTO items (id, name, score, note) VALUES (?1, ?2, ?3, ?4)"))
+    var i: Number = 1
+    while i <= 500:
+        let _rs: Number = sqlite_reset(ins)
+        let _b1: Number = sqlite_bind_int64(ins, 1, i)
+        let _b2: Number = sqlite_bind_text(ins, 2, "item-" + number_text(i))
+        let _b3: Number = sqlite_bind_double(ins, 3, float64_from_number(i) * 1.25)
+        if i % 5 == 0:
+            let _b4: Number = sqlite_bind_null(ins, 4)
+        else:
+            let _b4: Number = sqlite_bind_text(ins, 4, "ok")
+        let st_rc: Number = sqlite_step(ins)
+        if st_rc != 101:
+            fail("sqlite insert failed: " + sqlite_errmsg(db))
+        set i = i + 1
+    let _fin_i: Number = sqlite_finalize(ins)
+    let _com: Number = result_unwrap(sqlite_exec(db, "COMMIT"))
+
+    let sel: SqliteStmt = result_unwrap(sqlite_prepare(db, "SELECT id, name, score, note FROM items WHERE id = ?1"))
+    let t0: Number = monotonic_ns()
+    var sum_ids: Number = 0
+    set i = 0
+    while i < 10000:
+        let tid: Number = (i % 500) + 1
+        let _rs2: Number = sqlite_reset(sel)
+        let _sb: Number = sqlite_bind_int64(sel, 1, tid)
+        if sqlite_step(sel) != 100: fail("sqlite select missing row")
+        let gid: Number = sqlite_column_int64(sel, 0)
+        if gid != tid: fail("sqlite id mismatch")
+        if tid % 5 == 0:
+            if not sqlite_column_is_null(sel, 3): fail("sqlite expected NULL")
+        else:
+            if sqlite_column_text(sel, 3) != "ok": fail("sqlite text mismatch")
+        let gd: Float64 = sqlite_column_double(sel, 2)
+        if gd < float64_from_number(tid) * 1.24 or gd > float64_from_number(tid) * 1.26:
+            fail("sqlite double mismatch")
+        set sum_ids = sum_ids + gid
+        set i = i + 1
+    let t1: Number = monotonic_ns()
+    let us_per_op: Float64 = float64_from_number(t1 - t0) / 10000000.0
+    let _fin_s: Number = sqlite_finalize(sel)
+    let _cls: Number = sqlite_close(db)
+    let _rm: Number = file_remove(db_path)
+    say "  [PASS] 1. sqlite C-FFI v" + ver + " 10k point SELECT: " + float64_text(us_per_op) + " us/op (checksum=" + number_text(sum_ids) + ")"
+
+    # 2. NATS
+    let l_nats: Number = result_unwrap(tcp_listen("127.0.0.1", 34701, 8))
+    let ns: Task[Boolean] = spawn mock_nats_server(l_nats)
+    let nc: NatsConn = result_unwrap(nats_connect("127.0.0.1", 34701, 5000))
+    let _np: Boolean = result_unwrap(nats_publish(nc, "orders.new", "", bytes_from_text("hello")))
+    let nm: NatsMsg = result_unwrap(nats_read_msg(nc))
+    if nm.subject != "orders.new" or bytes_to_text(nm.payload) != "hello": fail("nats msg mismatch")
+    let _ncl: Result[Boolean, Text] = nats_close(nc)
+    let _n_ok: Boolean = await ns
+    let _lnc: Result[Boolean, Text] = tcp_close(l_nats)
+    say "  [PASS] 2. std/mq/nats live TCP round-trip"
+
+    # 3. Kafka
+    let l_kfk: Number = result_unwrap(tcp_listen("127.0.0.1", 34702, 8))
+    let ks: Task[Boolean] = spawn mock_kafka_server(l_kfk)
+    let kc: KafkaConn = result_unwrap(kafka_connect("127.0.0.1", 34702, "yaza-test", 5000))
+    let kf1: KafkaFrame = result_unwrap(kafka_api_versions(kc, 7))
+    if kf1.correlation_id != 7: fail("kafka cid1 mismatch")
+    let kf2: KafkaFrame = result_unwrap(kafka_produce_single(kc, 8, "events", 0, bytes_from_text("payload")))
+    if bytes_to_text(kf2.payload) != "OKOK": fail("kafka produce reply mismatch")
+    let _kcl: Result[Boolean, Text] = kafka_close(kc)
+    let _k_ok: Boolean = await ks
+    let _lkc: Result[Boolean, Text] = tcp_close(l_kfk)
+    say "  [PASS] 3. std/mq/kafka binary TCP round-trip"
+
+    # 4. AMQP 0-9-1
+    let l_amqp: Number = result_unwrap(tcp_listen("127.0.0.1", 34703, 8))
+    let asrv: Task[Boolean] = spawn mock_amqp_server(l_amqp)
+    let ac: AmqpConn = result_unwrap(amqp_connect_plain("127.0.0.1", 34703, "guest", "guest", "/", 5000))
+    let _ach: Boolean = result_unwrap(amqp_channel_open(ac, 1))
+    let _apub: Boolean = result_unwrap(amqp_basic_publish(ac, 1, "amq.direct", "rk", bytes_from_text("job-1")))
+    let _acl: Result[Boolean, Text] = amqp_close(ac)
+    let _a_ok: Boolean = await asrv
+    let _lac: Result[Boolean, Text] = tcp_close(l_amqp)
+    say "  [PASS] 4. std/mq/amqp (0-9-1) binary TCP handshake + publish"
+
+    # 5. MySQL v10
+    let l_my: Number = result_unwrap(tcp_listen("127.0.0.1", 34704, 8))
+    let msrv: Task[Boolean] = spawn mock_mysql_server(l_my)
+    let mc: MysqlConn = result_unwrap(mysql_connect("127.0.0.1", 34704, "root", "secret123", "app", 5000))
+    if mc.server_version != "8.0.36": fail("mysql version mismatch")
+    let mq: MysqlQueryResult = result_unwrap(mysql_query(mc, "DELETE FROM logs"))
+    if mq.affected_rows != 7: fail("mysql affected_rows mismatch")
+    let _mcl: Result[Boolean, Text] = mysql_close(mc)
+    let _m_ok: Boolean = await msrv
+    let _lmc: Result[Boolean, Text] = tcp_close(l_my)
+    say "  [PASS] 5. std/mysql/client live v10 handshake + COM_QUERY"
+
+    # 6. ClickHouse HTTP
+    let l_ch: Number = result_unwrap(tcp_listen("127.0.0.1", 34705, 8))
+    let chs: Task[Boolean] = spawn mock_http_json_server(l_ch, 2, "{\"data\":[{\"cnt\":42}]}")
+    let chc: ClickHouseClient = ClickHouseClient("127.0.0.1", 34705, "default", "default", "", 5000)
+    if not result_unwrap(clickhouse_ping(chc)): fail("clickhouse ping failed")
+    let chq: Text = result_unwrap(clickhouse_query_json(chc, "SELECT 42 AS cnt"))
+    if text_find(chq, "42") < 0: fail("clickhouse query mismatch")
+    let _ch_ok: Boolean = await chs
+    let _lchc: Result[Boolean, Text] = tcp_close(l_ch)
+    say "  [PASS] 6. std/db/clickhouse HTTP ping + JSON query"
+
+    # 7. Elasticsearch HTTP
+    let l_es: Number = result_unwrap(tcp_listen("127.0.0.1", 34706, 8))
+    let ess: Task[Boolean] = spawn mock_http_json_server(l_es, 2, "{\"hits\":{\"total\":{\"value\":1}}}")
+    let esc: EsClient = EsClient("127.0.0.1", 34706, "test-key", 5000)
+    if not result_unwrap(es_ping(esc)): fail("es ping failed")
+    let esr: EsHttpResponse = result_unwrap(es_search(esc, "docs", "{\"query\":{\"match_all\":{}}}"))
+    if esr.status_code != 200 or text_find(esr.body, "hits") < 0: fail("es search mismatch")
+    let _es_ok: Boolean = await ess
+    let _lesc: Result[Boolean, Text] = tcp_close(l_es)
+    say "  [PASS] 7. std/db/elasticsearch HTTP ping + search"
+
+    say "FASE3_ECOSYSTEM_SMOKE: PASS (7/7)"

@@ -1,0 +1,111 @@
+# YAZA Standard Library — Unified LLM Client SDK (OpenAI, Gemini, Ollama) over std/http_client.
+# Builds typed JSON chat/embedding/tool payloads and extracts model replies with strict TLS verification.
+
+use "std/http_client"
+use "std/json"
+
+shape LlmMessage:
+    role: Text
+    content: Text
+
+shape LlmConfig:
+    provider: Text
+    base_url: Text
+    api_key: Text
+    model: Text
+    temperature: Float64
+    max_tokens: Number
+
+fn llm_config_openai(api_key: Text, model: Text) -> LlmConfig:
+    return LlmConfig("openai", "https://api.openai.com/v1/chat/completions", api_key, model, 0.2, 512)
+
+fn llm_config_gemini(api_key: Text, model: Text) -> LlmConfig:
+    let url: Text = "https://generativelanguage.googleapis.com/v1beta/models/" + model + ":generateContent?key=" + api_key
+    return LlmConfig("gemini", url, api_key, model, 0.2, 512)
+
+fn llm_config_ollama(host_url: Text, model: Text) -> LlmConfig:
+    return LlmConfig("ollama", host_url + "/api/chat", "", model, 0.2, 512)
+
+fn llm_build_chat_payload(cfg: LlmConfig, messages: List[LlmMessage]) -> Text:
+    if cfg.provider == "gemini":
+        let contents: List[Text] = List[Text]()
+        var i: Number = 0
+        while i < list_count(messages):
+            let m: LlmMessage = list_get(messages, i)
+            var g_role: Text = "user"
+            if m.role == "assistant": set g_role = "model"
+            let part_obj: JsonObject = { text: m.content }
+            let item: JsonObject = { role: g_role, parts: JsonRaw("[" + part_obj.encoded + "]") }
+            list_push(contents, item.encoded)
+            set i = i + 1
+        let gen_cfg: JsonObject = { temperature: cfg.temperature, maxOutputTokens: cfg.max_tokens }
+        let root: JsonObject = { contents: JsonRaw(json_array(contents)), generationConfig: gen_cfg }
+        return root.encoded
+    let msgs: List[Text] = List[Text]()
+    var i: Number = 0
+    while i < list_count(messages):
+        let m: LlmMessage = list_get(messages, i)
+        let obj: JsonObject = { role: m.role, content: m.content }
+        list_push(msgs, obj.encoded)
+        set i = i + 1
+    if cfg.provider == "ollama":
+        let root_o: JsonObject = { model: cfg.model, stream: false, messages: JsonRaw(json_array(msgs)) }
+        return root_o.encoded
+    let root_oa: JsonObject = { model: cfg.model, temperature: cfg.temperature, max_tokens: cfg.max_tokens, messages: JsonRaw(json_array(msgs)) }
+    return root_oa.encoded
+
+fn llm_build_embedding_payload(model: Text, input_text: Text) -> Text:
+    let obj: JsonObject = { model: model, input: input_text }
+    return obj.encoded
+
+fn llm_build_tool_schema(name: Text, description: Text, params_json: Text) -> Text:
+    let fn_obj: JsonObject = { name: name, description: description, parameters: JsonRaw(params_json) }
+    let root: JsonObject = { type: "function", function: fn_obj }
+    return root.encoded
+
+fn llm_find_nested_json_string(response_json: Text, key: Text) -> Option[Text]:
+    let needle: Text = "\"" + key + "\""
+    let n: Number = text_length(response_json)
+    var search_from: Number = 0
+    while search_from < n:
+        let rest: Text = text_slice(response_json, search_from, n - search_from)
+        let rel: Number = text_find(rest, needle)
+        if rel < 0:
+            return none
+        let after_key: Number = search_from + rel + text_length(needle)
+        var pos: Number = json_skip_ws(response_json, after_key)
+        if pos < n and text_byte(response_json, pos) == 58:
+            set pos = json_skip_ws(response_json, pos + 1)
+            if pos < n and text_byte(response_json, pos) == 34:
+                let str_end: Number = json_scan_string_end(response_json, pos)
+                if str_end >= 0:
+                    return json_unescape_slice(response_json, pos + 1, str_end)
+        set search_from = after_key
+    return none
+
+fn llm_extract_reply_text(provider: Text, response_json: Text) -> Result[Text, Text]:
+    if provider == "gemini":
+        let t_opt: Option[Text] = llm_find_nested_json_string(response_json, "text")
+        if option_is_some(t_opt):
+            return ok(option_unwrap(t_opt))
+        return err("no 'text' field found in Gemini response")
+    let c_opt: Option[Text] = llm_find_nested_json_string(response_json, "content")
+    if option_is_some(c_opt):
+        return ok(option_unwrap(c_opt))
+    return err("no 'content' field found in LLM response")
+
+fn llm_chat_complete(cfg: LlmConfig, messages: List[LlmMessage]) -> Result[Text, Text]:
+    let payload: Text = llm_build_chat_payload(cfg, messages)
+    var headers: Text = "Content-Type: application/json\r\n"
+    var allow_http: Boolean = false
+    var allow_private: Boolean = false
+    if cfg.provider == "openai" and cfg.api_key != "":
+        set headers = headers + "Authorization: Bearer " + cfg.api_key + "\r\n"
+    if cfg.provider == "ollama":
+        set allow_http = true
+        set allow_private = true
+    let resp: HttpClientResponse = http_client_request_policy("POST", cfg.base_url, headers, bytes_from_text(payload), 30000, 4194304, allow_http, allow_private)?
+    let body_txt: Text = bytes_try_to_text(resp.body)?
+    if resp.status_code < 200 or resp.status_code >= 300:
+        return err("LLM HTTP " + number_text(resp.status_code) + ": " + body_txt)
+    return llm_extract_reply_text(cfg.provider, body_txt)

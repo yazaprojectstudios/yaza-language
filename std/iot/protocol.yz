@@ -1,0 +1,341 @@
+# Pure-YAZA IoT & embedded wire protocols:
+# MQTT v3.1.1 (CONNECT/PUBLISH/decode), CoAP (RFC 7252), CBOR (RFC 8949), and TLV.
+# Strict bounds & truncation validation on every decoder.
+
+shape MqttPacket:
+    packet_type: Number
+    topic: Text
+    payload: Bytes
+
+shape CoapMessage:
+    msg_type: Number
+    code_class: Number
+    code_detail: Number
+    message_id: Number
+    payload: Bytes
+
+shape CborItem:
+    major_type: Number
+    int_val: Number
+    text_val: Text
+    bytes_val: Bytes
+    next_offset: Number
+
+shape TlvRecord:
+    tag: Number
+    value: Bytes
+
+fn iot_bytes_from_list(items: List[Number]) -> Result[Bytes, Text]:
+    let n: Number = list_count(items)
+    if n == 0:
+        return ok(bytes_empty())
+    let buf_r: Result[Bytes, Text] = bytes_try_new_zeroed(n)
+    if not result_is_ok(buf_r):
+        return err(result_unwrap_error(buf_r))
+    let buf: Bytes = result_unwrap(buf_r)
+    var i: Number = 0
+    while i < n:
+        let _w: Boolean = bytes_try_set(buf, i, list_get(items, i) % 256)
+        set i = i + 1
+    return ok(buf)
+
+fn iot_push_rem_len(out: List[Number], length: Number) -> Result[Number, Text]:
+    if length < 0 or length > 268435455:
+        return err("iot: MQTT remaining length out of bounds")
+    var x: Number = length
+    var done: Boolean = false
+    while not done:
+        var digit: Number = x % 128
+        set x = x / 128
+        if x > 0:
+            set digit = digit + 128
+        else:
+            set done = true
+        list_push(out, digit)
+    return ok(0)
+
+fn iot_push_utf8(out: List[Number], s: Text) -> Result[Number, Text]:
+    let sb: Bytes = bytes_from_text(s)
+    let n: Number = bytes_length(sb)
+    if n > 65535:
+        return err("iot: MQTT string exceeds 65535 bytes")
+    list_push(out, n / 256)
+    list_push(out, n % 256)
+    var i: Number = 0
+    while i < n:
+        list_push(out, bytes_get(sb, i))
+        set i = i + 1
+    return ok(n + 2)
+
+# ---- MQTT v3.1.1 ----
+
+fn mqtt_encode_connect(client_id: Text, keep_alive_sec: Number) -> Result[Bytes, Text]:
+    if keep_alive_sec < 0 or keep_alive_sec > 65535:
+        return err("iot: MQTT keep_alive out of range")
+    let body: List[Number] = List[Number]()
+    let _p: Result[Number, Text] = iot_push_utf8(body, "MQTT")
+    list_push(body, 4)
+    list_push(body, 2)
+    list_push(body, keep_alive_sec / 256)
+    list_push(body, keep_alive_sec % 256)
+    let _cid: Result[Number, Text] = iot_push_utf8(body, client_id)
+    if not result_is_ok(_cid):
+        return err(result_unwrap_error(_cid))
+    let out: List[Number] = List[Number]()
+    list_push(out, 16)
+    let _rl: Result[Number, Text] = iot_push_rem_len(out, list_count(body))
+    if not result_is_ok(_rl):
+        return err(result_unwrap_error(_rl))
+    var i: Number = 0
+    while i < list_count(body):
+        list_push(out, list_get(body, i))
+        set i = i + 1
+    return iot_bytes_from_list(out)
+
+fn mqtt_encode_publish(topic: Text, payload: Bytes, retain: Boolean) -> Result[Bytes, Text]:
+    if text_length(topic) == 0:
+        return err("iot: MQTT topic must not be empty")
+    let body: List[Number] = List[Number]()
+    let _t: Result[Number, Text] = iot_push_utf8(body, topic)
+    if not result_is_ok(_t):
+        return err(result_unwrap_error(_t))
+    var i: Number = 0
+    while i < bytes_length(payload):
+        list_push(body, bytes_get(payload, i))
+        set i = i + 1
+    let out: List[Number] = List[Number]()
+    var hdr: Number = 48
+    if retain:
+        set hdr = 49
+    list_push(out, hdr)
+    let _rl: Result[Number, Text] = iot_push_rem_len(out, list_count(body))
+    if not result_is_ok(_rl):
+        return err(result_unwrap_error(_rl))
+    set i = 0
+    while i < list_count(body):
+        list_push(out, list_get(body, i))
+        set i = i + 1
+    return iot_bytes_from_list(out)
+
+fn mqtt_decode_packet(raw: Bytes) -> Result[MqttPacket, Text]:
+    let n: Number = bytes_length(raw)
+    if n < 2:
+        return err("iot: MQTT packet too short")
+    let ptype: Number = bytes_get(raw, 0) / 16
+    var pos: Number = 1
+    var mult: Number = 1
+    var rem_len: Number = 0
+    var count: Number = 0
+    var done: Boolean = false
+    while not done:
+        if pos >= n or count >= 4:
+            return err("iot: malformed MQTT remaining length")
+        let digit: Number = bytes_get(raw, pos)
+        set pos = pos + 1
+        set rem_len = rem_len + (digit % 128) * mult
+        set mult = mult * 128
+        set count = count + 1
+        if digit < 128:
+            set done = true
+    if rem_len > n - pos:
+        return err("iot: truncated MQTT payload")
+    if ptype == 3:
+        if rem_len < 2:
+            return err("iot: MQTT PUBLISH missing topic length")
+        let tlen: Number = bytes_get(raw, pos) * 256 + bytes_get(raw, pos + 1)
+        if tlen > rem_len - 2:
+            return err("iot: MQTT PUBLISH topic out of bounds")
+        let topic_r: Result[Text, Text] = bytes_try_to_text(bytes_slice(raw, pos + 2, tlen))
+        if not result_is_ok(topic_r):
+            return err(result_unwrap_error(topic_r))
+        let plen: Number = rem_len - 2 - tlen
+        let pl: Bytes = bytes_slice(raw, pos + 2 + tlen, plen)
+        return ok(MqttPacket(packet_type = ptype, topic = result_unwrap(topic_r), payload = pl))
+    return ok(MqttPacket(packet_type = ptype, topic = "", payload = bytes_slice(raw, pos, rem_len)))
+
+# ---- CoAP (RFC 7252) ----
+
+fn coap_encode_message(msg: CoapMessage) -> Result[Bytes, Text]:
+    if msg.msg_type < 0 or msg.msg_type > 3 or msg.code_class < 0 or msg.code_class > 7 or msg.code_detail < 0 or msg.code_detail > 31:
+        return err("iot: invalid CoAP header field")
+    if msg.message_id < 0 or msg.message_id > 65535:
+        return err("iot: CoAP message_id out of range")
+    let out: List[Number] = List[Number]()
+    list_push(out, 64 + msg.msg_type * 16)
+    list_push(out, msg.code_class * 32 + msg.code_detail)
+    list_push(out, msg.message_id / 256)
+    list_push(out, msg.message_id % 256)
+    if bytes_length(msg.payload) > 0:
+        list_push(out, 255)
+        var i: Number = 0
+        while i < bytes_length(msg.payload):
+            list_push(out, bytes_get(msg.payload, i))
+            set i = i + 1
+    return iot_bytes_from_list(out)
+
+fn coap_decode_message(raw: Bytes) -> Result[CoapMessage, Text]:
+    let n: Number = bytes_length(raw)
+    if n < 4:
+        return err("iot: CoAP message shorter than 4 bytes")
+    let b0: Number = bytes_get(raw, 0)
+    let ver: Number = b0 / 64
+    if ver != 1:
+        return err("iot: unsupported CoAP version")
+    let mtype: Number = (b0 / 16) % 4
+    let tkl: Number = b0 % 16
+    if tkl > 8 or 4 + tkl > n:
+        return err("iot: invalid CoAP token length")
+    let code: Number = bytes_get(raw, 1)
+    let mid: Number = bytes_get(raw, 2) * 256 + bytes_get(raw, 3)
+    var pos: Number = 4 + tkl
+    var payload: Bytes = bytes_empty()
+    while pos < n:
+        if bytes_get(raw, pos) == 255:
+            set payload = bytes_slice(raw, pos + 1, n - pos - 1)
+            set pos = n
+        else:
+            set pos = pos + 1
+    return ok(CoapMessage(msg_type = mtype, code_class = code / 32, code_detail = code % 32, message_id = mid, payload = payload))
+
+# ---- CBOR (RFC 8949 subset: uint, negint, bytes, text, array/map headers) ----
+
+fn cbor_write_head(out: List[Number], major: Number, val: Number) -> Result[Number, Text]:
+    if val < 0:
+        return err("cbor: head value must be non-negative")
+    let base: Number = major * 32
+    if val < 24:
+        list_push(out, base + val)
+    elif val <= 255:
+        list_push(out, base + 24)
+        list_push(out, val)
+    elif val <= 65535:
+        list_push(out, base + 25)
+        list_push(out, val / 256)
+        list_push(out, val % 256)
+    elif val <= 4294967295:
+        list_push(out, base + 26)
+        list_push(out, (val / 16777216) % 256)
+        list_push(out, (val / 65536) % 256)
+        list_push(out, (val / 256) % 256)
+        list_push(out, val % 256)
+    else:
+        return err("cbor: value exceeds u32 encoder range")
+    return ok(0)
+
+fn cbor_encode_uint(val: Number) -> Result[Bytes, Text]:
+    let out: List[Number] = List[Number]()
+    let _h: Result[Number, Text] = cbor_write_head(out, 0, val)
+    if not result_is_ok(_h): return err(result_unwrap_error(_h))
+    return iot_bytes_from_list(out)
+
+fn cbor_encode_negint(val: Number) -> Result[Bytes, Text]:
+    if val >= 0:
+        return err("cbor: negint expects negative number")
+    let out: List[Number] = List[Number]()
+    let _h: Result[Number, Text] = cbor_write_head(out, 1, (0 - 1) - val)
+    if not result_is_ok(_h): return err(result_unwrap_error(_h))
+    return iot_bytes_from_list(out)
+
+fn cbor_encode_bytes(data: Bytes) -> Result[Bytes, Text]:
+    let out: List[Number] = List[Number]()
+    let _h: Result[Number, Text] = cbor_write_head(out, 2, bytes_length(data))
+    if not result_is_ok(_h): return err(result_unwrap_error(_h))
+    var i: Number = 0
+    while i < bytes_length(data):
+        list_push(out, bytes_get(data, i))
+        set i = i + 1
+    return iot_bytes_from_list(out)
+
+fn cbor_encode_text(text: Text) -> Result[Bytes, Text]:
+    let sb: Bytes = bytes_from_text(text)
+    let out: List[Number] = List[Number]()
+    let _h: Result[Number, Text] = cbor_write_head(out, 3, bytes_length(sb))
+    if not result_is_ok(_h): return err(result_unwrap_error(_h))
+    var i: Number = 0
+    while i < bytes_length(sb):
+        list_push(out, bytes_get(sb, i))
+        set i = i + 1
+    return iot_bytes_from_list(out)
+
+fn cbor_encode_array_header(len: Number) -> Result[Bytes, Text]:
+    let out: List[Number] = List[Number]()
+    let _h: Result[Number, Text] = cbor_write_head(out, 4, len)
+    if not result_is_ok(_h): return err(result_unwrap_error(_h))
+    return iot_bytes_from_list(out)
+
+fn cbor_encode_map_header(pairs: Number) -> Result[Bytes, Text]:
+    let out: List[Number] = List[Number]()
+    let _h: Result[Number, Text] = cbor_write_head(out, 5, pairs)
+    if not result_is_ok(_h): return err(result_unwrap_error(_h))
+    return iot_bytes_from_list(out)
+
+fn cbor_decode_item(raw: Bytes, offset: Number) -> Result[CborItem, Text]:
+    let n: Number = bytes_length(raw)
+    if offset < 0 or offset >= n:
+        return err("cbor: offset out of bounds")
+    let ib: Number = bytes_get(raw, offset)
+    let major: Number = ib / 32
+    let ai: Number = ib % 32
+    var pos: Number = offset + 1
+    var arg: Number = 0
+    if ai < 24:
+        set arg = ai
+    elif ai == 24:
+        if pos >= n: return err("cbor: truncated 1-byte argument")
+        set arg = bytes_get(raw, pos)
+        set pos = pos + 1
+    elif ai == 25:
+        if pos + 2 > n: return err("cbor: truncated 2-byte argument")
+        set arg = bytes_get(raw, pos) * 256 + bytes_get(raw, pos + 1)
+        set pos = pos + 2
+    elif ai == 26:
+        if pos + 4 > n: return err("cbor: truncated 4-byte argument")
+        set arg = bytes_get(raw, pos) * 16777216 + bytes_get(raw, pos + 1) * 65536 + bytes_get(raw, pos + 2) * 256 + bytes_get(raw, pos + 3)
+        set pos = pos + 4
+    else:
+        return err("cbor: unsupported additional info")
+    if major == 0:
+        return ok(CborItem(major_type = 0, int_val = arg, text_val = "", bytes_val = bytes_empty(), next_offset = pos))
+    if major == 1:
+        return ok(CborItem(major_type = 1, int_val = (0 - 1) - arg, text_val = "", bytes_val = bytes_empty(), next_offset = pos))
+    if major == 2:
+        if arg > n - pos: return err("cbor: truncated byte string")
+        return ok(CborItem(major_type = 2, int_val = arg, text_val = "", bytes_val = bytes_slice(raw, pos, arg), next_offset = pos + arg))
+    if major == 3:
+        if arg > n - pos: return err("cbor: truncated text string")
+        let tr: Result[Text, Text] = bytes_try_to_text(bytes_slice(raw, pos, arg))
+        if not result_is_ok(tr): return err(result_unwrap_error(tr))
+        return ok(CborItem(major_type = 3, int_val = arg, text_val = result_unwrap(tr), bytes_val = bytes_empty(), next_offset = pos + arg))
+    return ok(CborItem(major_type = major, int_val = arg, text_val = "", bytes_val = bytes_empty(), next_offset = pos))
+
+# ---- Generic TLV (1B tag, 2B BE len, value) ----
+
+fn tlv_encode(tag: Number, value: Bytes) -> Result[Bytes, Text]:
+    if tag < 0 or tag > 255 or bytes_length(value) > 65535:
+        return err("iot: TLV tag or length out of bounds")
+    let out: List[Number] = List[Number]()
+    let n: Number = bytes_length(value)
+    list_push(out, tag)
+    list_push(out, n / 256)
+    list_push(out, n % 256)
+    var i: Number = 0
+    while i < n:
+        list_push(out, bytes_get(value, i))
+        set i = i + 1
+    return iot_bytes_from_list(out)
+
+fn tlv_decode_all(raw: Bytes) -> Result[List[TlvRecord], Text]:
+    let n: Number = bytes_length(raw)
+    let records: List[TlvRecord] = List[TlvRecord]()
+    var pos: Number = 0
+    while pos < n:
+        if pos + 3 > n:
+            return err("iot: truncated TLV header")
+        let tag: Number = bytes_get(raw, pos)
+        let vlen: Number = bytes_get(raw, pos + 1) * 256 + bytes_get(raw, pos + 2)
+        set pos = pos + 3
+        if vlen > n - pos:
+            return err("iot: truncated TLV value")
+        list_push(records, TlvRecord(tag = tag, value = bytes_slice(raw, pos, vlen)))
+        set pos = pos + vlen
+    return ok(records)

@@ -1,0 +1,185 @@
+# True In-Process SQLite 3 Driver via std/ffi (zero CLI subprocess!).
+# Loads libsqlite3 dynamically at runtime (respects YAZA_SQLITE_LIB override).
+use "std/ffi"
+
+shape SqliteLib:
+    lib: FfiLib
+    open_v2: FfiSym
+    close_v2: FfiSym
+    prepare_v2: FfiSym
+    bind_int64: FfiSym
+    bind_text: FfiSym
+    bind_null: FfiSym
+    step: FfiSym
+    reset: FfiSym
+    clear_bindings: FfiSym
+    finalize: FfiSym
+    column_count: FfiSym
+    column_type: FfiSym
+    column_name: FfiSym
+    column_int64: FfiSym
+    column_text: FfiSym
+    errmsg: FfiSym
+    changes: FfiSym
+    libversion: FfiSym
+
+shape SqliteDb:
+    api: SqliteLib
+    handle: Number
+
+shape SqliteStmt:
+    db: SqliteDb
+    handle: Number
+
+fn sqlite_load_lib() -> Result[SqliteLib, Text]:
+    let cands: TextList = text_list()
+    let env_lib: Text = env_get("YAZA_SQLITE_LIB")
+    if env_lib != "":
+        list_push(cands, env_lib)
+    list_push(cands, "/opt/homebrew/opt/sqlite/lib/libsqlite3.dylib")
+    list_push(cands, "/usr/lib/libsqlite3.dylib")
+    list_push(cands, "libsqlite3.dylib")
+    list_push(cands, "libsqlite3.so.0")
+    list_push(cands, "libsqlite3.so")
+    list_push(cands, "sqlite3.dll")
+    var opened: Option[FfiLib] = none
+    var i: Number = 0
+    while i < list_count(cands):
+        let r: Result[FfiLib, Text] = ffi_open(list_get(cands, i))
+        if result_is_ok(r):
+            set opened = some(result_unwrap(r))
+            break
+        set i = i + 1
+    if not option_is_some(opened):
+        return err("sqlite: could not load libsqlite3 shared library")
+    let lib: FfiLib = option_unwrap(opened)
+    return ok(SqliteLib(
+        lib,
+        ffi_sym(lib, "sqlite3_open_v2")?,
+        ffi_sym(lib, "sqlite3_close_v2")?,
+        ffi_sym(lib, "sqlite3_prepare_v2")?,
+        ffi_sym(lib, "sqlite3_bind_int64")?,
+        ffi_sym(lib, "sqlite3_bind_text")?,
+        ffi_sym(lib, "sqlite3_bind_null")?,
+        ffi_sym(lib, "sqlite3_step")?,
+        ffi_sym(lib, "sqlite3_reset")?,
+        ffi_sym(lib, "sqlite3_clear_bindings")?,
+        ffi_sym(lib, "sqlite3_finalize")?,
+        ffi_sym(lib, "sqlite3_column_count")?,
+        ffi_sym(lib, "sqlite3_column_type")?,
+        ffi_sym(lib, "sqlite3_column_name")?,
+        ffi_sym(lib, "sqlite3_column_int64")?,
+        ffi_sym(lib, "sqlite3_column_text")?,
+        ffi_sym(lib, "sqlite3_errmsg")?,
+        ffi_sym(lib, "sqlite3_changes")?,
+        ffi_sym(lib, "sqlite3_libversion")?
+    ))
+
+fn sqlite_version(db: SqliteDb) -> Text:
+    let p: Number = ffi_call0(db.api.libversion)
+    return ffi_read_cstr(p, 128)
+
+fn sqlite_errmsg(db: SqliteDb) -> Text:
+    if db.handle == 0: return "database handle is closed"
+    let p: Number = ffi_call1(db.api.errmsg, db.handle)
+    return ffi_read_cstr(p, 4096)
+
+fn sqlite_open(path: Text) -> Result[SqliteDb, Text]:
+    let api: SqliteLib = sqlite_load_lib()?
+    let out_ptr: Number = ffi_alloc(8)
+    let cpath: Number = ffi_cstr(path)
+    # SQLITE_OPEN_READWRITE (2) | SQLITE_OPEN_CREATE (4) | SQLITE_OPEN_FULLMUTEX (0x10000)
+    let rc: Number = ffi_call4(api.open_v2, cpath, out_ptr, 65542, 0)
+    ffi_free(cpath)
+    let db_h: Number = ffi_read_i64(out_ptr, 0)
+    ffi_free(out_ptr)
+    if rc != 0:
+        var msg: Text = "sqlite3_open_v2 failed (" + number_text(rc) + ")"
+        if db_h != 0:
+            let ep: Number = ffi_call1(api.errmsg, db_h)
+            set msg = ffi_read_cstr(ep, 4096)
+            let _cl: Number = ffi_call1(api.close_v2, db_h)
+        let _uc: Boolean = ffi_close(api.lib)
+        return err(msg)
+    return ok(SqliteDb(api, db_h))
+
+fn sqlite_close(db: SqliteDb) -> Number:
+    if db.handle == 0: return 0
+    let rc: Number = ffi_call1(db.api.close_v2, db.handle)
+    let _uc: Boolean = ffi_close(db.api.lib)
+    return rc
+
+fn sqlite_prepare(db: SqliteDb, sql: Text) -> Result[SqliteStmt, Text]:
+    let out_ptr: Number = ffi_alloc(8)
+    let csql: Number = ffi_cstr(sql)
+    let rc: Number = ffi_call5(db.api.prepare_v2, db.handle, csql, -1, out_ptr, 0)
+    ffi_free(csql)
+    let stmt_h: Number = ffi_read_i64(out_ptr, 0)
+    ffi_free(out_ptr)
+    if rc != 0 or stmt_h == 0:
+        return err("sqlite prepare failed: " + sqlite_errmsg(db))
+    return ok(SqliteStmt(db, stmt_h))
+
+fn sqlite_exec(db: SqliteDb, sql: Text) -> Result[Number, Text]:
+    let st: SqliteStmt = sqlite_prepare(db, sql)?
+    let rc: Number = ffi_call1(db.api.step, st.handle)
+    let _fin: Number = ffi_call1(db.api.finalize, st.handle)
+    if rc != 100 and rc != 101:
+        return err("sqlite exec failed: " + sqlite_errmsg(db))
+    return ok(ffi_call1(db.api.changes, db.handle))
+
+fn sqlite_bind_int64(stmt: SqliteStmt, param_idx: Number, val: Number) -> Number:
+    return ffi_call3(stmt.db.api.bind_int64, stmt.handle, param_idx, val)
+
+fn sqlite_bind_text(stmt: SqliteStmt, param_idx: Number, val: Text) -> Number:
+    let cs: Number = ffi_cstr(val)
+    # SQLITE_TRANSIENT = -1 copies bytes immediately inside SQLite so cs can be freed right away
+    let rc: Number = ffi_call5(stmt.db.api.bind_text, stmt.handle, param_idx, cs, text_length(val), -1)
+    ffi_free(cs)
+    return rc
+
+# Binds exact decimal text representation so SQLite REAL affinity stores IEEE-754 cleanly across arm64/x86_64 C-FFI.
+fn sqlite_bind_double(stmt: SqliteStmt, param_idx: Number, val: Float64) -> Number:
+    return sqlite_bind_text(stmt, param_idx, float64_text(val))
+
+fn sqlite_bind_null(stmt: SqliteStmt, param_idx: Number) -> Number:
+    return ffi_call2(stmt.db.api.bind_null, stmt.handle, param_idx)
+
+fn sqlite_step(stmt: SqliteStmt) -> Number:
+    return ffi_call1(stmt.db.api.step, stmt.handle)
+
+fn sqlite_reset(stmt: SqliteStmt) -> Number:
+    return ffi_call1(stmt.db.api.reset, stmt.handle)
+
+fn sqlite_clear_bindings(stmt: SqliteStmt) -> Number:
+    return ffi_call1(stmt.db.api.clear_bindings, stmt.handle)
+
+fn sqlite_finalize(stmt: SqliteStmt) -> Number:
+    return ffi_call1(stmt.db.api.finalize, stmt.handle)
+
+fn sqlite_column_count(stmt: SqliteStmt) -> Number:
+    return ffi_call1(stmt.db.api.column_count, stmt.handle)
+
+fn sqlite_column_name(stmt: SqliteStmt, col_idx: Number) -> Text:
+    let p: Number = ffi_call2(stmt.db.api.column_name, stmt.handle, col_idx)
+    return ffi_read_cstr(p, 512)
+
+fn sqlite_column_is_null(stmt: SqliteStmt, col_idx: Number) -> Boolean:
+    return ffi_call2(stmt.db.api.column_type, stmt.handle, col_idx) == 5
+
+fn sqlite_column_int64(stmt: SqliteStmt, col_idx: Number) -> Number:
+    return ffi_call2(stmt.db.api.column_int64, stmt.handle, col_idx)
+
+fn sqlite_column_text(stmt: SqliteStmt, col_idx: Number) -> Text:
+    let p: Number = ffi_call2(stmt.db.api.column_text, stmt.handle, col_idx)
+    return ffi_read_cstr(p, 16777216)
+
+fn sqlite_column_double(stmt: SqliteStmt, col_idx: Number) -> Float64:
+    let txt: Text = sqlite_column_text(stmt, col_idx)
+    let r: Result[Float64, Text] = float64_try_parse(txt)
+    if result_is_ok(r):
+        return result_unwrap(r)
+    return 0.0
+
+fn sqlite_changes(db: SqliteDb) -> Number:
+    return ffi_call1(db.api.changes, db.handle)

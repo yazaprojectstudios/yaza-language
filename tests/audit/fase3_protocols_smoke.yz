@@ -1,0 +1,320 @@
+# Fase 3 Live Protocols Verification:
+# 1) TLS 1.2/1.3 + mTLS server/client + rogue client cert rejection
+# 2) Streaming 4 MiB multipart upload directly to VFS disk (size + SHA-256)
+# 3) Protobuf v3 round-trip (varint, negative sint64, double, string, nested msg)
+# 4) HTTP/2 multiplexed 2 streams + PING + WINDOW_UPDATE
+# 5) gRPC live unary RPC over HTTP/2 + Protobuf (OK=0 and UNIMPLEMENTED=12)
+# 6) WebSocket RFC 6455 upgrade + 8 concurrent clients (text/binary/ping-pong)
+# 7) OpenTelemetry W3C traceparent + live OTLP/HTTP JSON POST /v1/traces
+use "std/async"
+use "std/crypto/hash"
+use "std/encoding/protobuf"
+use "std/fs"
+use "std/net"
+use "std/net/http2"
+use "std/net/protocol"
+use "std/net/websocket"
+use "std/otel"
+use "std/rpc/grpc"
+use "std/time"
+use "std/web/multipart"
+
+async fn tls_mtls_server_task(listener: Number, srv_cert: Text, srv_key: Text, ca_cert: Text) -> Boolean:
+    # Accept #1: valid mTLS client
+    let c1: Number = result_unwrap(tcp_accept(listener, 5000))
+    let up1: Result[Boolean, Text] = tcp_tls_upgrade_server(c1, srv_cert, srv_key, ca_cert, 5000)
+    if not result_is_ok(up1):
+        let _cl: Result[Boolean, Text] = tcp_close(c1)
+        fail("mTLS server valid upgrade failed: " + result_unwrap_error(up1))
+    let msg: Bytes = result_unwrap(tcp_read(c1, 1024, 5000))
+    if bytes_to_text(msg) != "HELLO_MTLS":
+        let _cl2: Result[Boolean, Text] = tcp_close(c1)
+        fail("mTLS server payload mismatch")
+    let _w: Number = result_unwrap(tcp_write(c1, bytes_from_text("ACK_MTLS"), 5000))
+    let _cl3: Result[Boolean, Text] = tcp_close(c1)
+
+    # Accept #2: rogue client cert must be rejected
+    let c2: Number = result_unwrap(tcp_accept(listener, 5000))
+    let up2: Result[Boolean, Text] = tcp_tls_upgrade_server(c2, srv_cert, srv_key, ca_cert, 5000)
+    let _cl4: Result[Boolean, Text] = tcp_close(c2)
+    if result_is_ok(up2):
+        fail("mTLS server erroneously accepted rogue client certificate")
+    return true
+
+async fn multipart_server_task(listener: Number, upload_dir: Text, boundary: Text, content_len: Number) -> Text:
+    let conn: Number = result_unwrap(tcp_accept(listener, 5000))
+    let root_fd: Number = result_unwrap(root_open(upload_dir))
+    let ctype: Text = "multipart/form-data; boundary=" + boundary
+    let res: Result[MultipartStreamResult, Text] = multipart_stream_to_vfs(conn, ctype, content_len, root_fd, bytes_empty(), 8388608, 10000)
+    let _cl: Result[Boolean, Text] = tcp_close(conn)
+    let _cr: Result[Boolean, Text] = close(root_fd)
+    if not result_is_ok(res):
+        fail("multipart stream server failed: " + result_unwrap_error(res))
+    let mr: MultipartStreamResult = result_unwrap(res)
+    if list_count(mr.fields) != 1 or list_get(mr.fields, 0).value != "fase3-ok":
+        fail("multipart text field mismatch")
+    if list_count(mr.files) != 1:
+        fail("multipart file count mismatch")
+    let f: MultipartStreamFile = list_get(mr.files, 0)
+    return number_text(f.size_bytes) + ":" + f.sha256_hex
+
+async fn h2_server_task(listener: Number) -> Boolean:
+    let conn: Number = result_unwrap(tcp_accept(listener, 5000))
+    let _hs: Boolean = result_unwrap(h2_server_handshake(conn, 5000))
+    var handled: Number = 0
+    while handled < 2:
+        let f: H2Frame = result_unwrap(h2_read_frame(conn, 5000))
+        if f.frame_type == 4 and (f.flags % 2) == 0:
+            let _a: Boolean = result_unwrap(h2_write_frame(conn, 4, 1, 0, bytes_empty(), 5000))
+        elif f.frame_type == 6 and (f.flags % 2) == 0:
+            let _p: Boolean = result_unwrap(h2_write_frame(conn, 6, 1, 0, f.payload, 5000))
+        elif f.frame_type == 1:
+            let hs: List[H2Header] = result_unwrap(h2_hpack_decode(f.payload))
+            let pth: Text = h2_header_get(hs, ":path", "/")
+            let rh: List[H2Header] = [H2Header("content-type", "text/plain")]
+            let _sr: Boolean = result_unwrap(h2_server_send_response(conn, f.stream_id, 200, rh, bytes_from_text("h2:" + pth), List[H2Header](), 5000))
+            set handled = handled + 1
+    let _cl: Result[Boolean, Text] = tcp_close(conn)
+    return true
+
+async fn grpc_server_task(listener: Number) -> Boolean:
+    let conn: Number = result_unwrap(tcp_accept(listener, 5000))
+    let _hs: Boolean = result_unwrap(h2_server_handshake(conn, 5000))
+    var i: Number = 0
+    while i < 2:
+        let req: GrpcRequest = result_unwrap(grpc_server_read_unary(conn, 5000))
+        if req.path == "/yaza.Echo/Say":
+            let dm: ProtoMessage = result_unwrap(pb_decode(req.payload))
+            let txt: Text = option_unwrap(pb_get_string(dm, 1))
+            let rm: ProtoMessage = pb_new()
+            pb_add_string(rm, 1, "echo:" + txt)
+            let _sr: Boolean = result_unwrap(grpc_server_send_unary(conn, req.stream_id, 0, "", result_unwrap(pb_encode(rm)), 5000))
+        else:
+            let _se: Boolean = result_unwrap(grpc_server_send_unary(conn, req.stream_id, 12, "method not implemented", bytes_empty(), 5000))
+        set i = i + 1
+    let _cl: Result[Boolean, Text] = tcp_close(conn)
+    return true
+
+async fn ws_server_one(conn: Number) -> Boolean:
+    let pth: Text = result_unwrap(ws_server_upgrade(conn, 5000))
+    if pth != "/ws":
+        let _cl: Result[Boolean, Text] = tcp_close(conn)
+        fail("ws bad path: " + pth)
+    var frames_ok: Number = 0
+    while frames_ok < 3:
+        let fr: WsFrame = result_unwrap(ws_recv_frame(conn, 5000))
+        if fr.opcode == 1:
+            let _w: Boolean = result_unwrap(ws_send_text(conn, "srv:" + bytes_to_text(fr.payload), false, 5000))
+            set frames_ok = frames_ok + 1
+        elif fr.opcode == 2:
+            let _w2: Boolean = result_unwrap(ws_send_binary(conn, fr.payload, false, 5000))
+            set frames_ok = frames_ok + 1
+        elif fr.opcode == 9:
+            let _w3: Boolean = result_unwrap(ws_send_pong(conn, fr.payload, false, 5000))
+            set frames_ok = frames_ok + 1
+    let _cc: Result[Boolean, Text] = ws_send_close(conn, false, 5000)
+    let _cl2: Result[Boolean, Text] = tcp_close(conn)
+    return true
+
+async fn ws_client_task(port: Number, idx: Number) -> Boolean:
+    let conn: Number = result_unwrap(ws_client_connect("127.0.0.1", port, "/ws", 5000))
+    let msg: Text = "hi-" + number_text(idx)
+    let _t: Boolean = result_unwrap(ws_send_text(conn, msg, true, 5000))
+    let r1: WsFrame = result_unwrap(ws_recv_frame(conn, 5000))
+    if r1.opcode != 1 or bytes_to_text(r1.payload) != "srv:" + msg:
+        fail("ws text echo mismatch")
+    let bin: Bytes = bytes_from_text("BIN42")
+    let _b: Boolean = result_unwrap(ws_send_binary(conn, bin, true, 5000))
+    let r2: WsFrame = result_unwrap(ws_recv_frame(conn, 5000))
+    if r2.opcode != 2 or not bytes_equal(r2.payload, bin):
+        fail("ws binary echo mismatch")
+    let ping_p: Bytes = bytes_from_text("p1")
+    let _pg: Boolean = result_unwrap(ws_send_ping(conn, ping_p, true, 5000))
+    let r3: WsFrame = result_unwrap(ws_recv_frame(conn, 5000))
+    if r3.opcode != 10 or not bytes_equal(r3.payload, ping_p):
+        fail("ws pong mismatch")
+    let _cl: Result[Boolean, Text] = tcp_close(conn)
+    return true
+
+async fn otlp_mock_server(listener: Number) -> Text:
+    let conn: Number = result_unwrap(tcp_accept(listener, 5000))
+    let raw: Bytes = result_unwrap(tcp_read(conn, 16384, 5000))
+    let _w: Number = result_unwrap(tcp_write(conn, bytes_from_text("HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}"), 5000))
+    let _cl: Result[Boolean, Text] = tcp_close(conn)
+    return bytes_to_text(raw)
+
+start:
+    let ca_cert: Text = arg(1)
+    let srv_cert: Text = arg(2)
+    let srv_key: Text = arg(3)
+    let cli_cert: Text = arg(4)
+    let cli_key: Text = arg(5)
+    let rogue_cert: Text = arg(6)
+    let rogue_key: Text = arg(7)
+    let upload_dir: Text = arg(8)
+
+    # 1. TLS 1.2/1.3 + mTLS + rogue rejection
+    let l_tls: Number = result_unwrap(tcp_listen("127.0.0.1", 34601, 16))
+    let ts: Task[Boolean] = spawn tls_mtls_server_task(l_tls, srv_cert, srv_key, ca_cert)
+    let tc1: Number = result_unwrap(tcp_connect("127.0.0.1", 34601, 5000))
+    let cup1: Result[Boolean, Text] = tcp_tls_upgrade_client_mtls(tc1, "127.0.0.1", ca_cert, cli_cert, cli_key, 5000)
+    if not result_is_ok(cup1):
+        fail("mTLS client valid upgrade failed: " + result_unwrap_error(cup1))
+    if not tcp_tls_is_active(tc1):
+        fail("TLS not active on client socket")
+    let _tw: Number = result_unwrap(tcp_write(tc1, bytes_from_text("HELLO_MTLS"), 5000))
+    let tack: Bytes = result_unwrap(tcp_read(tc1, 1024, 5000))
+    if bytes_to_text(tack) != "ACK_MTLS":
+        fail("mTLS echo mismatch")
+    let _tcl1: Result[Boolean, Text] = tcp_close(tc1)
+
+    let tc2: Number = result_unwrap(tcp_connect("127.0.0.1", 34601, 5000))
+    let cup2: Result[Boolean, Text] = tcp_tls_upgrade_client_mtls(tc2, "127.0.0.1", ca_cert, rogue_cert, rogue_key, 5000)
+    if result_is_ok(cup2):
+        # TLS 1.3 finishes client SSL_connect before server sends post-handshake unknown_ca alert;
+        # verify the server actually rejects the connection (no payload accepted) AND wait for server err assertion.
+        let r2: Result[Bytes, Text] = tcp_read(tc2, 1024, 5000)
+        let _tcl2: Result[Boolean, Text] = tcp_close(tc2)
+        if result_is_ok(r2) and bytes_length(result_unwrap(r2)) > 0:
+            fail("rogue client cert received application data from server")
+    else:
+        let _tcl2b: Result[Boolean, Text] = tcp_close(tc2)
+    let _ts_ok: Boolean = await ts
+    let _ltc: Result[Boolean, Text] = tcp_close(l_tls)
+    say "  [PASS] 1. TLS 1.2/1.3 + mTLS valid echo & rogue cert rejection"
+
+    # 2. Streaming 4 MiB multipart upload directly to VFS
+    let payload_size: Number = 4194304
+    let block64k: Bytes = result_unwrap(bytes_try_new_zeroed(65536))
+    var bi: Number = 0
+    while bi < 65536:
+        let _sb: Boolean = bytes_try_set(block64k, bi, (bi * 31 + 17) % 256)
+        set bi = bi + 1
+    let full_list: List[Bytes] = List[Bytes]()
+    var blk_i: Number = 0
+    while blk_i < 64:
+        list_push(full_list, block64k)
+        set blk_i = blk_i + 1
+    let file_data: Bytes = result_unwrap(bytes_join(full_list))
+    let expected_sha: Text = crypto_bytes_to_hex(crypto_sha256(file_data))
+    let bnd: Text = "----YazaFase3Boundary"
+    let head_bytes: Bytes = bytes_from_text("--" + bnd + "\r\nContent-Disposition: form-data; name=\"tag\"\r\n\r\nfase3-ok\r\n--" + bnd + "\r\nContent-Disposition: form-data; name=\"blob\"; filename=\"fourmb.bin\"\r\nContent-Type: application/octet-stream\r\n\r\n")
+    let tail_bytes: Bytes = bytes_from_text("\r\n--" + bnd + "--\r\n")
+    let clen: Number = bytes_length(head_bytes) + payload_size + bytes_length(tail_bytes)
+    let l_mp: Number = result_unwrap(tcp_listen("127.0.0.1", 34602, 8))
+    let mp_task: Task[Text] = spawn multipart_server_task(l_mp, upload_dir, bnd, clen)
+    let mc: Number = result_unwrap(tcp_connect("127.0.0.1", 34602, 5000))
+    let _mw1: Number = result_unwrap(tcp_write(mc, head_bytes, 5000))
+    set blk_i = 0
+    while blk_i < 64:
+        let _mwb: Number = result_unwrap(tcp_write(mc, block64k, 5000))
+        set blk_i = blk_i + 1
+    let _mw3: Number = result_unwrap(tcp_write(mc, tail_bytes, 5000))
+    let _mcl: Result[Boolean, Text] = tcp_close(mc)
+    let mp_res: Text = await mp_task
+    let _lmc: Result[Boolean, Text] = tcp_close(l_mp)
+    if mp_res != number_text(payload_size) + ":" + expected_sha:
+        fail("streaming multipart mismatch: " + mp_res)
+    say "  [PASS] 2. Streaming 4 MiB multipart VFS upload (size=4194304, sha256 exact)"
+
+    # 3. Protobuf v3 round-trip
+    let sub: ProtoMessage = pb_new()
+    pb_add_string(sub, 1, "nested-yaza")
+    let msg: ProtoMessage = pb_new()
+    pb_add_varint(msg, 1, 123456789)
+    let _s1: Boolean = result_unwrap(pb_add_sint64(msg, 2, -424242))
+    pb_add_double(msg, 3, 3.1415926535)
+    pb_add_string(msg, 4, "hello-proto3")
+    let _s2: Boolean = result_unwrap(pb_add_message(msg, 5, sub))
+    let enc: Bytes = result_unwrap(pb_encode(msg))
+    let dec: ProtoMessage = result_unwrap(pb_decode(enc))
+    if option_unwrap(pb_get_varint(dec, 1)) != 123456789: fail("pb varint mismatch")
+    if option_unwrap(pb_get_sint64(dec, 2)) != -424242: fail("pb sint64 mismatch")
+    let got_d: Float64 = option_unwrap(pb_get_double(dec, 3))
+    if got_d < 3.14159 or got_d > 3.14160: fail("pb double mismatch")
+    if option_unwrap(pb_get_string(dec, 4)) != "hello-proto3": fail("pb string mismatch")
+    let dsub: ProtoMessage = option_unwrap(result_unwrap(pb_get_message(dec, 5)))
+    if option_unwrap(pb_get_string(dsub, 1)) != "nested-yaza": fail("pb nested mismatch")
+    say "  [PASS] 3. Protobuf v3 encode/decode round-trip"
+
+    # 4. HTTP/2 multiplexed 2 streams + PING + WINDOW_UPDATE
+    let l_h2: Number = result_unwrap(tcp_listen("127.0.0.1", 34603, 8))
+    let h2_srv: Task[Boolean] = spawn h2_server_task(l_h2)
+    let hc: Number = result_unwrap(tcp_connect("127.0.0.1", 34603, 5000))
+    let _hhs: Boolean = result_unwrap(h2_client_handshake(hc, 5000))
+    let _wu: Boolean = result_unwrap(h2_send_window_update(hc, 0, 65536, 5000))
+    let _pg: Boolean = result_unwrap(h2_send_ping(hc, bytes_from_text("12345678"), 5000))
+    let h1: List[H2Header] = [H2Header(":method", "GET"), H2Header(":scheme", "http"), H2Header(":path", "/a"), H2Header(":authority", "127.0.0.1:34603")]
+    let h2: List[H2Header] = [H2Header(":method", "GET"), H2Header(":scheme", "http"), H2Header(":path", "/b"), H2Header(":authority", "127.0.0.1:34603")]
+    let _sr1: Boolean = result_unwrap(h2_send_stream_request(hc, 1, h1, bytes_empty(), 5000))
+    let _sr2: Boolean = result_unwrap(h2_send_stream_request(hc, 3, h2, bytes_empty(), 5000))
+    let resp1: H2StreamResponse = result_unwrap(h2_recv_stream_response(hc, 1, 5000))
+    let resp2: H2StreamResponse = result_unwrap(h2_recv_stream_response(hc, 3, 5000))
+    if resp1.status_code != 200 or bytes_to_text(resp1.body) != "h2:/a": fail("h2 stream 1 mismatch")
+    if resp2.status_code != 200 or bytes_to_text(resp2.body) != "h2:/b": fail("h2 stream 3 mismatch")
+    let _hcl: Result[Boolean, Text] = tcp_close(hc)
+    let _hs_ok: Boolean = await h2_srv
+    let _lh2c: Result[Boolean, Text] = tcp_close(l_h2)
+    say "  [PASS] 4. HTTP/2 multiplexed streams + PING + WINDOW_UPDATE"
+
+    # 5. gRPC live unary RPC (OK=0 + UNIMPLEMENTED=12)
+    let l_grpc: Number = result_unwrap(tcp_listen("127.0.0.1", 34604, 8))
+    let g_srv: Task[Boolean] = spawn grpc_server_task(l_grpc)
+    let gc: Number = result_unwrap(tcp_connect("127.0.0.1", 34604, 5000))
+    let _ghs: Boolean = result_unwrap(h2_client_handshake(gc, 5000))
+    let gm: ProtoMessage = pb_new()
+    pb_add_string(gm, 1, "world")
+    let gr1: GrpcResponse = result_unwrap(grpc_call_unary_conn(gc, "127.0.0.1:34604", "/yaza.Echo/Say", 1, result_unwrap(pb_encode(gm)), 5000))
+    if gr1.status_code != 0: fail("grpc ok status mismatch")
+    let gdec: ProtoMessage = result_unwrap(pb_decode(gr1.payload))
+    if option_unwrap(pb_get_string(gdec, 1)) != "echo:world": fail("grpc echo mismatch")
+    let gr2: GrpcResponse = result_unwrap(grpc_call_unary_conn(gc, "127.0.0.1:34604", "/yaza.Echo/Nope", 3, bytes_empty(), 5000))
+    if gr2.status_code != 12: fail("grpc UNIMPLEMENTED status mismatch")
+    let _gcl: Result[Boolean, Text] = tcp_close(gc)
+    let _gs_ok: Boolean = await g_srv
+    let _lgc: Result[Boolean, Text] = tcp_close(l_grpc)
+    say "  [PASS] 5. gRPC live unary RPC over HTTP/2 + Protobuf (status 0 & 12)"
+
+    # 6. WebSocket RFC 6455 with 8 concurrent clients
+    let l_ws: Number = result_unwrap(tcp_listen("127.0.0.1", 34605, 32))
+    let ws_clients: List[Task[Boolean]] = List[Task[Boolean]]()
+    var wi: Number = 0
+    while wi < 8:
+        list_push(ws_clients, spawn ws_client_task(34605, wi))
+        set wi = wi + 1
+    let ws_srvs: List[Task[Boolean]] = List[Task[Boolean]]()
+    set wi = 0
+    while wi < 8:
+        let sconn: Number = result_unwrap(tcp_accept(l_ws, 5000))
+        list_push(ws_srvs, spawn ws_server_one(sconn))
+        set wi = wi + 1
+    set wi = 0
+    while wi < 8:
+        let _wc: Boolean = await list_get(ws_clients, wi)
+        let _ws: Boolean = await list_get(ws_srvs, wi)
+        set wi = wi + 1
+    let _lwsc: Result[Boolean, Text] = tcp_close(l_ws)
+    say "  [PASS] 6. WebSocket RFC 6455 (8 concurrent clients: text, binary, ping/pong)"
+
+    # 7. OpenTelemetry W3C TraceContext + live OTLP/HTTP JSON export
+    let tid: Text = otel_new_trace_id()
+    let sid: Text = otel_new_span_id()
+    let tp: Text = otel_format_traceparent(TraceContext(tid, sid, 1, true))
+    let parsed_tp: TraceContext = otel_parse_traceparent(tp)
+    if not parsed_tp.valid or parsed_tp.trace_id != tid or parsed_tp.span_id != sid or parsed_tp.trace_flags != 1:
+        fail("otel traceparent round-trip failed")
+    if otel_parse_traceparent("00-00000000000000000000000000000000-0000000000000001-01").valid:
+        fail("otel accepted all-zero trace_id")
+    var sp1: OtelSpan = otel_span_start_child(parsed_tp, "GET /orders", 2)
+    set sp1 = otel_span_attr(sp1, "http.method", "GET")
+    set sp1 = otel_span_end(sp1, 1, "OK")
+    let l_ot: Number = result_unwrap(tcp_listen("127.0.0.1", 34606, 8))
+    let ot_srv: Task[Text] = spawn otlp_mock_server(l_ot)
+    let ot_status: Number = result_unwrap(otel_export_otlp_http("127.0.0.1", 34606, "/v1/traces", "yaza-svc", [sp1], 5000))
+    let ot_raw: Text = await ot_srv
+    let _lotc: Result[Boolean, Text] = tcp_close(l_ot)
+    if ot_status != 200 or text_find(ot_raw, "resourceSpans") < 0 or text_find(ot_raw, tid) < 0:
+        fail("otel OTLP export verification failed")
+    say "  [PASS] 7. OpenTelemetry W3C traceparent + OTLP/HTTP JSON export"
+
+    say "FASE3_PROTOCOLS_SMOKE: PASS (7/7)"

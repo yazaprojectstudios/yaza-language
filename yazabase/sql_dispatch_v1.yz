@@ -19,9 +19,12 @@ use "./index_catalog_v1"
 use "./sql_lexer_v1"
 use "./sql_parser_v2"
 use "./sql_explain_v1"
+use "./sql_foreign_key_v1"
+use "./sql_matview_stats_v1"
 use "./sql_update_query_v1"
 use "./sql_view_v1"
 use "./sql_view_write_v1"
+use "./sql_window_v1"
 use "./storage_v1"
 use "./transaction_v1"
 use "./wal_v1"
@@ -91,6 +94,183 @@ fn yaza_db_sql_statement_kind_rollback_to_v1() -> Number:
 
 fn yaza_db_sql_statement_kind_release_v1() -> Number:
     return 18
+
+fn yaza_db_sql_statement_kind_create_matview_v1() -> Number:
+    return 19
+
+fn yaza_db_sql_statement_kind_refresh_matview_v1() -> Number:
+    return 20
+
+fn yaza_db_sql_statement_kind_drop_matview_v1() -> Number:
+    return 21
+
+fn yaza_db_sql_statement_kind_analyze_v1() -> Number:
+    return 22
+
+fn yaza_db_sql_has_cascade_fk_for_delete_v1(storage: YazaDbStorageHandleV1, source: Text, tokens: List[YazaSqlTokenV1], cached_catalog: Option[YazaDbCatalogSnapshotWithRootsV1]) -> Boolean:
+    if storage.header.catalog_root == 0 or list_count(tokens) < 3: return false
+    if not yaza_sql_v2_is_keyword(source, tokens, 0, "DELETE") or not yaza_sql_v2_is_keyword(source, tokens, 1, "FROM"): return false
+    let tname: Text = yaza_db_mv_ident_v1(source, list_get(tokens, 2))
+    var loaded_res: Result[YazaDbCatalogSnapshotWithRootsV1, Text] = err("unloaded")
+    if option_is_some(cached_catalog): set loaded_res = ok(option_unwrap(cached_catalog))
+    else: set loaded_res = yaza_db_catalog_snapshot_load_with_roots_v1(storage.file, storage.header)
+    if not result_is_ok(loaded_res): return false
+    let loaded: YazaDbCatalogSnapshotWithRootsV1 = result_unwrap(loaded_res)
+    var tid: Number = -1
+    var ti: Number = 0
+    while ti < list_count(loaded.sql_snapshot.tables):
+        if list_get(loaded.sql_snapshot.tables, ti).name == tname:
+            set tid = list_get(loaded.sql_snapshot.tables, ti).table_id
+            break
+        set ti = ti + 1
+    if tid < 0: return false
+    let fks_res: Result[List[YazaDbSqlForeignKeyV1], Text] = yaza_db_sql_foreign_key_load_v1(storage.file, storage.header, loaded)
+    if not result_is_ok(fks_res): return false
+    let fks: List[YazaDbSqlForeignKeyV1] = result_unwrap(fks_res)
+    var fi: Number = 0
+    while fi < list_count(fks):
+        let fk: YazaDbSqlForeignKeyV1 = list_get(fks, fi)
+        if fk.referenced_table_id == tid and (fk.delete_action == 1 or fk.delete_action == 2):
+            return true
+        set fi = fi + 1
+    return false
+
+fn yaza_db_sql_preflight_fk_cascade_v1(storage: YazaDbStorageHandleV1, source: Text, parameters: List[YazaSqlValueV1], cached_catalog: Option[YazaDbCatalogSnapshotWithRootsV1], depth: Number) -> Result[Boolean, Text]:
+    if depth > 16: return err("YDBv1 FOREIGN KEY cascade exceeded maximum depth 16")
+    let tokens: List[YazaSqlTokenV1] = yaza_sql_lex_v1(source)?
+    if storage.header.catalog_root == 0 or list_count(tokens) < 3: return ok(true)
+    if not yaza_sql_v2_is_keyword(source, tokens, 0, "DELETE") or not yaza_sql_v2_is_keyword(source, tokens, 1, "FROM"): return ok(true)
+    var loaded_res: Result[YazaDbCatalogSnapshotWithRootsV1, Text] = err("unloaded")
+    if option_is_some(cached_catalog): set loaded_res = ok(option_unwrap(cached_catalog))
+    else: set loaded_res = yaza_db_catalog_snapshot_load_with_roots_v1(storage.file, storage.header)
+    let loaded: YazaDbCatalogSnapshotWithRootsV1 = loaded_res?
+    let tname: Text = yaza_db_mv_ident_v1(source, list_get(tokens, 2))
+    var tid: Number = -1
+    var t_idx: Number = -1
+    var ti: Number = 0
+    while ti < list_count(loaded.sql_snapshot.tables):
+        if list_get(loaded.sql_snapshot.tables, ti).name == tname:
+            set tid = list_get(loaded.sql_snapshot.tables, ti).table_id
+            set t_idx = ti
+            break
+        set ti = ti + 1
+    if tid < 0 or t_idx < 0: return ok(true)
+    let ptable: YazaSqlTableSchemaV1 = list_get(loaded.sql_snapshot.tables, t_idx)
+    let pcols: TextList = text_list()
+    var ci: Number = 0
+    while ci < list_count(ptable.columns):
+        list_push(pcols, list_get(ptable.columns, ci).name)
+        set ci = ci + 1
+    var end_tok_idx: Number = list_count(tokens) - 1
+    while end_tok_idx > 2 and (list_get(tokens, end_tok_idx).kind == 0 or yaza_sql_v2_is_symbol(source, tokens, end_tok_idx, 59)):
+        set end_tok_idx = end_tok_idx - 1
+    var tail_sql: Text = ""
+    if end_tok_idx >= 3:
+        let tstart: Number = list_get(tokens, 3).start_byte
+        let tend: Number = list_get(tokens, end_tok_idx).end_byte
+        set tail_sql = " " + text_slice(source, tstart, tend - tstart)
+    let sel_sql: Text = "SELECT " + text_join(pcols, ", ") + " FROM " + tname + tail_sql
+    let matched: YazaSqlQueryResultV1 = yaza_db_execute_select_v1(storage.file, storage.header, sel_sql, parameters)?
+    if list_count(matched.rows) == 0: return ok(true)
+    let restrict_ok: Boolean = yaza_db_sql_foreign_key_restrict_delete_v1(storage.file, storage.header, loaded, tid, matched.rows)?
+    if not restrict_ok: return err("YDBv1 FOREIGN KEY RESTRICT check failed")
+    let actions: List[YazaDbSqlFkDeleteActionV1] = yaza_db_sql_foreign_key_child_actions_v1(storage.file, storage.header, loaded, tid, matched.rows)?
+    var ai: Number = 0
+    while ai < list_count(actions):
+        let act: YazaDbSqlFkDeleteActionV1 = list_get(actions, ai)
+        if act.delete_action == 1:
+            var vi: Number = 0
+            let vcount: Number = list_count(act.match_values)
+            while vi < vcount:
+                var chunk: Number = 100
+                if vcount - vi < chunk: set chunk = vcount - vi
+                let placeholders: TextList = text_list()
+                let cparams: List[YazaSqlValueV1] = List[YazaSqlValueV1]()
+                var ci2: Number = 0
+                while ci2 < chunk:
+                    list_push(placeholders, "$" + number_text(ci2 + 1))
+                    list_push(cparams, list_get(act.match_values, vi + ci2))
+                    set ci2 = ci2 + 1
+                let csql: Text = "DELETE FROM " + act.child_table_name + " WHERE " + act.child_column_name + " IN (" + text_join(placeholders, ", ") + ")"
+                let sub_ok: Boolean = yaza_db_sql_preflight_fk_cascade_v1(storage, csql, cparams, some(loaded), depth + 1)?
+                if not sub_ok: return ok(false)
+                set vi = vi + chunk
+        set ai = ai + 1
+    return ok(true)
+
+fn yaza_db_execute_delete_with_fk_cascade_v1(storage: YazaDbStorageHandleV1, wal: YazaDbWalLogV1, source: Text, parameters: List[YazaSqlValueV1], defer_dml_checkpoint: Boolean, cached_catalog: Option[YazaDbCatalogSnapshotWithRootsV1], cached_index_rows: Option[List[YazaDbRowV1]], query_profile_ns: List[Number], depth: Number) -> Result[YazaDbWriteCommitV1, Text]:
+    if depth > 16: return err("YDBv1 FOREIGN KEY cascade exceeded maximum depth 16")
+    let tokens: List[YazaSqlTokenV1] = yaza_sql_lex_v1(source)?
+    var cur_storage: YazaDbStorageHandleV1 = storage
+    var cur_wal: YazaDbWalLogV1 = wal
+    if yaza_db_sql_has_cascade_fk_for_delete_v1(cur_storage, source, tokens, cached_catalog):
+        if depth == 0:
+            let pf_ok: Boolean = yaza_db_sql_preflight_fk_cascade_v1(cur_storage, source, parameters, cached_catalog, 0)?
+            if not pf_ok: return err("YDBv1 FOREIGN KEY cascade preflight rejected delete")
+        let loaded: YazaDbCatalogSnapshotWithRootsV1 = yaza_db_catalog_snapshot_load_with_roots_v1(cur_storage.file, cur_storage.header)?
+        let tbl_tok: YazaSqlTokenV1 = list_get(tokens, 2)
+        let tname: Text = yaza_db_mv_ident_v1(source, tbl_tok)
+        var tid: Number = -1
+        var t_idx: Number = -1
+        var ti: Number = 0
+        while ti < list_count(loaded.sql_snapshot.tables):
+            if list_get(loaded.sql_snapshot.tables, ti).name == tname:
+                set tid = list_get(loaded.sql_snapshot.tables, ti).table_id
+                set t_idx = ti
+                break
+            set ti = ti + 1
+        if tid > 0 and t_idx >= 0:
+            let ptable: YazaSqlTableSchemaV1 = list_get(loaded.sql_snapshot.tables, t_idx)
+            let pcols: TextList = text_list()
+            var ci: Number = 0
+            while ci < list_count(ptable.columns):
+                list_push(pcols, list_get(ptable.columns, ci).name)
+                set ci = ci + 1
+            var end_tok_idx: Number = list_count(tokens) - 1
+            while end_tok_idx > 2 and (list_get(tokens, end_tok_idx).kind == 0 or yaza_sql_v2_is_symbol(source, tokens, end_tok_idx, 59)):
+                set end_tok_idx = end_tok_idx - 1
+            var tail_sql: Text = ""
+            if end_tok_idx >= 3:
+                let tstart: Number = list_get(tokens, 3).start_byte
+                let tend: Number = list_get(tokens, end_tok_idx).end_byte
+                set tail_sql = " " + text_slice(source, tstart, tend - tstart)
+            let sel_sql: Text = "SELECT " + text_join(pcols, ", ") + " FROM " + tname + tail_sql
+            let matched: YazaSqlQueryResultV1 = yaza_db_execute_select_v1(cur_storage.file, cur_storage.header, sel_sql, parameters)?
+            let actions: List[YazaDbSqlFkDeleteActionV1] = yaza_db_sql_foreign_key_child_actions_v1(cur_storage.file, cur_storage.header, loaded, tid, matched.rows)?
+            var ai: Number = 0
+            while ai < list_count(actions):
+                let act: YazaDbSqlFkDeleteActionV1 = list_get(actions, ai)
+                var vi: Number = 0
+                let vcount: Number = list_count(act.match_values)
+                while vi < vcount:
+                    var chunk: Number = 100
+                    if vcount - vi < chunk: set chunk = vcount - vi
+                    let placeholders: TextList = text_list()
+                    let cparams: List[YazaSqlValueV1] = List[YazaSqlValueV1]()
+                    var ci2: Number = 0
+                    while ci2 < chunk:
+                        list_push(placeholders, "$" + number_text(ci2 + 1))
+                        list_push(cparams, list_get(act.match_values, vi + ci2))
+                        set ci2 = ci2 + 1
+                    let in_clause: Text = " WHERE " + act.child_column_name + " IN (" + text_join(placeholders, ", ") + ")"
+                    if act.delete_action == 1:
+                        let csql: Text = "DELETE FROM " + act.child_table_name + in_clause
+                        let cc: YazaDbWriteCommitV1 = yaza_db_execute_delete_with_fk_cascade_v1(cur_storage, cur_wal, csql, cparams, true, none, none, List[Number](), depth + 1)?
+                        set cur_storage = cc.storage
+                        set cur_wal = cc.wal
+                    elif act.delete_action == 2:
+                        let usql: Text = "UPDATE " + act.child_table_name + " SET " + act.child_column_name + " = NULL" + in_clause
+                        let uc: YazaDbWriteCommitV1 = yaza_db_execute_update_with_policy_v1(cur_storage, cur_wal, usql, cparams, true, none, none)?
+                        set cur_storage = uc.storage
+                        set cur_wal = uc.wal
+                    set vi = vi + chunk
+                set ai = ai + 1
+    var eff_cat: Option[YazaDbCatalogSnapshotWithRootsV1] = cached_catalog
+    var eff_idx: Option[List[YazaDbRowV1]] = cached_index_rows
+    if depth > 0 or cur_storage.header.next_commit_ts != storage.header.next_commit_ts:
+        set eff_cat = none
+        set eff_idx = none
+    return yaza_db_execute_delete_with_cache_and_policy_profiled_v1(cur_storage, cur_wal, source, parameters, defer_dml_checkpoint, eff_cat, eff_idx, query_profile_ns)
 
 fn yaza_db_tx_normalize_savepoint_name_v1(source: Text, token: YazaSqlTokenV1) -> Result[Text, Text]:
     if token.kind == 1:
@@ -197,27 +377,50 @@ fn yaza_db_execute_dml_in_tx_v1(transaction: YazaDbWriteTransactionV1, source: T
 
 fn yaza_db_sql_explain_select_v1(storage: YazaDbStorageHandleV1, source: Text, parameters: List[YazaSqlValueV1], tokens: List[YazaSqlTokenV1]) -> Result[Text, Text]:
     if list_count(parameters) != 0: return err("YDBv1 EXPLAIN does not consume runtime bind values")
-    let explain_token: YazaSqlTokenV1 = list_get(tokens, 0)
-    var query_start: Number = explain_token.end_byte
+    var is_analyze: Boolean = false
+    var query_start: Number = list_get(tokens, 0).end_byte
+    if list_count(tokens) >= 2 and yaza_sql_v2_is_keyword(source, tokens, 1, "ANALYZE"):
+        set is_analyze = true
+        set query_start = list_get(tokens, 1).end_byte
     while query_start < text_length(source):
         let next_byte: Number = text_byte(source, query_start)
         if next_byte != 32 and next_byte != 9 and next_byte != 10 and next_byte != 13: break
         set query_start = query_start + 1
     let query_source: Text = text_slice(source, query_start, text_length(source) - query_start)
     let query_tokens: List[YazaSqlTokenV1] = yaza_sql_lex_v1(query_source)?
+    var plan_text: Text = ""
     if yaza_sql_v2_is_keyword(query_source, query_tokens, 0, "WITH"):
-        return yaza_db_query_explain_cte_select_v1(storage.file, storage.header, query_source, parameters)
-    let snapshot: YazaDbCatalogSnapshotWithRootsV1 = yaza_db_catalog_snapshot_load_with_roots_v1(storage.file, storage.header)?
-    let parsed_query: YazaSqlSelectAstV3 = yaza_sql_parse_select_tokens_v3(query_source, query_tokens)?
-    let no_virtual_relations: List[YazaDbQueryVirtualRelationV1] = List[YazaDbQueryVirtualRelationV1]()
-    let view_relations: List[YazaDbQueryVirtualRelationV1] = yaza_db_query_view_schemas_for_select_v1(query_source, parsed_query, snapshot.views, no_virtual_relations, snapshot.sql_snapshot.version)?
-    if list_count(view_relations) > 0:
-        let scoped_catalog: YazaSqlCatalogSnapshotV1 = yaza_db_query_sql_catalog_with_virtual_relations_v1(snapshot.sql_snapshot, view_relations)?
-        let logical: Text = yaza_sql_explain_select_v1(query_source, scoped_catalog)?
-        let annotation: Text = yaza_db_query_view_explain_annotation_v1(view_relations, snapshot.views)?
-        let annotated: Text = text_try_concat(annotation, logical)?
-        return text_try_concat(annotated, "Physical: persistent view materialization; inner view access paths are not expanded in this EXPLAIN profile\n")
-    return yaza_sql_explain_select_with_access_v1(storage.file, storage.header, query_source, snapshot.sql_snapshot)
+        set plan_text = yaza_db_query_explain_cte_select_v1(storage.file, storage.header, query_source, parameters)?
+    elif yaza_sql_has_window_over_v1(query_source, query_tokens):
+        set plan_text = yaza_sql_explain_window_select_v1(query_source, query_tokens)?
+    else:
+        let snapshot: YazaDbCatalogSnapshotWithRootsV1 = yaza_db_catalog_snapshot_load_with_roots_v1(storage.file, storage.header)?
+        let parsed_query: YazaSqlSelectAstV3 = yaza_sql_parse_select_tokens_v3(query_source, query_tokens)?
+        let no_virtual_relations: List[YazaDbQueryVirtualRelationV1] = List[YazaDbQueryVirtualRelationV1]()
+        let view_relations: List[YazaDbQueryVirtualRelationV1] = yaza_db_query_view_schemas_for_select_v1(query_source, parsed_query, snapshot.views, no_virtual_relations, snapshot.sql_snapshot.version)?
+        if list_count(view_relations) > 0:
+            let scoped_catalog: YazaSqlCatalogSnapshotV1 = yaza_db_query_sql_catalog_with_virtual_relations_v1(snapshot.sql_snapshot, view_relations)?
+            let logical: Text = yaza_sql_explain_select_v1(query_source, scoped_catalog)?
+            let annotation: Text = yaza_db_query_view_explain_annotation_v1(view_relations, snapshot.views)?
+            let annotated: Text = text_try_concat(annotation, logical)?
+            set plan_text = text_try_concat(annotated, "Physical: persistent view materialization; inner view access paths are not expanded in this EXPLAIN profile\n")?
+        else:
+            set plan_text = yaza_sql_explain_select_with_access_v1(storage.file, storage.header, query_source, snapshot.sql_snapshot)?
+    let stats_note: Text = yaza_db_explain_table_stats_annotation_v1(storage, query_source, query_tokens)
+    if text_length(stats_note) > 0:
+        set plan_text = plan_text + stats_note
+    if is_analyze:
+        let t0: Number = monotonic_ns()
+        var qr_res: Result[YazaSqlQueryResultV1, Text] = err("EXPLAIN ANALYZE did not execute")
+        if yaza_sql_has_window_over_v1(query_source, query_tokens):
+            set qr_res = yaza_db_execute_window_select_v1(storage.file, storage.header, query_source, query_tokens, parameters)
+        else:
+            set qr_res = yaza_db_execute_select_with_tokens_v1(storage.file, storage.header, query_source, parameters, query_tokens)
+        let t1: Number = monotonic_ns()
+        let qr: YazaSqlQueryResultV1 = qr_res?
+        let elapsed_ms: Float64 = float64_from_number(t1 - t0) / 1000000.0
+        set plan_text = plan_text + "Actual Execution: rows=" + number_text(list_count(qr.rows)) + ", columns=" + number_text(list_count(qr.columns)) + ", execution_ms=" + float64_text(elapsed_ms) + "\n"
+    return ok(plan_text)
 
 fn yaza_db_sql_write_allowed_during_index_build_v1(storage: YazaDbStorageHandleV1) -> Result[Boolean, Text]:
     if storage.header.catalog_root == 0: return ok(true)
@@ -245,7 +448,9 @@ fn yaza_db_execute_statement_with_cache_and_policy_profiled_v1(storage: YazaDbSt
 
     if yaza_sql_v2_is_keyword(source, tokens, 0, "SELECT") or yaza_sql_v2_is_keyword(source, tokens, 0, "WITH"):
         var query_result: Result[YazaSqlQueryResultV1, Text] = err("YDBv1 SQL SELECT did not execute")
-        if list_count(query_profile_ns) >= 4:
+        if yaza_sql_has_window_over_v1(source, tokens):
+            set query_result = yaza_db_execute_window_select_v1(storage.file, storage.header, source, tokens, parameters)
+        elif list_count(query_profile_ns) >= 4:
             set query_result = yaza_db_execute_select_with_tokens_profiled_v1(storage.file, storage.header, source, parameters, tokens, query_profile_ns)
         else:
             set query_result = yaza_db_execute_select_with_tokens_v1(storage.file, storage.header, source, parameters, tokens)
@@ -264,7 +469,7 @@ fn yaza_db_execute_statement_with_cache_and_policy_profiled_v1(storage: YazaDbSt
         let delete_allowed: Boolean = yaza_db_sql_write_allowed_during_index_build_with_cache_v1(storage, cached_index_rows)?
         if not delete_allowed:
             return err("YDBv1 writes are fenced while a secondary index build is incomplete")
-        let committed: YazaDbWriteCommitV1 = yaza_db_execute_delete_with_cache_and_policy_profiled_v1(storage, wal, source, parameters, defer_dml_checkpoint, cached_catalog, cached_index_rows, query_profile_ns)?
+        let committed: YazaDbWriteCommitV1 = yaza_db_execute_delete_with_fk_cascade_v1(storage, wal, source, parameters, defer_dml_checkpoint, cached_catalog, cached_index_rows, query_profile_ns, 0)?
         return ok(YazaDbSqlStatementResultV1(yaza_db_sql_statement_kind_delete_v1(), none, some(committed), none, committed.storage, committed.wal))
 
     if yaza_sql_v2_is_keyword(source, tokens, 0, "UPDATE"):
@@ -274,7 +479,21 @@ fn yaza_db_execute_statement_with_cache_and_policy_profiled_v1(storage: YazaDbSt
         let committed: YazaDbWriteCommitV1 = yaza_db_execute_update_with_policy_v1(storage, wal, source, parameters, defer_dml_checkpoint, cached_catalog, cached_index_rows)?
         return ok(YazaDbSqlStatementResultV1(yaza_db_sql_statement_kind_update_v1(), none, some(committed), none, committed.storage, committed.wal))
 
+    if yaza_sql_v2_is_keyword(source, tokens, 0, "REFRESH"):
+        if list_count(parameters) != 0: return err("YDBv1 REFRESH statements do not accept bind parameters")
+        let mvc: YazaDbMvCommitV1 = yaza_db_mv_refresh_v1(storage, wal, source, tokens)?
+        return ok(YazaDbSqlStatementResultV1(yaza_db_sql_statement_kind_refresh_matview_v1(), none, some(YazaDbWriteCommitV1(mvc.storage, mvc.wal, mvc.txn_id, mvc.commit_ts, mvc.affected_rows)), none, mvc.storage, mvc.wal))
+
+    if yaza_sql_v2_is_keyword(source, tokens, 0, "ANALYZE"):
+        if list_count(parameters) != 0: return err("YDBv1 ANALYZE does not accept bind parameters")
+        let anc: YazaDbMvCommitV1 = yaza_db_analyze_v1(storage, wal, source, tokens)?
+        return ok(YazaDbSqlStatementResultV1(yaza_db_sql_statement_kind_analyze_v1(), anc.query_result, some(YazaDbWriteCommitV1(anc.storage, anc.wal, anc.txn_id, anc.commit_ts, anc.affected_rows)), none, anc.storage, anc.wal))
+
     if yaza_sql_v2_is_keyword(source, tokens, 0, "CREATE"):
+        if list_count(tokens) > 2 and yaza_sql_v2_is_keyword(source, tokens, 1, "MATERIALIZED") and yaza_sql_v2_is_keyword(source, tokens, 2, "VIEW"):
+            if list_count(parameters) != 0: return err("YDBv1 CREATE MATERIALIZED VIEW does not accept bind parameters")
+            let mvc: YazaDbMvCommitV1 = yaza_db_mv_create_v1(storage, wal, source, tokens)?
+            return ok(YazaDbSqlStatementResultV1(yaza_db_sql_statement_kind_create_matview_v1(), none, some(YazaDbWriteCommitV1(mvc.storage, mvc.wal, mvc.txn_id, mvc.commit_ts, mvc.affected_rows)), none, mvc.storage, mvc.wal))
         var is_create_index: Boolean = yaza_sql_v2_is_keyword(source, tokens, 1, "INDEX")
         let is_create_view: Boolean = yaza_sql_v2_is_keyword(source, tokens, 1, "VIEW")
         if not is_create_index and list_count(tokens) > 3 and yaza_sql_v2_is_keyword(source, tokens, 1, "UNIQUE"):
@@ -347,6 +566,9 @@ fn yaza_db_execute_statement_with_cache_and_policy_profiled_v1(storage: YazaDbSt
         if not drop_allowed:
             return err("YDBv1 schema changes are fenced while a secondary index build is incomplete")
         if list_count(parameters) != 0: return err("YDBv1 DROP statements do not accept bind parameters")
+        if list_count(tokens) > 2 and yaza_sql_v2_is_keyword(source, tokens, 1, "MATERIALIZED") and yaza_sql_v2_is_keyword(source, tokens, 2, "VIEW"):
+            let mvc: YazaDbMvCommitV1 = yaza_db_mv_drop_v1(storage, wal, source, tokens)?
+            return ok(YazaDbSqlStatementResultV1(yaza_db_sql_statement_kind_drop_matview_v1(), none, some(YazaDbWriteCommitV1(mvc.storage, mvc.wal, mvc.txn_id, mvc.commit_ts, mvc.affected_rows)), none, mvc.storage, mvc.wal))
         if yaza_sql_v2_is_keyword(source, tokens, 1, "VIEW"):
             let parsed_view: YazaSqlDropViewAstV1 = yaza_sql_parse_drop_view_v1(source)?
             let loaded: YazaDbCatalogSnapshotWithRootsV1 = yaza_db_catalog_snapshot_load_with_roots_v1(storage.file, storage.header)?

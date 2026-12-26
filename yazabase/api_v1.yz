@@ -22,6 +22,8 @@ use "./session_v1"
 use "./sql_binder_v1"
 use "./sql_dispatch_v1"
 use "./sql_executor_v1"
+use "./sql_lexer_v1"
+use "./sql_parser_v2"
 use "./transaction_v1"
 
 fn yaza_api_response_conflict_json(code: Text, message: Text) -> HttpResponse:
@@ -641,6 +643,8 @@ fn yaza_api_route_request_state_with_role_v1(session: YazaDbSessionV1, root_path
 
         if text_length(sql) == 0:
             return ok(YazaApiSessionResponseV1(session, http_response_bad_request("SQL statement must not be empty", as_json)))
+        if yaza_api_sql_is_tx_control_v1(sql):
+            return ok(YazaApiSessionResponseV1(session, http_response_bad_request("stateless HTTP /api/v1/sql does not support session transaction control (BEGIN/COMMIT/ROLLBACK/SAVEPOINT); use /api/v1/sql/group-commit or stateful pgwire (yazabase pg-serve)", as_json)))
         if node_role == "replica" and yaza_db_server_sql_is_write_v1(sql):
             return ok(YazaApiSessionResponseV1(session, yaza_api_response_conflict_json("READ_ONLY_REPLICA", "cannot execute write SQL against a read-only replica")))
 
@@ -885,11 +889,53 @@ fn yaza_api_extract_sql_from_request_v1(request: HttpRequest) -> Text:
         return request.body_text
     return text_trim(request.body_text)
 
-fn yaza_api_try_scoped_http_request_v1(req_id_num: Number, session: YazaDbSessionV1, root_path: Text, db_name: Text, auth_secret: Text, state: YazaApiServerStateV1, node_role: Text, cors_origin: Text, warm_sqls: TextList) -> Number:
+fn yaza_api_sql_is_tx_control_v1(sql: Text) -> Boolean:
+    let lex_res: Result[List[YazaSqlTokenV1], Text] = yaza_sql_lex_v1(sql)
+    if not result_is_ok(lex_res):
+        return false
+    let tokens: List[YazaSqlTokenV1] = result_unwrap(lex_res)
+    if list_count(tokens) < 1:
+        return false
+    return yaza_sql_v2_is_keyword(sql, tokens, 0, "BEGIN") or yaza_sql_v2_is_keyword(sql, tokens, 0, "START") or yaza_sql_v2_is_keyword(sql, tokens, 0, "COMMIT") or yaza_sql_v2_is_keyword(sql, tokens, 0, "ROLLBACK") or yaza_sql_v2_is_keyword(sql, tokens, 0, "SAVEPOINT") or yaza_sql_v2_is_keyword(sql, tokens, 0, "RELEASE")
+
+fn yaza_api_sql_is_scoped_readonly_v1(sql: Text) -> Boolean:
+    let lex_res: Result[List[YazaSqlTokenV1], Text] = yaza_sql_lex_v1(sql)
+    if not result_is_ok(lex_res):
+        return false
+    let tokens: List[YazaSqlTokenV1] = result_unwrap(lex_res)
+    if list_count(tokens) < 1:
+        return false
+    if yaza_sql_v2_is_keyword(sql, tokens, 0, "INSERT") or yaza_sql_v2_is_keyword(sql, tokens, 0, "UPDATE") or yaza_sql_v2_is_keyword(sql, tokens, 0, "DELETE") or yaza_sql_v2_is_keyword(sql, tokens, 0, "CREATE") or yaza_sql_v2_is_keyword(sql, tokens, 0, "DROP") or yaza_sql_v2_is_keyword(sql, tokens, 0, "ALTER") or yaza_sql_v2_is_keyword(sql, tokens, 0, "BEGIN") or yaza_sql_v2_is_keyword(sql, tokens, 0, "START") or yaza_sql_v2_is_keyword(sql, tokens, 0, "COMMIT") or yaza_sql_v2_is_keyword(sql, tokens, 0, "ROLLBACK") or yaza_sql_v2_is_keyword(sql, tokens, 0, "SAVEPOINT") or yaza_sql_v2_is_keyword(sql, tokens, 0, "RELEASE"):
+        return false
+    return yaza_sql_v2_is_keyword(sql, tokens, 0, "SELECT") or yaza_sql_v2_is_keyword(sql, tokens, 0, "EXPLAIN") or yaza_sql_v2_is_keyword(sql, tokens, 0, "WITH")
+
+fn yaza_api_sql_is_scoped_syntax_error_v1(sql: Text) -> Boolean:
+    let lex_res: Result[List[YazaSqlTokenV1], Text] = yaza_sql_lex_v1(sql)
+    if not result_is_ok(lex_res):
+        return true
+    let tokens: List[YazaSqlTokenV1] = result_unwrap(lex_res)
+    if list_count(tokens) < 1:
+        return true
+    if yaza_sql_v2_is_keyword(sql, tokens, 0, "INSERT") or yaza_sql_v2_is_keyword(sql, tokens, 0, "UPDATE") or yaza_sql_v2_is_keyword(sql, tokens, 0, "DELETE") or yaza_sql_v2_is_keyword(sql, tokens, 0, "CREATE") or yaza_sql_v2_is_keyword(sql, tokens, 0, "DROP") or yaza_sql_v2_is_keyword(sql, tokens, 0, "ALTER") or yaza_sql_v2_is_keyword(sql, tokens, 0, "BEGIN") or yaza_sql_v2_is_keyword(sql, tokens, 0, "START") or yaza_sql_v2_is_keyword(sql, tokens, 0, "COMMIT") or yaza_sql_v2_is_keyword(sql, tokens, 0, "ROLLBACK") or yaza_sql_v2_is_keyword(sql, tokens, 0, "SAVEPOINT") or yaza_sql_v2_is_keyword(sql, tokens, 0, "RELEASE"):
+        return false
+    if yaza_sql_v2_is_keyword(sql, tokens, 0, "SELECT") or yaza_sql_v2_is_keyword(sql, tokens, 0, "EXPLAIN") or yaza_sql_v2_is_keyword(sql, tokens, 0, "WITH"):
+        return false
+    return true
+
+fn yaza_api_sql_is_autocommit_dml_v1(sql: Text) -> Boolean:
+    let lex_res: Result[List[YazaSqlTokenV1], Text] = yaza_sql_lex_v1(sql)
+    if not result_is_ok(lex_res):
+        return false
+    let tokens: List[YazaSqlTokenV1] = result_unwrap(lex_res)
+    if list_count(tokens) < 1:
+        return false
+    return yaza_sql_v2_is_keyword(sql, tokens, 0, "INSERT") or yaza_sql_v2_is_keyword(sql, tokens, 0, "UPDATE") or yaza_sql_v2_is_keyword(sql, tokens, 0, "DELETE")
+
+fn yaza_api_try_scoped_http_request_v1(req_id_num: Number, session: YazaDbSessionV1, root_path: Text, db_name: Text, auth_secret: Text, state: YazaApiServerStateV1, node_role: Text, cors_origin: Text, warm_sqls: TextList, total_warms: Number) -> Number:
     # Returns 1 when handled completely inside a bounded child arena (0 bytes retained),
     # or 0 when the outer loop must execute it to update session caches or writes.
     var handled: Number = 0
-    arena_scope 16777216:
+    arena_scope 67108864:
         let req_id: Text = "req-" + number_text(monotonic_ms()) + "-" + number_text(state.req_count)
         let raw_res: Result[Bytes, Text] = server_req_raw(req_id_num)
         if not result_is_ok(raw_res):
@@ -915,12 +961,16 @@ fn yaza_api_try_scoped_http_request_v1(req_id_num: Number, session: YazaDbSessio
                     set handled = 1
                 else:
                     var can_scope: Boolean = yaza_api_path_is_stateless_v1(req.method, req.path)
+                    if not can_scope and not option_is_some(session.explicit_tx) and req.path == "/api/v1/sql" and req.method == "POST":
+                        let err_sql: Text = yaza_api_extract_sql_from_request_v1(req)
+                        if yaza_api_sql_is_scoped_syntax_error_v1(err_sql) or yaza_api_sql_is_tx_control_v1(err_sql):
+                            set can_scope = true
                     if not can_scope and yaza_api_session_can_scoped_read_v1(session):
                         if req.method == "GET" and (req.path == "/api/v1/tables" or text_starts_with(req.path, "/api/v1/tables/")):
                             set can_scope = true
                         elif req.path == "/api/v1/sql" and req.method == "POST":
                             let sql: Text = yaza_api_extract_sql_from_request_v1(req)
-                            if text_length(sql) > 0 and yaza_api_text_list_contains_v1(warm_sqls, sql):
+                            if text_length(sql) > 0 and yaza_api_sql_is_scoped_readonly_v1(sql) and (yaza_api_text_list_contains_v1(warm_sqls, sql) or list_count(warm_sqls) >= 64 or total_warms >= 64):
                                 set can_scope = true
                     if can_scope:
                         let routed_res: Result[YazaApiSessionResponseV1, Text] = yaza_api_route_request_state_with_role_v1(session, root_path, db_name, req, auth_secret, state, node_role)
@@ -950,6 +1000,7 @@ fn yaza_api_serve_loop_config_session(session: YazaDbSessionV1, root_path: Text,
     var current_state: YazaApiServerStateV1 = yaza_api_server_state_with_config(config)
     let cors_origin: Text = env_get("YAZABASE_CORS_ORIGIN")
     var warm_sqls: TextList = text_list()
+    var total_warms: Number = 0
     while (max_requests <= 0 or current_state.req_count < max_requests) and not async_shutdown_requested():
         let next_res: Result[Number, Text] = server_next_request(srv, 100)
         if not result_is_ok(next_res):
@@ -960,8 +1011,84 @@ fn yaza_api_serve_loop_config_session(session: YazaDbSessionV1, root_path: Text,
         if req_id_num == 0:
             continue
         set current_state.req_count = current_state.req_count + 1
-        if yaza_api_try_scoped_http_request_v1(req_id_num, current_session, root_path, db_name, auth_secret, current_state, node_role, cors_origin, warm_sqls) == 1:
+        if yaza_api_try_scoped_http_request_v1(req_id_num, current_session, root_path, db_name, auth_secret, current_state, node_role, cors_origin, warm_sqls, total_warms) == 1:
             continue
+        if current_session.is_open and not option_is_some(current_session.explicit_tx) and not current_session.wal.write_buffered:
+            if yaza_db_session_has_dirty_overlay_v1(current_session):
+                let pre_flush_res: Result[YazaDbSessionV1, Text] = yaza_db_session_flush_overlay_v1(current_session)
+                if result_is_ok(pre_flush_res):
+                    set current_session = result_unwrap(pre_flush_res)
+            var dml_handled: Number = 0
+            var dml_open: Boolean = false
+            var dml_file: Number = current_session.storage.file
+            var dml_ckpt_lsn: Number = current_session.storage.header.checkpoint_lsn
+            var dml_next_txn: Number = current_session.storage.header.next_txn_id
+            var dml_next_ts: Number = current_session.storage.header.next_commit_ts
+            var dml_cat_root: Number = current_session.storage.header.catalog_root
+            var dml_page_count: Number = current_session.storage.header.page_count
+            var dml_flags: Number = current_session.storage.header.flags
+            var dml_wal_file: Number = current_session.wal.file
+            var dml_wal_seg_idx: Number = current_session.wal.segment_index
+            var dml_wal_seg_base: Number = current_session.wal.segment_base_lsn
+            var dml_wal_next_lsn: Number = current_session.wal.next_lsn
+            var dml_mutated: Boolean = false
+            arena_scope 67108864:
+                let d_req_id: Text = "req-" + number_text(monotonic_ms()) + "-" + number_text(current_state.req_count)
+                let d_raw_res: Result[Bytes, Text] = server_req_raw(req_id_num)
+                if result_is_ok(d_raw_res):
+                    let d_raw_bytes: Bytes = result_unwrap(d_raw_res)
+                    let d_wants_close: Boolean = http_request_wants_close(d_raw_bytes)
+                    let d_parsed_res: Result[HttpRequest, Text] = http_parse_request(d_raw_bytes)
+                    if result_is_ok(d_parsed_res):
+                        let d_req: HttpRequest = result_unwrap(d_parsed_res)
+                        if d_req.path == "/api/v1/sql" and d_req.method == "POST":
+                            let d_sql: Text = yaza_api_extract_sql_from_request_v1(d_req)
+                            if yaza_api_sql_is_autocommit_dml_v1(d_sql):
+                                var d_eff_req_id: Text = d_req.x_request_id
+                                if d_eff_req_id == "":
+                                    set d_eff_req_id = d_req_id
+                                let d_routed_res: Result[YazaApiSessionResponseV1, Text] = yaza_api_route_request_state_with_role_v1(current_session, root_path, db_name, d_req, auth_secret, current_state, node_role)
+                                if result_is_ok(d_routed_res):
+                                    let d_routed: YazaApiSessionResponseV1 = result_unwrap(d_routed_res)
+                                    let d_sess: YazaDbSessionV1 = d_routed.session
+                                    if d_sess.is_open and d_sess.root == current_session.root and d_sess.storage.lock == current_session.storage.lock and d_sess.storage.identity_lock == current_session.storage.identity_lock and not option_is_some(d_sess.explicit_tx) and not yaza_db_session_has_dirty_overlay_v1(d_sess) and not d_sess.wal.write_buffered:
+                                        set dml_open = true
+                                        set dml_file = d_sess.storage.file
+                                        set dml_ckpt_lsn = d_sess.storage.header.checkpoint_lsn
+                                        set dml_next_txn = d_sess.storage.header.next_txn_id
+                                        set dml_next_ts = d_sess.storage.header.next_commit_ts
+                                        set dml_cat_root = d_sess.storage.header.catalog_root
+                                        set dml_page_count = d_sess.storage.header.page_count
+                                        set dml_flags = d_sess.storage.header.flags
+                                        set dml_wal_file = d_sess.wal.file
+                                        set dml_wal_seg_idx = d_sess.wal.segment_index
+                                        set dml_wal_seg_base = d_sess.wal.segment_base_lsn
+                                        set dml_wal_next_lsn = d_sess.wal.next_lsn
+                                        set dml_mutated = (dml_wal_next_lsn != current_session.wal.next_lsn) or (dml_page_count != current_session.storage.header.page_count) or (dml_cat_root != current_session.storage.header.catalog_root) or (dml_file != current_session.storage.file)
+                                        let d_wire: Bytes = http_format_response_with_cors(d_routed.response, d_eff_req_id, not d_wants_close, cors_origin)
+                                        let _d_wr: Result[Boolean, Text] = server_req_respond(req_id_num, d_wire, d_wants_close)
+                                        set dml_handled = 1
+            if dml_handled == 1 and dml_open:
+                # Reconstruct session strictly from root-arena handles/buffers plus copied scalar fields (zero UAF risk).
+                var d_out_cat: Option[YazaDbCatalogSnapshotWithRootsV1] = current_session.catalog_cache
+                var d_out_idx: Option[List[YazaDbRowV1]] = current_session.index_rows_cache
+                var d_out_plan: Option[YazaDbSelectPlanCacheV1] = current_session.plan_cache
+                if dml_mutated and option_is_some(current_session.buffer_pool):
+                    let _clr_bp: Boolean = yaza_db_buffer_pool_clear_v1(option_unwrap(current_session.buffer_pool))
+                if dml_cat_root != current_session.storage.header.catalog_root:
+                    set d_out_cat = none
+                    set d_out_idx = none
+                    set d_out_plan = yaza_db_session_invalidate_plan_cache_v1(d_out_plan)
+                    set warm_sqls = text_list()
+                let d_new_hdr: YazaDbFileHeaderV1 = YazaDbFileHeaderV1(current_session.storage.header.db_uuid, dml_ckpt_lsn, dml_next_txn, dml_next_ts, dml_cat_root, dml_page_count, dml_flags)
+                let d_new_st: YazaDbStorageHandleV1 = YazaDbStorageHandleV1(current_session.storage.root, dml_file, current_session.storage.lock, current_session.storage.identity_lock, d_new_hdr)
+                let d_new_wal: YazaDbWalLogV1 = YazaDbWalLogV1(current_session.wal.root, current_session.wal.db_uuid, dml_wal_file, dml_wal_seg_idx, dml_wal_seg_base, dml_wal_next_lsn, false, current_session.wal.write_buf)
+                set current_session = YazaDbSessionV1(current_session.root, d_new_st, d_new_wal, d_out_cat, d_out_idx, current_session.buffer_pool, none, true, d_out_plan, current_session.dirty_overlay)
+                if current_session.wal.next_lsn - current_session.storage.header.checkpoint_lsn >= 33554432:
+                    let d_ckpt_res: Result[YazaDbSessionV1, Text] = yaza_db_server_maybe_checkpoint_v1(current_session, 33554432)
+                    if result_is_ok(d_ckpt_res):
+                        set current_session = result_unwrap(d_ckpt_res)
+                continue
         let req_id: Text = "req-" + number_text(monotonic_ms()) + "-" + number_text(current_state.req_count)
         let raw_res: Result[Bytes, Text] = server_req_raw(req_id_num)
         if not result_is_ok(raw_res):
@@ -994,9 +1121,10 @@ fn yaza_api_serve_loop_config_session(session: YazaDbSessionV1, root_path: Text,
             if req.path == "/api/v1/sql" and req.method == "POST":
                 let sql: Text = yaza_api_extract_sql_from_request_v1(req)
                 if not yaza_db_server_sql_is_write_v1(sql) and out_resp.status_code == 200 and text_length(sql) > 0:
-                    if list_count(warm_sqls) < 64 and not yaza_api_text_list_contains_v1(warm_sqls, sql):
+                    if total_warms < 64 and list_count(warm_sqls) < 64 and not yaza_api_text_list_contains_v1(warm_sqls, sql):
                         list_push(warm_sqls, sql)
-                else:
+                        set total_warms = total_warms + 1
+                elif yaza_db_server_sql_is_write_v1(sql):
                     set warm_sqls = text_list()
             elif req.method != "GET":
                 set warm_sqls = text_list()

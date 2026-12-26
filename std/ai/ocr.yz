@@ -1,0 +1,308 @@
+# YAZA Standard Library — Native OCR Pipeline & 5x7 Printed Glyph Recognizer (Zero External Dependencies).
+# Pipeline: Grayscale -> Auto-Invert Dark Background -> Otsu Threshold -> Binarize -> Line/Char Segmentation
+# -> 5x7 IoU + Hamming Template Matching.
+# Also includes ocr_tesseract_args() helper for optional external Tesseract CLI integration.
+
+use "std/image"
+
+shape OcrBox:
+    x: Number
+    y: Number
+    width: Number
+    height: Number
+    text: Text
+    confidence: Float64
+
+shape OcrResult:
+    full_text: Text
+    boxes: List[OcrBox]
+    avg_confidence: Float64
+
+# 5x7 bitmap packed as 35-bit binary string ("1" = ink, "0" = background), row-major
+fn ocr_glyph_bitmap_5x7(ch_code: Number) -> Text:
+    # Digits 0-9
+    if ch_code == 48: return "01110100011001110101110011000101110"
+    if ch_code == 49: return "00100011000010000100001000010001110"
+    if ch_code == 50: return "01110100010000100010001000100011111"
+    if ch_code == 51: return "11110000010000101110000010000111110"
+    if ch_code == 52: return "00010001100101010010111110001000010"
+    if ch_code == 53: return "11111100001111000001000011000101110"
+    if ch_code == 54: return "00110010001000011110100011000101110"
+    if ch_code == 55: return "11111000010001000100010000100001000"
+    if ch_code == 56: return "01110100011000101110100011000101110"
+    if ch_code == 57: return "01110100011000101111000010001001100"
+    # Uppercase A-Z
+    if ch_code == 65: return "01110100011000111111100011000110001"
+    if ch_code == 66: return "11110100011000111110100011000111110"
+    if ch_code == 67: return "01110100011000010000100001000101110"
+    if ch_code == 68: return "11100100101000110001100011001011100"
+    if ch_code == 69: return "11111100001000011110100001000011111"
+    if ch_code == 70: return "11111100001000011110100001000010000"
+    if ch_code == 71: return "01110100011000010111100011000101111"
+    if ch_code == 72: return "10001100011000111111100011000110001"
+    if ch_code == 73: return "01110001000010000100001000010001110"
+    if ch_code == 74: return "00111000100001000010100101001001100"
+    if ch_code == 75: return "10001100101010011000101001001010001"
+    if ch_code == 76: return "10000100001000010000100001000011111"
+    if ch_code == 77: return "10001110111010110101100011000110001"
+    if ch_code == 78: return "10001110011010110011100011000110001"
+    if ch_code == 79: return "01110100011000110001100011000101110"
+    if ch_code == 80: return "11110100011000111110100001000010000"
+    if ch_code == 81: return "01110100011000110001101011001001101"
+    if ch_code == 82: return "11110100011000111110101001001010001"
+    if ch_code == 83: return "01111100001000001110000010000111110"
+    if ch_code == 84: return "11111001000010000100001000010000100"
+    if ch_code == 85: return "10001100011000110001100011000101110"
+    if ch_code == 86: return "10001100011000110001100010101000100"
+    if ch_code == 87: return "10001100011000110101101011101110001"
+    if ch_code == 88: return "10001100010101000100010101000110001"
+    if ch_code == 89: return "10001100010101000100001000010000100"
+    if ch_code == 90: return "11111000010001000100010001000011111"
+    # Punctuation: '-' '.' ':' '/'
+    if ch_code == 45: return "00000000000000011111000000000000000"
+    if ch_code == 46: return "00000000000000000000000000010000100"
+    if ch_code == 58: return "00000001000010000000001000010000000"
+    if ch_code == 47: return "00001000100010000100010000100010000"
+    return ""
+
+fn ocr_alphabet_codes() -> List[Number]:
+    let codes: List[Number] = List[Number]()
+    let _res: Boolean = list_try_reserve(codes, 40)
+    var c: Number = 48
+    while c <= 57:
+        list_push(codes, c)
+        set c = c + 1
+    set c = 65
+    while c <= 90:
+        list_push(codes, c)
+        set c = c + 1
+    list_push(codes, 45)
+    list_push(codes, 46)
+    list_push(codes, 58)
+    list_push(codes, 47)
+    return codes
+
+fn ocr_code_to_text(code: Number) -> Text:
+    let b: Result[Bytes, Text] = bytes_try_new_zeroed(1)
+    if result_is_ok(b):
+        let buf: Bytes = result_unwrap(b)
+        let _ok: Boolean = bytes_try_set(buf, 0, code)
+        return bytes_to_text(buf)
+    return "?"
+
+fn ocr_render_text_bitmap(text: Text, scale: Number) -> Result[ImageBuffer, Text]:
+    var sc: Number = scale
+    if sc < 1: set sc = 1
+    let len: Number = text_length(text)
+    if len == 0:
+        return err("ocr_render_text_bitmap text must not be empty")
+    let pad: Number = sc * 2
+    let cell_w: Number = 5 * sc
+    let cell_h: Number = 7 * sc
+    let gap: Number = 2 * sc
+    let line_gap: Number = 4 * sc
+    var max_cols: Number = 0
+    var cur_cols: Number = 0
+    var lines: Number = 1
+    var i: Number = 0
+    while i < len:
+        if text_byte(text, i) == 10:
+            if cur_cols > max_cols: set max_cols = cur_cols
+            set cur_cols = 0
+            set lines = lines + 1
+        else:
+            set cur_cols = cur_cols + 1
+        set i = i + 1
+    if cur_cols > max_cols: set max_cols = cur_cols
+    if max_cols == 0:
+        return err("ocr_render_text_bitmap text must contain printable characters")
+    let width: Number = pad * 2 + max_cols * cell_w + (max_cols - 1) * gap
+    let height: Number = pad * 2 + lines * cell_h + (lines - 1) * line_gap
+    let img: ImageBuffer = image_new(width, height, 1)?
+    let _fill: Boolean = image_fill_gray(img, 255)
+    var row: Number = 0
+    var col: Number = 0
+    set i = 0
+    while i < len:
+        var ch: Number = text_byte(text, i)
+        if ch == 10:
+            set row = row + 1
+            set col = 0
+            set i = i + 1
+            continue
+        if ch >= 97 and ch <= 122:
+            set ch = ch - 32
+        let bits: Text = ocr_glyph_bitmap_5x7(ch)
+        if text_length(bits) == 35:
+            let ox: Number = pad + col * (cell_w + gap)
+            let oy: Number = pad + row * (cell_h + line_gap)
+            var gy: Number = 0
+            while gy < 7:
+                var gx: Number = 0
+                while gx < 5:
+                    if text_byte(bits, gy * 5 + gx) == 49:
+                        var sy: Number = 0
+                        while sy < sc:
+                            var sx: Number = 0
+                            while sx < sc:
+                                let _p: Boolean = image_set_pixel(img, ox + gx * sc + sx, oy + gy * sc + sy, 0, 0)
+                                set sx = sx + 1
+                            set sy = sy + 1
+                    set gx = gx + 1
+                set gy = gy + 1
+        set col = col + 1
+        set i = i + 1
+    return ok(img)
+
+fn ocr_border_mean_luma(gray: ImageBuffer) -> Number:
+    let w: Number = gray.width
+    let h: Number = gray.height
+    if w <= 0 or h <= 0:
+        return 255
+    var sum: Number = 0
+    var count: Number = 0
+    var x: Number = 0
+    while x < w:
+        set sum = sum + bytes_get(gray.pixels, x)
+        set count = count + 1
+        if h > 1:
+            set sum = sum + bytes_get(gray.pixels, (h - 1) * w + x)
+            set count = count + 1
+        set x = x + 1
+    var y: Number = 1
+    while y < h - 1:
+        set sum = sum + bytes_get(gray.pixels, y * w)
+        set count = count + 1
+        if w > 1:
+            set sum = sum + bytes_get(gray.pixels, y * w + (w - 1))
+            set count = count + 1
+        set y = y + 1
+    if count == 0:
+        return 255
+    return sum / count
+
+fn ocr_sample_glyph_5x7(bin_img: ImageBuffer, box: ImageBBox) -> Text:
+    let out: TextList = text_list()
+    let _res: Boolean = list_try_reserve(out, 35)
+    let w: Number = bin_img.width
+    var gy: Number = 0
+    while gy < 7:
+        let sy: Number = box.y + (gy * box.height) / 7
+        let r_off: Number = sy * w
+        var gx: Number = 0
+        while gx < 5:
+            let sx: Number = box.x + (gx * box.width) / 5
+            if bytes_get(bin_img.pixels, r_off + sx) <= 127:
+                list_push(out, "1")
+            else:
+                list_push(out, "0")
+            set gx = gx + 1
+        set gy = gy + 1
+    return text_join(out, "")
+
+# Combined IoU (60%) + Hamming ratio (40%) so thin glyphs (1, I, -, .) aren't biased by empty background
+fn ocr_match_glyph(sampled: Text, box: ImageBBox) -> OcrBox:
+    if box.width == box.height and box.pixel_count <= (box.width * box.height) and box.height <= 4:
+        return OcrBox(box.x, box.y, box.width, box.height, ".", 1.0)
+    if box.width > box.height * 2:
+        return OcrBox(box.x, box.y, box.width, box.height, "-", 1.0)
+    let codes: List[Number] = ocr_alphabet_codes()
+    var best_code: Number = 63
+    var best_score: Float64 = -1.0
+    var i: Number = 0
+    while i < list_count(codes):
+        let code: Number = list_get(codes, i)
+        if code != 45 and code != 46:
+            let tmpl: Text = ocr_glyph_bitmap_5x7(code)
+            var matches: Number = 0
+            var inter: Number = 0
+            var uni: Number = 0
+            var k: Number = 0
+            while k < 35:
+                let sb: Number = text_byte(sampled, k)
+                let tb: Number = text_byte(tmpl, k)
+                if sb == tb:
+                    set matches = matches + 1
+                if sb == 49 and tb == 49:
+                    set inter = inter + 1
+                if sb == 49 or tb == 49:
+                    set uni = uni + 1
+                set k = k + 1
+            let hamming: Float64 = float64_from_number(matches) / 35.0
+            var iou: Float64 = 0.0
+            if uni > 0:
+                set iou = float64_from_number(inter) / float64_from_number(uni)
+            let sc: Float64 = 0.6 * iou + 0.4 * hamming
+            if sc > best_score:
+                set best_score = sc
+                set best_code = code
+        set i = i + 1
+    if best_score < 0.0: set best_score = 0.0
+    return OcrBox(box.x, box.y, box.width, box.height, ocr_code_to_text(best_code), best_score)
+
+fn ocr_recognize_image(img: ImageBuffer) -> Result[OcrResult, Text]:
+    var gray: ImageBuffer = image_to_grayscale(img)?
+    # Auto-invert dark-background images so light text on dark background recognizes cleanly
+    if ocr_border_mean_luma(gray) < 128:
+        set gray = image_invert(gray)?
+    let thresh: Number = image_otsu_threshold(gray)?
+    let bin: ImageBuffer = image_binarize(gray, thresh)?
+    let raw_boxes: List[ImageBBox] = image_segment_text_boxes(bin, 127)?
+    let count: Number = list_count(raw_boxes)
+    if count == 0:
+        return ok(OcrResult("", List[OcrBox](), 0.0))
+    var max_h: Number = 1
+    var max_w: Number = 1
+    var i: Number = 0
+    while i < count:
+        let b: ImageBBox = list_get(raw_boxes, i)
+        if b.height > max_h: set max_h = b.height
+        if b.width > max_w: set max_w = b.width
+        set i = i + 1
+    let ocr_boxes: List[OcrBox] = List[OcrBox]()
+    let _rb: Boolean = list_try_reserve(ocr_boxes, count)
+    let out_parts: TextList = text_list()
+    var conf_sum: Float64 = 0.0
+    var prev_right: Number = -1
+    var line_top_y: Number = -1
+    var line_bottom_y: Number = -1
+    set i = 0
+    while i < count:
+        let b: ImageBBox = list_get(raw_boxes, i)
+        if prev_right >= 0:
+            if b.y >= line_bottom_y or b.y >= line_top_y + max_h:
+                list_push(out_parts, "\n")
+                set line_top_y = b.y
+                set line_bottom_y = b.y + b.height
+            else:
+                if b.y < line_top_y: set line_top_y = b.y
+                if b.y + b.height > line_bottom_y: set line_bottom_y = b.y + b.height
+                if b.x - prev_right > max_w:
+                    list_push(out_parts, " ")
+        else:
+            set line_top_y = b.y
+            set line_bottom_y = b.y + b.height
+        var ob: OcrBox = OcrBox(b.x, b.y, b.width, b.height, "?", 0.0)
+        if b.height * 3 <= max_h and b.width * 3 <= max_w:
+            set ob = OcrBox(b.x, b.y, b.width, b.height, ".", 0.99)
+        elif b.height * 3 <= max_h and b.width > b.height * 2:
+            set ob = OcrBox(b.x, b.y, b.width, b.height, "-", 0.99)
+        elif b.width * 3 <= max_w and b.height > b.width * 2 and bytes_get(bin.pixels, (b.y + b.height / 2) * bin.width + (b.x + b.width / 2)) > 127:
+            set ob = OcrBox(b.x, b.y, b.width, b.height, ":", 0.99)
+        else:
+            let sampled: Text = ocr_sample_glyph_5x7(bin, b)
+            set ob = ocr_match_glyph(sampled, b)
+        list_push(ocr_boxes, ob)
+        list_push(out_parts, ob.text)
+        set conf_sum = conf_sum + ob.confidence
+        set prev_right = b.x + b.width
+        set i = i + 1
+    return ok(OcrResult(text_join(out_parts, ""), ocr_boxes, conf_sum / float64_from_number(count)))
+
+fn ocr_tesseract_args(image_path: Text, lang: Text) -> TextList:
+    let args: TextList = text_list()
+    list_push(args, image_path)
+    list_push(args, "stdout")
+    list_push(args, "-l")
+    list_push(args, lang)
+    return args

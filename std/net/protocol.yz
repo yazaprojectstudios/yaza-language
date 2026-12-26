@@ -1,0 +1,283 @@
+# Pure-YAZA network wire protocol codecs:
+# WebSocket (RFC 6455), Server-Sent Events (SSE), DNS query/header (RFC 1035),
+# and gRPC 5-byte length-prefixed framing. Zero external deps.
+
+shape WsFrame:
+    fin: Boolean
+    opcode: Number
+    masked: Boolean
+    payload: Bytes
+
+shape SseEvent:
+    event: Text
+    id: Text
+    data: Text
+
+shape DnsQuery:
+    tx_id: Number
+    qname: Text
+    qtype: Number
+    qclass: Number
+
+shape GrpcFrame:
+    compressed: Boolean
+    payload: Bytes
+
+fn netp_xor_byte(a: Number, b: Number) -> Number:
+    var x: Number = a % 256
+    var y: Number = b % 256
+    var res: Number = 0
+    var w: Number = 1
+    var i: Number = 0
+    while i < 8:
+        if (x % 2) != (y % 2):
+            set res = res + w
+        set x = x / 2
+        set y = y / 2
+        set w = w * 2
+        set i = i + 1
+    return res
+
+fn netp_bytes_from_list(items: List[Number]) -> Result[Bytes, Text]:
+    let n: Number = list_count(items)
+    if n == 0:
+        return ok(bytes_empty())
+    let buf_r: Result[Bytes, Text] = bytes_try_new_zeroed(n)
+    if not result_is_ok(buf_r):
+        return err(result_unwrap_error(buf_r))
+    let buf: Bytes = result_unwrap(buf_r)
+    var i: Number = 0
+    while i < n:
+        let _w: Boolean = bytes_try_set(buf, i, list_get(items, i) % 256)
+        set i = i + 1
+    return ok(buf)
+
+# ---- WebSocket (RFC 6455) ----
+
+fn ws_encode_frame(opcode: Number, payload: Bytes, masked: Boolean, mask_key: Bytes) -> Result[Bytes, Text]:
+    if opcode < 0 or opcode > 15:
+        return err("net: invalid WebSocket opcode")
+    if masked and bytes_length(mask_key) != 4:
+        return err("net: WebSocket mask key must be 4 bytes")
+    let plen: Number = bytes_length(payload)
+    let out: List[Number] = List[Number]()
+    list_push(out, 128 + opcode)
+    var mask_bit: Number = 0
+    if masked:
+        set mask_bit = 128
+    if plen <= 125:
+        list_push(out, mask_bit + plen)
+    elif plen <= 65535:
+        list_push(out, mask_bit + 126)
+        list_push(out, plen / 256)
+        list_push(out, plen % 256)
+    else:
+        list_push(out, mask_bit + 127)
+        list_push(out, 0)
+        list_push(out, 0)
+        list_push(out, 0)
+        list_push(out, 0)
+        list_push(out, (plen / 16777216) % 256)
+        list_push(out, (plen / 65536) % 256)
+        list_push(out, (plen / 256) % 256)
+        list_push(out, plen % 256)
+    if masked:
+        var m: Number = 0
+        while m < 4:
+            list_push(out, bytes_get(mask_key, m))
+            set m = m + 1
+    var i: Number = 0
+    while i < plen:
+        var b: Number = bytes_get(payload, i)
+        if masked:
+            set b = netp_xor_byte(b, bytes_get(mask_key, i % 4))
+        list_push(out, b)
+        set i = i + 1
+    return netp_bytes_from_list(out)
+
+fn ws_decode_frame(raw: Bytes) -> Result[WsFrame, Text]:
+    let n: Number = bytes_length(raw)
+    if n < 2:
+        return err("net: WebSocket frame shorter than 2 bytes")
+    let b0: Number = bytes_get(raw, 0)
+    let b1: Number = bytes_get(raw, 1)
+    let fin: Boolean = (b0 / 128) == 1
+    let opcode: Number = b0 % 16
+    let masked: Boolean = (b1 / 128) == 1
+    var plen: Number = b1 % 128
+    var pos: Number = 2
+    if plen == 126:
+        if n < 4: return err("net: truncated WebSocket 16-bit length")
+        set plen = bytes_get(raw, 2) * 256 + bytes_get(raw, 3)
+        set pos = 4
+    elif plen == 127:
+        if n < 10: return err("net: truncated WebSocket 64-bit length")
+        if bytes_get(raw, 2) != 0 or bytes_get(raw, 3) != 0 or bytes_get(raw, 4) != 0 or bytes_get(raw, 5) != 0:
+            return err("net: WebSocket payload length exceeds safe bound")
+        set plen = bytes_get(raw, 6) * 16777216 + bytes_get(raw, 7) * 65536 + bytes_get(raw, 8) * 256 + bytes_get(raw, 9)
+        set pos = 10
+    if plen > 16777216:
+        return err("net: WebSocket payload exceeds 16 MiB cap")
+    var mask_off: Number = pos
+    if masked:
+        if pos + 4 > n: return err("net: truncated WebSocket mask key")
+        set pos = pos + 4
+    if plen > n - pos:
+        return err("net: truncated WebSocket payload")
+    let out_r: Result[Bytes, Text] = bytes_try_new_zeroed(plen)
+    if not result_is_ok(out_r):
+        return err(result_unwrap_error(out_r))
+    let out: Bytes = result_unwrap(out_r)
+    var i: Number = 0
+    while i < plen:
+        var b: Number = bytes_get(raw, pos + i)
+        if masked:
+            set b = netp_xor_byte(b, bytes_get(raw, mask_off + (i % 4)))
+        let _w: Boolean = bytes_try_set(out, i, b)
+        set i = i + 1
+    return ok(WsFrame(fin = fin, opcode = opcode, masked = masked, payload = out))
+
+# ---- Server-Sent Events (SSE) ----
+
+fn sse_format_event(event_name: Text, id: Text, data: Text) -> Text:
+    let parts: TextList = text_list()
+    if text_length(id) > 0:
+        list_push(parts, "id: " + id + "\n")
+    if text_length(event_name) > 0:
+        list_push(parts, "event: " + event_name + "\n")
+    let lines: TextList = text_lines(data)
+    var i: Number = 0
+    while i < list_count(lines):
+        list_push(parts, "data: " + list_get(lines, i) + "\n")
+        set i = i + 1
+    list_push(parts, "\n")
+    return text_join(parts, "")
+
+fn sse_parse_event(raw: Text) -> SseEvent:
+    var ev: Text = "message"
+    var id: Text = ""
+    let data_lines: TextList = text_list()
+    let lines: TextList = text_lines(raw)
+    var i: Number = 0
+    while i < list_count(lines):
+        let ln: Text = list_get(lines, i)
+        if text_starts_with(ln, "event: "):
+            set ev = text_slice(ln, 7, text_length(ln) - 7)
+        elif text_starts_with(ln, "id: "):
+            set id = text_slice(ln, 4, text_length(ln) - 4)
+        elif text_starts_with(ln, "data: "):
+            list_push(data_lines, text_slice(ln, 6, text_length(ln) - 6))
+        set i = i + 1
+    return SseEvent(event = ev, id = id, data = text_join(data_lines, "\n"))
+
+# ---- DNS Wire Format (RFC 1035 query header + question) ----
+
+fn dns_encode_query(tx_id: Number, domain: Text, qtype: Number) -> Result[Bytes, Text]:
+    if tx_id < 0 or tx_id > 65535 or qtype <= 0 or qtype > 65535:
+        return err("net: invalid DNS tx_id or qtype")
+    if text_length(domain) == 0 or text_length(domain) > 253:
+        return err("net: invalid DNS domain length")
+    let out: List[Number] = List[Number]()
+    # 12-byte header: ID, flags (RD=1 -> 0x0100), QDCOUNT=1, AN/NS/AR=0
+    list_push(out, tx_id / 256)
+    list_push(out, tx_id % 256)
+    list_push(out, 1)
+    list_push(out, 0)
+    list_push(out, 0)
+    list_push(out, 1)
+    list_push(out, 0)
+    list_push(out, 0)
+    list_push(out, 0)
+    list_push(out, 0)
+    list_push(out, 0)
+    list_push(out, 0)
+    let labels: TextList = text_split(domain, ".")
+    var i: Number = 0
+    while i < list_count(labels):
+        let lb: Text = list_get(labels, i)
+        let ln: Number = text_length(lb)
+        if ln == 0 or ln > 63:
+            return err("net: invalid DNS label length (1..63)")
+        list_push(out, ln)
+        var j: Number = 0
+        while j < ln:
+            list_push(out, text_byte(lb, j))
+            set j = j + 1
+        set i = i + 1
+    list_push(out, 0)
+    list_push(out, qtype / 256)
+    list_push(out, qtype % 256)
+    list_push(out, 0)
+    list_push(out, 1)
+    return netp_bytes_from_list(out)
+
+fn dns_decode_header_and_question(raw: Bytes) -> Result[DnsQuery, Text]:
+    let n: Number = bytes_length(raw)
+    if n < 17:
+        return err("net: DNS packet too short")
+    let tx_id: Number = bytes_get(raw, 0) * 256 + bytes_get(raw, 1)
+    let qdcount: Number = bytes_get(raw, 4) * 256 + bytes_get(raw, 5)
+    if qdcount < 1:
+        return err("net: DNS packet has no question")
+    let labels: TextList = text_list()
+    var pos: Number = 12
+    var total_len: Number = 0
+    var done: Boolean = false
+    while not done:
+        if pos >= n:
+            return err("net: truncated DNS QNAME")
+        let ln: Number = bytes_get(raw, pos)
+        set pos = pos + 1
+        if ln == 0:
+            set done = true
+        elif ln >= 64:
+            return err("net: invalid DNS label length or unexpected pointer")
+        else:
+            if ln > n - pos:
+                return err("net: DNS label exceeds packet bounds")
+            set total_len = total_len + ln + 1
+            if total_len > 255:
+                return err("net: DNS QNAME exceeds 255 bytes")
+            let lb_r: Result[Text, Text] = bytes_try_to_text(bytes_slice(raw, pos, ln))
+            if not result_is_ok(lb_r):
+                return err(result_unwrap_error(lb_r))
+            list_push(labels, result_unwrap(lb_r))
+            set pos = pos + ln
+    if pos + 4 > n:
+        return err("net: truncated DNS QTYPE/QCLASS")
+    let qtype: Number = bytes_get(raw, pos) * 256 + bytes_get(raw, pos + 1)
+    let qclass: Number = bytes_get(raw, pos + 2) * 256 + bytes_get(raw, pos + 3)
+    return ok(DnsQuery(tx_id = tx_id, qname = text_join(labels, "."), qtype = qtype, qclass = qclass))
+
+# ---- gRPC 5-Byte Length-Prefixed Framing ----
+
+fn grpc_encode_frame(compressed: Boolean, payload: Bytes) -> Result[Bytes, Text]:
+    let n: Number = bytes_length(payload)
+    if n > 67108864:
+        return err("net: gRPC frame exceeds 64 MiB")
+    let out: List[Number] = List[Number]()
+    if compressed:
+        list_push(out, 1)
+    else:
+        list_push(out, 0)
+    list_push(out, (n / 16777216) % 256)
+    list_push(out, (n / 65536) % 256)
+    list_push(out, (n / 256) % 256)
+    list_push(out, n % 256)
+    var i: Number = 0
+    while i < n:
+        list_push(out, bytes_get(payload, i))
+        set i = i + 1
+    return netp_bytes_from_list(out)
+
+fn grpc_decode_frame(raw: Bytes) -> Result[GrpcFrame, Text]:
+    let n: Number = bytes_length(raw)
+    if n < 5:
+        return err("net: gRPC frame shorter than 5 bytes")
+    let flag: Number = bytes_get(raw, 0)
+    if flag != 0 and flag != 1:
+        return err("net: invalid gRPC compression flag")
+    let plen: Number = bytes_get(raw, 1) * 16777216 + bytes_get(raw, 2) * 65536 + bytes_get(raw, 3) * 256 + bytes_get(raw, 4)
+    if plen > n - 5:
+        return err("net: truncated gRPC payload")
+    return ok(GrpcFrame(compressed = (flag == 1), payload = bytes_slice(raw, 5, plen)))

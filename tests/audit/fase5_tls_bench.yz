@@ -1,0 +1,101 @@
+# Fase 5 Live TLS 1.3 Loopback Benchmark:
+# 1) 100 sequential TLS 1.3 full handshakes (ms/handshake, handshakes/s)
+# 2) 1000 x 1 KiB encrypted round-trips (req/s, us/op)
+# 3) 200 x 64 KiB encrypted transfers (MiB/s)
+use "std/async"
+use "std/net"
+use "std/time"
+
+async fn tls_hs_server(listener: Number, srv_cert: Text, srv_key: Text) -> Boolean:
+    var i: Number = 0
+    while i < 100:
+        let conn: Number = result_unwrap(tcp_accept(listener, 5000))
+        let _u: Boolean = result_unwrap(tcp_tls_upgrade_server(conn, srv_cert, srv_key, "", 5000))
+        let _cl: Result[Boolean, Text] = tcp_close(conn)
+        set i = i + 1
+    return true
+
+async fn tls_echo_server(listener: Number, srv_cert: Text, srv_key: Text) -> Boolean:
+    let conn: Number = result_unwrap(tcp_accept(listener, 5000))
+    let _u: Boolean = result_unwrap(tcp_tls_upgrade_server(conn, srv_cert, srv_key, "", 5000))
+    # 1000 x 1 KiB echo
+    var i: Number = 0
+    while i < 1000:
+        var got: Number = 0
+        while got < 1024:
+            let p: Bytes = result_unwrap(tcp_read(conn, 1024 - got, 5000))
+            if bytes_length(p) == 0: fail("tls echo EOF")
+            let _w: Number = result_unwrap(tcp_write(conn, p, 5000))
+            set got = got + bytes_length(p)
+        set i = i + 1
+    # 200 x 64 KiB sink (send 4-byte ack after all received)
+    var total_big: Number = 0
+    let target_big: Number = 200 * 65536
+    while total_big < target_big:
+        let p2: Bytes = result_unwrap(tcp_read(conn, 65536, 5000))
+        if bytes_length(p2) == 0: fail("tls bulk EOF")
+        set total_big = total_big + bytes_length(p2)
+    let _ack: Number = result_unwrap(tcp_write(conn, bytes_from_text("DONE"), 5000))
+    let _cl: Result[Boolean, Text] = tcp_close(conn)
+    return true
+
+start:
+    let ca_cert: Text = arg(1)
+    let srv_cert: Text = arg(2)
+    let srv_key: Text = arg(3)
+
+    # 1. 100 full TLS 1.3 handshakes
+    let l1: Number = result_unwrap(tcp_listen("127.0.0.1", 34910, 32))
+    let s1: Task[Boolean] = spawn tls_hs_server(l1, srv_cert, srv_key)
+    let t_hs0: Number = monotonic_ns()
+    var i: Number = 0
+    while i < 100:
+        let c: Number = result_unwrap(tcp_connect("127.0.0.1", 34910, 5000))
+        let _cu: Boolean = result_unwrap(tcp_tls_upgrade_client(c, "127.0.0.1", ca_cert, 5000))
+        let _cl: Result[Boolean, Text] = tcp_close(c)
+        set i = i + 1
+    let hs_ms: Float64 = float64_from_number(monotonic_ns() - t_hs0) / 1000000.0
+    let _s1ok: Boolean = await s1
+    let _l1c: Result[Boolean, Text] = tcp_close(l1)
+    say "tls13_handshakes: 100 in " + float64_text(hs_ms) + " ms (" + float64_text(hs_ms / 100.0) + " ms/hs, " + float64_text(100000.0 / hs_ms) + " hs/s)"
+
+    # 2. 1000 x 1 KiB encrypted round-trips & 200 x 64 KiB bulk stream
+    let l2: Number = result_unwrap(tcp_listen("127.0.0.1", 34911, 8))
+    let s2: Task[Boolean] = spawn tls_echo_server(l2, srv_cert, srv_key)
+    let c2: Number = result_unwrap(tcp_connect("127.0.0.1", 34911, 5000))
+    let _cu2: Boolean = result_unwrap(tcp_tls_upgrade_client(c2, "127.0.0.1", ca_cert, 5000))
+    let msg1k: Bytes = result_unwrap(bytes_try_new_zeroed(1024))
+    var k: Number = 0
+    while k < 1024:
+        let _sb: Boolean = bytes_try_set(msg1k, k, (k * 13 + 5) % 256)
+        set k = k + 1
+    let t_rt0: Number = monotonic_ns()
+    set i = 0
+    while i < 1000:
+        let _w: Number = result_unwrap(tcp_write(c2, msg1k, 5000))
+        var got: Number = 0
+        while got < 1024:
+            let p: Bytes = result_unwrap(tcp_read(c2, 1024 - got, 5000))
+            set got = got + bytes_length(p)
+        set i = i + 1
+    let rt_ms: Float64 = float64_from_number(monotonic_ns() - t_rt0) / 1000000.0
+
+    let msg64k: Bytes = result_unwrap(bytes_try_new_zeroed(65536))
+    let t_bk0: Number = monotonic_ns()
+    set i = 0
+    while i < 200:
+        var sent: Number = 0
+        while sent < 65536:
+            let w: Number = result_unwrap(tcp_write(c2, bytes_slice(msg64k, sent, 65536 - sent), 5000))
+            set sent = sent + w
+        set i = i + 1
+    let ack: Bytes = result_unwrap(tcp_read(c2, 16, 5000))
+    if bytes_to_text(ack) != "DONE": fail("tls bulk ack mismatch")
+    let bk_ms: Float64 = float64_from_number(monotonic_ns() - t_bk0) / 1000000.0
+    let _c2cl: Result[Boolean, Text] = tcp_close(c2)
+    let _s2ok: Boolean = await s2
+    let _l2c: Result[Boolean, Text] = tcp_close(l2)
+    let bulk_mibs: Float64 = (200.0 * 65536.0 / 1048576.0) / (bk_ms / 1000.0)
+    say "tls13_1k_rt: 1000 in " + float64_text(rt_ms) + " ms (" + float64_text(rt_ms) + " us/op, " + float64_text(1000000.0 / rt_ms) + " rt/s)"
+    say "tls13_64k_stream: 12.5 MiB in " + float64_text(bk_ms) + " ms (" + float64_text(bulk_mibs) + " MiB/s)"
+    say "FASE5_TLS_BENCH: PASS"
