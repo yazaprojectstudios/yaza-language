@@ -1,7 +1,7 @@
 # YAZA
 
 [![License](https://img.shields.io/badge/License-Apache%202.0-blue.svg)](LICENSE)
-[![Release](https://img.shields.io/badge/Release-v1.6.2-green.svg)](https://github.com/yazaprojectstudios/yaza-language/releases/tag/v1.6.2)
+[![Release](https://img.shields.io/badge/Release-v1.6.3-green.svg)](https://github.com/yazaprojectstudios/yaza-language/releases/tag/v1.6.3)
 [![Build Matrix](https://img.shields.io/badge/Platforms-macOS%20%7C%20Linux%20%7C%20Windows%20%7C%20Android%20%26%20iOS%20ARM64-blue.svg)](https://github.com/yazaprojectstudios/yaza-language/actions)
 [![Memory](https://img.shields.io/badge/Memory-Scoped%20Arenas%20(No%20GC)-mint.svg)](#memory-model-arena_scope)
 [![Benchmarks](https://img.shields.io/badge/Loopback%20API%20c%3D32-119%2C671%20req%2Fs%20%7C%20237%20%C2%B5s-yellowgreen.svg)](#benchmarks)
@@ -9,7 +9,7 @@
 
 **YAZA** is an **experimental, self-hosted systems programming language** that compiles directly to native machine code via **LLVM** (`-O2`), uses deterministic **Scoped Arenas (`arena_scope`)** instead of a tracing garbage collector, and includes **YazaBase 1.6.2** (a built-in 16 KiB Clustered B+Tree ACID SQL engine — embedded & standalone server with `pgwire v3` / `SCRAM-SHA-256`, `YDE1` page encryption, FTS BM25, JSONB `YJB1`, vector search, PITR/CDC, and FNV-1a sharding), the **YBIF** binary format, **YAZA Backend Core FFI (`libyaza_core`)**, and the **Mobile Native Engine (RFC 0010)** for Android and iOS.
 
-> **Release status:** **`v1.6.2`** (`VERSION = 1.6.2`) ships 41 new standard-library modules (14 AI/Media, 9 Robotics/HW, 18 All-Industry), `std/ai/accel` (Metal/AMX/C11 + dynamic CUDA loader), 6 inline LLVM bitwise builtins, the Fase 0–5 runtime/storage/protocol/DX hardening suite (`libyazabase_inproc`, reader pool, turnkey HA/archive daemon, OpenSSL TLS 1.2/1.3+mTLS, HTTP/2, gRPC, Protobuf, WebSocket, OTel, in-process SQLite C-FFI, NATS/Kafka/AMQP/MySQL/ClickHouse/Elasticsearch, CRC-32 slicing-by-8, pure-YAZA LZ4, reusable CSR Dijkstra, C-ABI bindings, `--debug`/`--coverage`/`fmt`/`lint`/`pkg`/`lsp`, and fuzz/power-loss/soak gates), and **Freestanding / Bare-Metal Kernel Core** support (`--freestanding`, `--target-triple`, `--emit-obj`, `-mno-red-zone`, `-mgeneral-regs-only`, `-mcmodel=<m>`, `-T`, `@repr(C)`/`@packed`/`@align`/`@section`/`@no_mangle`/`@export`/`@used`/`@naked`, `static [const]`, `volatile_*`, `atomic_*`, `compiler_fence`, `asm_*`, `size_of`/`align_of`/`offset_of`, and `std/core/baremetal.yz`).
+> **Release status:** **`v1.6.3`** (`VERSION = 1.6.3`) fixes the HTTP/HTTPS client `POST`/`PUT`/`PATCH` body aliasing bug in `http_client_request_ex`, `http_client_request_policy`, `http_client_request`, and `http_client_post_json` (`compiler/core_llvm.yz` + `runtime/src/yaza_transport_curl_v1.inc`), building on **`v1.6.2`** (41 new standard-library modules, `std/ai/accel`, 6 inline LLVM bitwise builtins, Fase 0–5 hardening, and **Freestanding / Bare-Metal Kernel Core** support).
 
 ---
 
@@ -56,14 +56,14 @@ irm https://yazastudios.id/install.ps1 | iex
 ```
 
 ### Manual Release Archives
-Pre-built archives for **`v1.6.2`** are available on [Releases](https://github.com/yazaprojectstudios/yaza-language/releases/tag/v1.6.2) and [yazastudios.id/docs/install](https://yazastudios.id/docs/install/):
-- `yaza-1.6.2-darwin-arm64.tar.gz` & `yaza-1.6.2-macos-arm64.pkg` (Apple Silicon)
-- `yaza-1.6.2-darwin-x64.tar.gz` (macOS Intel)
-- `yaza-1.6.2-linux-x64.tar.gz` (Linux x86-64)
-- `yaza-1.6.2-linux-arm64.tar.gz` (Linux ARM64)
-- `yaza-1.6.2-windows-x64.zip` (Windows x64 cross-build)
-- `yazabase-1.6.2-*.tar.gz` / `.zip` (Standalone YazaBase)
-- `yaza-language-support-1.6.2.vsix` (VS Code Extension)
+Pre-built archives for **`v1.6.3`** are available on [Releases](https://github.com/yazaprojectstudios/yaza-language/releases/tag/v1.6.3) and [yazastudios.id/docs/install](https://yazastudios.id/docs/install/):
+- `yaza-1.6.3-darwin-arm64.tar.gz` & `yaza-1.6.3-macos-arm64.pkg` (Apple Silicon)
+- `yaza-1.6.3-darwin-x64.tar.gz` (macOS Intel)
+- `yaza-1.6.3-linux-x64.tar.gz` (Linux x86-64)
+- `yaza-1.6.3-linux-arm64.tar.gz` (Linux ARM64)
+- `yaza-1.6.3-windows-x64.zip` (Windows x64 cross-build)
+- `yazabase-1.6.3-*.tar.gz` / `.zip` (Standalone YazaBase)
+- `yaza-language-support-1.6.3.vsix` (VS Code Extension)
 
 The Mobile Native Engine libraries and JDBC driver (`yazabase-jdbc-1.1.1.jar`) are versioned separately.
 

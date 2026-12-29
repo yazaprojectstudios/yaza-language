@@ -26,6 +26,14 @@ All notable changes to the **YAZA Programming Language**, **YazaBase SQL Engine*
 
 ---
 
+## [v1.6.3] — 2026-12-29
+
+### HTTP/HTTPS Client POST Body Aliasing Fix
+- **Fixed empty `POST`/`PUT`/`PATCH` body in `http_client_request_ex`, `http_client_request_policy`, `http_client_request`, and `http_client_post_json` (`compiler/core_llvm.yz`, `runtime/src/yaza_transport_curl_v1.inc`):** Previously, both `body` and `out_wire` shared the single `%yaza.scratch.Bytes` stack slot, so `out_wire->data = NULL; out_wire->length = 0;` wiped the request body before `CURLOPT_POSTFIELDS` was set. Both layers are now fixed: `yaza_net_v1_http_client_request` and `yaza_net_v1_https_request` snapshot `body->data`/`body->length` before clearing `out_wire`, and `core_llvm.yz` emits a separate `%yaza.scratch.Bytes.in` entry-block `alloca` for the request body argument.
+- **Regression test (`tests/audit/http_client_post_body_smoke.yz`):** Verifies full `application/x-www-form-urlencoded` POST body delivery and exact LLVM IR separation (`%yaza.scratch.Bytes.in` vs `%yaza.scratch.Bytes`) for `rt_http_client_request` and `https_request`.
+
+---
+
 ## [v1.6.2] — 2026-12-26
 
 ### AI/Robotics/All-Industry Stdlib Suite, Fase 0–5 Hardening & Freestanding Kernel Core

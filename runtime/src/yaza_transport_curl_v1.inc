@@ -161,11 +161,20 @@ int32_t yaza_net_v1_https_request(const YazaTextV1 *method, const YazaTextV1 *ur
     int64_t timeout_ms, int64_t max_response_bytes, YazaBytesV1 *out_wire, char **out_error) {
     if (out_error == NULL || out_wire == NULL) return 0;
     *out_error = NULL;
+    if (body == NULL) {
+        out_wire->data = NULL;
+        out_wire->length = 0;
+        *out_error = (char *)"HTTPS request limits or body are invalid";
+        return 0;
+    }
+    /* Snapshot input body before clearing out_wire (safe even if body == out_wire). */
+    const unsigned char *body_data = body->data;
+    const uint64_t body_length = body->length;
     out_wire->data = NULL;
     out_wire->length = 0;
     if (timeout_ms < 1 || timeout_ms > 60000 || max_response_bytes < 1 ||
-        max_response_bytes > 16 * 1024 * 1024 || body == NULL ||
-        (body->length > 0 && body->data == NULL) || body->length > 16 * 1024 * 1024) {
+        max_response_bytes > 16 * 1024 * 1024 ||
+        (body_length > 0 && body_data == NULL) || body_length > 16 * 1024 * 1024) {
         *out_error = (char *)"HTTPS request limits or body are invalid";
         return 0;
     }
@@ -186,7 +195,7 @@ int32_t yaza_net_v1_https_request(const YazaTextV1 *method, const YazaTextV1 *ur
         *out_error = (char *)"HTTPS method, URL, or bearer token is invalid";
         return 0;
     }
-    if ((strcmp(method_c, "GET") == 0 || strcmp(method_c, "HEAD") == 0) && body->length > 0) {
+    if ((strcmp(method_c, "GET") == 0 || strcmp(method_c, "HEAD") == 0) && body_length > 0) {
         free(method_c); free(url_c); yaza_transport_free_secret_cstr_v1(bearer_c);
         *out_error = (char *)"GET and HEAD requests cannot carry a body";
         return 0;
@@ -228,10 +237,10 @@ int32_t yaza_net_v1_https_request(const YazaTextV1 *method, const YazaTextV1 *ur
     YAZA_CURL_SET(CURLOPT_WRITEDATA, &output);
     YAZA_CURL_SET(CURLOPT_CUSTOMREQUEST, method_c);
     if (strcmp(method_c, "HEAD") == 0) YAZA_CURL_SET(CURLOPT_NOBODY, 1L);
-    if (body->length > 0 || strcmp(method_c, "POST") == 0 || strcmp(method_c, "PUT") == 0 ||
+    if (body_length > 0 || strcmp(method_c, "POST") == 0 || strcmp(method_c, "PUT") == 0 ||
         strcmp(method_c, "PATCH") == 0) {
-        YAZA_CURL_SET(CURLOPT_POSTFIELDS, body->length > 0 ? (const char *)body->data : "");
-        YAZA_CURL_SET(CURLOPT_POSTFIELDSIZE_LARGE, (curl_off_t)body->length);
+        YAZA_CURL_SET(CURLOPT_POSTFIELDS, body_length > 0 ? (const char *)body_data : "");
+        YAZA_CURL_SET(CURLOPT_POSTFIELDSIZE_LARGE, (curl_off_t)body_length);
         struct curl_slist *next_ct = curl_slist_append(headers, "Content-Type: application/json");
         if (next_ct == NULL) setup = CURLE_OUT_OF_MEMORY;
         else headers = next_ct;
@@ -398,11 +407,20 @@ int32_t yaza_net_v1_http_client_request(const YazaTextV1 *method, const YazaText
     YazaBytesV1 *out_wire, char **out_error) {
     if (out_error == NULL || out_wire == NULL) return 0;
     *out_error = NULL;
+    if (body == NULL) {
+        out_wire->data = NULL;
+        out_wire->length = 0;
+        *out_error = (char *)"HTTP client limits or body are invalid";
+        return 0;
+    }
+    /* Snapshot input body before clearing out_wire (safe even if body == out_wire). */
+    const unsigned char *body_data = body->data;
+    const uint64_t body_length = body->length;
     out_wire->data = NULL;
     out_wire->length = 0;
     if (timeout_ms < 1 || timeout_ms > 120000 || max_response_bytes < 1 ||
-        max_response_bytes > 16 * 1024 * 1024 || body == NULL ||
-        (body->length > 0 && body->data == NULL) || body->length > 16 * 1024 * 1024) {
+        max_response_bytes > 16 * 1024 * 1024 ||
+        (body_length > 0 && body_data == NULL) || body_length > 16 * 1024 * 1024) {
         *out_error = (char *)"HTTP client limits or body are invalid";
         return 0;
     }
@@ -435,7 +453,7 @@ int32_t yaza_net_v1_http_client_request(const YazaTextV1 *method, const YazaText
         *out_error = (char *)"HTTP request headers text too large or invalid";
         return 0;
     }
-    if ((strcmp(method_c, "GET") == 0 || strcmp(method_c, "HEAD") == 0) && body->length > 0) {
+    if ((strcmp(method_c, "GET") == 0 || strcmp(method_c, "HEAD") == 0) && body_length > 0) {
         free(method_c); free(url_c);
         *out_error = (char *)"GET and HEAD requests cannot carry a body";
         return 0;
@@ -510,10 +528,10 @@ int32_t yaza_net_v1_http_client_request(const YazaTextV1 *method, const YazaText
     YAZA_HC_SET(CURLOPT_HEADERDATA, &resp_hdrs);
     YAZA_HC_SET(CURLOPT_CUSTOMREQUEST, method_c);
     if (strcmp(method_c, "HEAD") == 0) YAZA_HC_SET(CURLOPT_NOBODY, 1L);
-    if (body->length > 0 || strcmp(method_c, "POST") == 0 || strcmp(method_c, "PUT") == 0 ||
+    if (body_length > 0 || strcmp(method_c, "POST") == 0 || strcmp(method_c, "PUT") == 0 ||
         strcmp(method_c, "PATCH") == 0) {
-        YAZA_HC_SET(CURLOPT_POSTFIELDS, body->length > 0 ? (const char *)body->data : "");
-        YAZA_HC_SET(CURLOPT_POSTFIELDSIZE_LARGE, (curl_off_t)body->length);
+        YAZA_HC_SET(CURLOPT_POSTFIELDS, body_length > 0 ? (const char *)body_data : "");
+        YAZA_HC_SET(CURLOPT_POSTFIELDSIZE_LARGE, (curl_off_t)body_length);
     }
     if (req_headers != NULL) YAZA_HC_SET(CURLOPT_HTTPHEADER, req_headers);
 
