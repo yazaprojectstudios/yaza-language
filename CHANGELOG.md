@@ -4,6 +4,20 @@ All notable changes to the **YAZA Programming Language**, **YazaBase SQL Engine*
 
 ---
 
+## [v1.6.4] — 2026-12-30
+
+### Ergonomics & Stdlib
+- **`process(cmd, List[Text])`:** `process(...)` now accepts both `TextList` and `List[Text]` directly (including inline list literals like `process("/bin/rm", ["-f", tmp])`), backed by `yaza_rt_v1_process_list` (`runtime/src/yaza_runtime_v1.c`, `compiler/core_yir.yz`, `compiler/core_llvm.yz`).
+- **`+=` Append Operator:** added `+=` tokenization (`compiler/core_lexer.yz`), HIR parsing (`append_assign`), and YIR expansion for `List[T]` / `TextList` (supporting list literals, nested collection-`if`, and list variables) as well as scalar `Number`/`Text`/`Float64` compound addition.
+- **Collection-`if` in List Literals:** added unambiguous `if cond: item` and `if cond: [item1, item2]` support inside `[ ... ]` list literals (`compiler/core_hir.yz`, `compiler/core_yir.yz`, `compiler/core_llvm.yz`), working in `let`/`var`/`set`, `+=`, `process(...)`, and struct fields like `HttpRequest(headers = [...])`.
+- **`std/http_client.yz` Structured Request API:** added `HttpHeader`, `HttpRequest`, `http_client_format_headers`, `http_request_bytes`, and `http_request_bytes_policy` on top of the native `Bytes` HTTP client (so R2 uploads, OAuth, and external API calls no longer need `/usr/bin/curl` or `/tmp`).
+- Added regression test `tests/audit/ergonomics_v164_smoke.yz` (verified in `-O2` and `ASan+UBSan`).
+
+### Tooling
+- Updated `editors/vscode-yaza/package.json` (`1.6.4`) and `editors/vscode-yaza/README.md` (concise description, updated install docs, and `30000` default timeout).
+
+---
+
 ## [Unreleased]
 
 ### Explicit-Width Types, Entity Attributes & Table-Inferred `db_insert`

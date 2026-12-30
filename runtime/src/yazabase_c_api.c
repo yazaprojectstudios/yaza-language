@@ -1,5 +1,5 @@
 /*
- * YazaBase C API Implementation (v1.6.3)
+ * YazaBase C API Implementation (v1.6.4)
  * Supports two build modes:
  *   1) -DYAZABASE_INPROC=1: links directly against the in-process YAZA engine
  *      worker thread (zero subprocess, zero pipe, zero JSON intermediate).
@@ -19,8 +19,8 @@
 #include <dlfcn.h>
 #endif
 
-#define YAZABASE_VERSION_STR "1.6.3"
-#define YAZABASE_VERSION_NUM 10603
+#define YAZABASE_VERSION_STR "1.6.4"
+#define YAZABASE_VERSION_NUM 10604
 
 #define YDB_OP_OPEN          1
 #define YDB_OP_CLOSE         2

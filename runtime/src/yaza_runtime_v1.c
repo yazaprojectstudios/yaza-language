@@ -9496,12 +9496,12 @@ static int yaza_win32_append_quoted_arg(char **buf, size_t *len, size_t *cap, co
 }
 #endif
 
-int64_t yaza_rt_v1_process(const YazaTextV1 *command, void *typed_text_list) {
+static int64_t yaza_rt_v1_process_sig(const YazaTextV1 *command, void *typed_text_list, const char *list_signature) {
     if (command == NULL || command->data == NULL || command->length == 0 || command->length > 4096 ||
         memchr(command->data, '\0', (size_t)command->length) != NULL || typed_text_list == NULL) {
         return 127;
     }
-    const uint64_t argument_count = yaza_list_v1_count_typed(typed_text_list, "TextList", sizeof(YazaTextV1 *));
+    const uint64_t argument_count = yaza_list_v1_count_typed(typed_text_list, list_signature, sizeof(YazaTextV1 *));
     if (argument_count > 4096 || argument_count > SIZE_MAX / sizeof(char *) - 2) return 127;
     char **arguments = (char **)calloc((size_t)argument_count + 2, sizeof(char *));
     if (arguments == NULL) return 127;
@@ -9509,7 +9509,7 @@ int64_t yaza_rt_v1_process(const YazaTextV1 *command, void *typed_text_list) {
     uint64_t total_bytes = command->length;
     for (uint64_t index = 0; index < argument_count; ++index) {
         YazaTextV1 *argument = NULL;
-        if (!yaza_list_v1_try_get_typed(typed_text_list, (int64_t)index, "TextList", sizeof(argument), &argument) ||
+        if (!yaza_list_v1_try_get_typed(typed_text_list, (int64_t)index, list_signature, sizeof(argument), &argument) ||
             argument == NULL || (argument->length > 0 && argument->data == NULL) || argument->length > 65536 ||
             (argument->length > 0 && memchr(argument->data, '\0', (size_t)argument->length) != NULL) ||
             argument->length > 1024ULL * 1024ULL - total_bytes) {
@@ -9598,6 +9598,14 @@ int64_t yaza_rt_v1_process(const YazaTextV1 *command, void *typed_text_list) {
     if (WIFSIGNALED(wait_status)) return 128 + WTERMSIG(wait_status);
     return 127;
 #endif
+}
+
+int64_t yaza_rt_v1_process(const YazaTextV1 *command, void *typed_text_list) {
+    return yaza_rt_v1_process_sig(command, typed_text_list, "TextList");
+}
+
+int64_t yaza_rt_v1_process_list(const YazaTextV1 *command, void *typed_text_list) {
+    return yaza_rt_v1_process_sig(command, typed_text_list, "List[Text]");
 }
 
 #if defined(__linux__)

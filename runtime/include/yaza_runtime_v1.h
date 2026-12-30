@@ -296,6 +296,7 @@ void yaza_vfs_v1_test_crash_after_fsync(uint64_t successful_sync_count);
 uint64_t yaza_vfs_v1_test_fsync_count(void);
 #endif
 int64_t yaza_rt_v1_process(const YazaTextV1 *command, void *typed_text_list);
+int64_t yaza_rt_v1_process_list(const YazaTextV1 *command, void *typed_text_list);
 int64_t yaza_rt_v1_monotonic_ms(void);
 /* Monotonic clock in nanoseconds; zero signals a clock/overflow failure. */
 int64_t yaza_rt_v1_monotonic_ns(void);
