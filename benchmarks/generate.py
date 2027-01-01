@@ -50,9 +50,29 @@ def build_markdown(data):
     )
     lines.append("")
 
-    # HTTP Loopback API
+    # HTTP Loopback API (30s/sample v1.6.4)
+    if "http_loopback_api_30s_v164" in data:
+        h30 = data["http_loopback_api_30s_v164"]
+        lines.append(f"## 2. HTTP/1.1 Loopback API — Sustained ≥30s/sample (`v{h30['measured_version']}`, `{h30['measured_date']}`)")
+        lines.append("")
+        lines.append(f"- **Endpoint:** `{h30['endpoint']}`")
+        lines.append(f"- **Note:** {h30['note']}")
+        lines.append("")
+        lines.append("| Runtime | `c=1` req/s (`p50`) | `c=8` req/s (`p50`) | `c=32` req/s (`p50` / `p99`) | Total Reqs (`c=32`) |")
+        lines.append("| :--- | ---: | ---: | ---: | ---: |")
+        for r in h30["runtimes"]:
+            c1, c8, c32 = r["c1"], r["c8"], r["c32"]
+            lines.append(
+                f"| **{r['name']}** | `{fmt_int(c1['rps'])}` (`{c1['p50_us']} µs`) "
+                f"| `{fmt_int(c8['rps'])}` (`{c8['p50_us']} µs`) "
+                f"| `{fmt_int(c32['rps'])}` (`{c32['p50_us']} µs` / `{c32['p99_us']} µs`) "
+                f"| `{fmt_int(c32['requests'])}` / `{c32['elapsed_s']:.2f}s` |"
+            )
+        lines.append("")
+
+    # HTTP Loopback API (historical short sample v1.6.2)
     http = data["http_loopback_api"]
-    lines.append(f"## 2. HTTP/1.1 Loopback API (`{http['endpoint']}`)")
+    lines.append(f"## 2b. HTTP/1.1 Loopback API — Historical Short Sample (`v{data['measured_version']}`, `{http['endpoint']}`)")
     lines.append("")
     lines.append(f"*Samples: `{http['samples_per_round']}` reqs/sample x `{http['rounds']}` rounds (~0.02s/sample at ~100k req/s).*")
     lines.append("")

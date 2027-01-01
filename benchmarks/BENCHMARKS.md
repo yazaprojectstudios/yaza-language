@@ -17,7 +17,20 @@
 
 > Excluding unbuffered `print_50k_lines`, **Rust (`3.399 ms`)** is **`1.48x` faster** than **YAZA (`5.036 ms`)**.
 
-## 2. HTTP/1.1 Loopback API (`GET /api/response (1-item JSON)`)
+## 2. HTTP/1.1 Loopback API — Sustained ≥30s/sample (`v1.6.4`, `2027-01-01`)
+
+- **Endpoint:** `GET /api/response (1-item JSON, keep-alive)`
+- **Note:** Chunked Go loadgen loops (>=30s sustained per runtime/concurrency, 20k warm-up at c=8, 0 failed requests). Note: includes brief per-chunk Go client restart overhead between chunks.
+
+| Runtime | `c=1` req/s (`p50`) | `c=8` req/s (`p50`) | `c=32` req/s (`p50` / `p99`) | Total Reqs (`c=32`) |
+| :--- | ---: | ---: | ---: | ---: |
+| **Rust 1.99.1 (-O)** | `36,405` (`25 µs`) | `94,917` (`76 µs`) | `106,521` (`251 µs` / `883 µs`) | `3,200,000` / `30.04s` |
+| **YAZA v1.6.4 (-O2)** | `29,602` (`30 µs`) | `80,720` (`83 µs`) | `103,183` (`230 µs` / `1107 µs`) | `3,100,000` / `30.04s` |
+| **Go 1.27.3** | `24,263` (`37 µs`) | `70,762` (`95 µs`) | `90,913` (`257 µs` / `1347 µs`) | `2,750,000` / `30.25s` |
+| **Node.js v26.0.0** | `25,963` (`34 µs`) | `76,383` (`92 µs`) | `70,793` (`367 µs` / `1121 µs`) | `2,150,000` / `30.37s` |
+| **Nim 2.2.12 (-d:release)** | `27,305` (`34 µs`) | `68,323` (`100 µs`) | `67,696` (`414 µs` / `943 µs`) | `2,050,000` / `30.28s` |
+
+## 2b. HTTP/1.1 Loopback API — Historical Short Sample (`v1.6.2`, `GET /api/response (1-item JSON)`)
 
 *Samples: `2000` reqs/sample x `3` rounds (~0.02s/sample at ~100k req/s).*
 
