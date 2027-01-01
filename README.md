@@ -1,15 +1,15 @@
 # YAZA
 
 [![License](https://img.shields.io/badge/License-Apache%202.0-blue.svg)](LICENSE)
-[![Release](https://img.shields.io/badge/Release-v1.6.3-green.svg)](https://github.com/yazaprojectstudios/yaza-language/releases/tag/v1.6.3)
+[![Release](https://img.shields.io/badge/Release-v1.6.4-green.svg)](https://github.com/yazaprojectstudios/yaza-language/releases/tag/v1.6.4)
 [![Build Matrix](https://img.shields.io/badge/Platforms-macOS%20%7C%20Linux%20%7C%20Windows%20%7C%20Android%20%26%20iOS%20ARM64-blue.svg)](https://github.com/yazaprojectstudios/yaza-language/actions)
 [![Memory](https://img.shields.io/badge/Memory-Scoped%20Arenas%20(No%20GC)-mint.svg)](#memory-model-arena_scope)
-[![Benchmarks](https://img.shields.io/badge/Loopback%20API%20c%3D32-119%2C671%20req%2Fs%20%7C%20237%20%C2%B5s-yellowgreen.svg)](#benchmarks)
-[![YazaBase](https://img.shields.io/badge/YazaBase%201.6.2-4.07%20%C2%B5s%20PK%20%7C%20SCRAM--SHA--256-teal.svg)](#database-support--binary-format-ybif)
+[![Benchmarks](https://img.shields.io/badge/Benchmarks-26%20Dec%202026%20(v1.6.2)-yellowgreen.svg)](#benchmarks)
+[![YazaBase](https://img.shields.io/badge/YazaBase%201.6.4-4.07%20%C2%B5s%20PK%20%7C%20SCRAM--SHA--256-teal.svg)](#database-support--binary-format-ybif)
 
-**YAZA** is an **experimental, self-hosted systems programming language** that compiles directly to native machine code via **LLVM** (`-O2`), uses deterministic **Scoped Arenas (`arena_scope`)** instead of a tracing garbage collector, and includes **YazaBase 1.6.2** (a built-in 16 KiB Clustered B+Tree ACID SQL engine — embedded & standalone server with `pgwire v3` / `SCRAM-SHA-256`, `YDE1` page encryption, FTS BM25, JSONB `YJB1`, vector search, PITR/CDC, and FNV-1a sharding), the **YBIF** binary format, **YAZA Backend Core FFI (`libyaza_core`)**, and the **Mobile Native Engine (RFC 0010)** for Android and iOS.
+**YAZA** is an **experimental, self-hosted systems programming language** that compiles directly to native machine code via **LLVM** (`-O2`), uses deterministic **Scoped Arenas (`arena_scope`)** instead of a tracing garbage collector, and includes **YazaBase 1.6.4** (a built-in 16 KiB Clustered B+Tree ACID SQL engine — embedded & standalone server with `pgwire v3` / `SCRAM-SHA-256`, `YDE1` page encryption, FTS BM25, JSONB `YJB1`, vector search, PITR/CDC, and FNV-1a sharding), the **YBIF** binary format, **YAZA Backend Core FFI (`libyaza_core`)**, and the **Mobile Native Engine (RFC 0010)** for Android and iOS.
 
-> **Release status:** **`v1.6.3`** (`VERSION = 1.6.3`) fixes the HTTP/HTTPS client `POST`/`PUT`/`PATCH` body aliasing bug in `http_client_request_ex`, `http_client_request_policy`, `http_client_request`, and `http_client_post_json` (`compiler/core_llvm.yz` + `runtime/src/yaza_transport_curl_v1.inc`), building on **`v1.6.2`** (41 new standard-library modules, `std/ai/accel`, 6 inline LLVM bitwise builtins, Fase 0–5 hardening, and **Freestanding / Bare-Metal Kernel Core** support).
+> **Release status:** **`v1.6.4`** (`VERSION = 1.6.4`) adds direct `List[Text]` support in `process()`, the `+=` append operator (`List[T]`/`TextList` and scalars), collection-`if` (`if cond: item` / `if cond: [a, b]`) inside list literals, and structured `HttpClientHeader` / `HttpClientRequest` / `http_request_bytes` in `std/http_client.yz` — building on **`v1.6.3`** (HTTP/HTTPS client POST body aliasing fix) and **`v1.6.2`** (41 new stdlib modules, `std/ai/accel`, 6 inline LLVM bitwise builtins, Fase 0–5 hardening, and **Freestanding / Bare-Metal Kernel Core** support). *(Benchmark numbers below were measured on `26 Dec 2026` on the `v1.6.2` codebase and have not yet been re-measured on `v1.6.4`.)*
 
 ---
 
@@ -56,14 +56,14 @@ irm https://yazastudios.id/install.ps1 | iex
 ```
 
 ### Manual Release Archives
-Pre-built archives for **`v1.6.3`** are available on [Releases](https://github.com/yazaprojectstudios/yaza-language/releases/tag/v1.6.3) and [yazastudios.id/docs/install](https://yazastudios.id/docs/install/):
-- `yaza-1.6.3-darwin-arm64.tar.gz` & `yaza-1.6.3-macos-arm64.pkg` (Apple Silicon)
-- `yaza-1.6.3-darwin-x64.tar.gz` (macOS Intel)
-- `yaza-1.6.3-linux-x64.tar.gz` (Linux x86-64)
-- `yaza-1.6.3-linux-arm64.tar.gz` (Linux ARM64)
-- `yaza-1.6.3-windows-x64.zip` (Windows x64 cross-build)
-- `yazabase-1.6.3-*.tar.gz` / `.zip` (Standalone YazaBase)
-- `yaza-language-support-1.6.3.vsix` (VS Code Extension)
+Pre-built archives for **`v1.6.4`** are available on [Releases](https://github.com/yazaprojectstudios/yaza-language/releases/tag/v1.6.4) and [yazastudios.id/docs/install](https://yazastudios.id/docs/install/):
+- `yaza-1.6.4-darwin-arm64.tar.gz` & `yaza-1.6.4-macos-arm64.pkg` (Apple Silicon)
+- `yaza-1.6.4-darwin-x64.tar.gz` (macOS Intel)
+- `yaza-1.6.4-linux-x64.tar.gz` (Linux x86-64)
+- `yaza-1.6.4-linux-arm64.tar.gz` (Linux ARM64)
+- `yaza-1.6.4-windows-x64.zip` (Windows x64 cross-build)
+- `yazabase-1.6.4-*.tar.gz` / `.zip` (Standalone YazaBase)
+- `yaza-language-support-1.6.4.vsix` (VS Code Extension)
 
 The Mobile Native Engine libraries and JDBC driver (`yazabase-jdbc-1.1.1.jar`) are versioned separately.
 
@@ -306,7 +306,7 @@ max_keepalive_requests = 1000
 | **Process Arena Limit** | `128 MiB` | `512 MiB` | `2 GiB` | Profile ceiling invariant (plus `YAZA_RT_V1_PROCESS_LIMIT_BYTES`) |
 
 The parser enforces the invariant:
-$$\text{floor} \le \text{initial} \le \text{ceiling} \le \text{process\_arena\_limit}$$
+`floor <= initial <= ceiling <= process_arena_limit`
 
 In addition, **RFC-0013** adds **Per-Endpoint QoS Profiles** (`[api.profiles.<name>]`), shorthand routes (`[api.routes]`), and grouped overrides (`[[api.endpoints]]` with shared `matches` pools and `max_in_flight` sub-caps):
 - **Pre-body C Reactor enforcement:** `max_request_body_bytes` (including `0` rejecting `chunked` probes immediately) and 3-level atomic bulkhead pools (`global >= profile >= endpoint_group`) are checked before reading request bodies or queueing workers.
@@ -388,7 +388,7 @@ All numbers below were measured on **26 December 2026** (`darwin arm64`, Apple S
 | **Node.js `v26.0.0` (`node:http` + sqlite)** | `70,147 req/s` (`100 µs`) | `74,069 req/s` (`355 µs`) | `71,080 req/s` (`103 µs`) | `73,163 req/s` (`93 µs`) | `79.53 MiB` | VM |
 | **Python `3.9.6` (`ThreadingHTTPServer`)** | `18,857 req/s` (`385 µs`) | `18,587 req/s` (`1,602 µs`) | `17,205 req/s` (`407 µs`) | `11,413 req/s` (`654 µs`) | `22.03 MiB` | VM |
 
-*On `GET /healthz` (`c=8`): YAZA `103,349 req/s` (`72 µs`), Nim `100,693 req/s`, Rust `98,633 req/s`. Nim, Node.js, and Rust remain faster than YAZA on embedded DB PK lookup over HTTP.*
+*On `GET /healthz` (`c=8`): YAZA `103,349 req/s` (`72 µs`), Nim `100,693 req/s`, Rust `98,633 req/s`. On embedded DB PK lookup over HTTP, Nim, Node.js, Rust, and (narrowly in the separate web table run) Go are faster than YAZA. Note: `2,000`-req samples at ~70–120k req/s finish in ~0.02–0.03 s; small single-digit % differences fall within measurement noise pending ≥ 30 s/sample re-runs.*
 
 ### 4. HTTP/1.1 Loopback API (7 Runtimes, `GET /api/response` 1-Item JSON, `26 Dec 2026`)
 
@@ -402,7 +402,7 @@ All numbers below were measured on **26 December 2026** (`darwin arm64`, Apple S
 | **PHP `8.5.6` built-in** | `9,019` (`105 µs`) | `28,767` (`264 µs`) | `28,224` (`1,078 µs` / `1,644 µs`) |
 | **Python `3.9.6` (`http.server`)** | `12,802` (`77 µs`) | `18,729` (`386 µs`) | `18,371` (`1,636 µs` / `3,431 µs`) |
 
-*At `c=8`: `POST /api/echo` YAZA `98,935` vs Rust `98,934`, `GET /healthz` YAZA `101,260` vs Rust `101,601`, `64-item JSON` YAZA `95,958` vs Rust `98,174`.*
+*At `c=8`: `POST /api/echo` YAZA `98,935` vs Rust `98,934`, `GET /healthz` YAZA `101,260` vs Rust `101,601`, `64-item JSON` YAZA `95,958` vs Rust `98,174`. Methodology caveat: `2,000` reqs/sample at ~100k req/s finishes in ~0.02 s, so small gaps (such as `c=32` vs Rust `119,671` vs `114,266`) fall within measurement noise until re-run for ≥ 30 s/sample.*
 
 ### 5. Starter Templates & Fullstack Arena-SSR (`26 Dec 2026`, `c=8` / `c=32`)
 
@@ -425,10 +425,11 @@ All numbers below were measured on **26 December 2026** (`darwin arm64`, Apple S
 | Core Workload (median ms, lower is faster) | C `-O2` | Go `1.27.3` | YAZA `1.6.2` | Rust `1.99.1` | Nim `2.2.12` |
 | :--- | ---: | ---: | ---: | ---: | ---: |
 | **Mean of 7 workload medians** | `3.684` | `4.621` | `5.134` | `5.746`* | `6.212` |
+| **Mean of 6 medians (excl. Print)** | `3.714` | `4.819` | `5.036` | **`3.399`** | `6.407` |
 | Hello World / Sum 10M / Fib 34 | `1.150` / `1.040` / `8.930` | `1.602` / `3.882` / `14.255` | `2.264` / `2.059` / `14.381` | `1.198` / `1.216` / `9.006` | `1.123` / `4.472` / `24.385` |
 | Print 50k lines / Primes 100k / Format 250k / List 64 | `3.503` / `2.730` / `7.254` / `1.182` | `3.430` / `3.146` / `3.902` / `2.129` | `5.726` / `3.870` / `4.874` / `2.766` | `19.828`* / `2.828` / `4.963` / `1.185` | `5.046` / `3.155` / `3.796` / `1.510` |
 
-*\*Rust's unbuffered `Print 50,000 lines` (`19.828 ms`) skews its arithmetic mean; Rust beats YAZA on Hello, Sum, Fib, Primes, and List.*
+*\*Rust's unbuffered `Print 50,000 lines` (`19.828 ms`) skews its 7-workload arithmetic mean; excluding Print, Rust (`3.399 ms`) is **1.48× faster** than YAZA (`5.036 ms`).*
 
 - **5M Binary Search (65,536 sorted ints, median ms):** Rust `slice::binary_search` `54.851` · YAZA `ListView` `92.195` · C noinline `99.990` · Rust `lower_bound` `115.452` · Nim `155.133` · YAZA `List[Number]` `317.268` · Go `338.686`.
 - **200,000-Scope Soak (`checksum = 6557317544`):** Go `7.11 ms` (`4.62 MB`) · Nim `7.51 ms` (`1.44 MB`) · Rust `10.10 ms` (`1.58 MB`) · C `13.65 ms` (`1.39 MB`) · YAZA `18.88 ms` (`5.95 MB` RSS, `316.2 KB` bin) · Node.js `44.72 ms` (`53.05 MB`) · Python `66.45 ms` (`8.25 MB`).
@@ -453,7 +454,7 @@ All numbers below were measured on **26 December 2026** (`darwin arm64`, Apple S
   - `500` standalone durable `INSERT`: `1.468 s` (`p50 2.931 ms`); `500` batched `INSERT` (`10×50`): `34.39 ms` (`p50 3.009 ms`); `1,000` PK `SELECT`: `43.18 ms` (`p50 64 µs`); Peak RSS `20.59 MiB`. *(Note: `500 single INSERT` performs 500 individual durable `commit`/`fsync` calls — 1 per row — whereas `500 UPDATE` `3.13 ms` and `500 DELETE` `2.36 ms` below execute as single-statement bulk transactions with 1 `fsync`.)*
   - *Fase 0 YazaBase hardening (`26 Dec 2026`):* L1d-resident `T12` exact non-linear YDBv1 checksum improved 16 KiB page checksumming from `577.9 MiB/s` to `920.0 MiB/s` (`1.59×`, 10k-case bit-identical); `yazabase serve` 10,000-request mixed-workload RSS soak (5,000 unique cold `SELECT`s + 2,500 `INSERT` + 1,500 `UPDATE` + 1,000 `DELETE` + 100 syntax errors) completed in `9.33 s` at `41.33 → 45.17 MiB` RSS (`0` crashes, down from OOM at `2,570 MiB`).
   - *Microservice Fase 0 re-check (`MS_WORKERS=64`, parameterized `$1` SQL):* Quote `c=32` **`123,724 req/s`** (`228/716 µs`), Quote `c=8` **`100,040 req/s`** (`73 µs`), Order `c=8` **`94,038 req/s`** (`78 µs`), Healthz `c=8` `101,732 req/s` (`73 µs`), Embedded DB Lookup `c=8` `66,593 req/s` (`108 µs` — Nim/Rust/Node/Go still lead embedded DB lookup due to the single global `db_lock` session mutex).
-  - `10,000`-row populate `118.04 ms`; `COUNT(*)` `48.2 µs`, `SUM(val)` `58.8 µs`, `MIN`/`MAX` `61.8–62.3 µs`, Range `49.7 µs`; `500` batch `INSERT` `10.39 ms`, `UPDATE` `3.13 ms`, `DELETE` `2.36 ms`; `YDE1` `16 KiB` write `0.403 ms/page`, read `0.353 ms/page`; FNV-1a shard `68.2 ns/lookup`.
+  - `10,000`-row populate `118.04 ms`; `COUNT(*)` `48.2 µs`, `SUM(val)` `58.8 µs`, `MIN`/`MAX` `61.8–62.3 µs`, Range `49.7 µs`; `500`-row single-transaction batch `INSERT` (1 `fsync`) `10.39 ms` *(distinct from `10×50` durable batched `INSERT` `34.39 ms` with 10 `fsync`s above)*, `UPDATE` `3.13 ms`, `DELETE` `2.36 ms`; `YDE1` `16 KiB` write `0.403 ms/page`, read `0.353 ms/page`; FNV-1a shard `68.2 ns/lookup`.
   - Group commit (`100` tx / `50` fsyncs) `281.75 ms`; Vector Search (`200` × 16-dim, 20 queries): Flat `4.412 ms` vs HNSW `6.658 ms` (Flat is faster at small `N=200`, top-1 match exact); FTS BM25 `6.68 µs/q`; JSONB `YJB1` encode `6.00 µs`, `->>` `1.68 µs`, `@>` `2.39 µs`, expr index `52.3 µs/lookup`.
 
 ### 8. Data Science (`std/data/*`), YBIF, Mobile C ABI & `libyaza_core` (`26 Dec 2026`)
