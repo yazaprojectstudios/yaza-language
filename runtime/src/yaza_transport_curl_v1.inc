@@ -94,13 +94,21 @@ static size_t yaza_transport_header_write_v1(char *input, size_t size, size_t co
     YazaTransportHeaderBufV1 *hb = (YazaTransportHeaderBufV1 *)opaque;
     if (size != 0 && count > SIZE_MAX / size) return 0;
     const size_t length = size * count;
-    if (hb->length + length > 256U * 1024U) {
+    const size_t max_hdr_bytes = 256U * 1024U;
+    if (hb->length > max_hdr_bytes || length > max_hdr_bytes - hb->length) {
         hb->exceeded = 1;
         return 0;
     }
-    if (hb->length + length > hb->capacity) {
-        size_t new_cap = hb->capacity == 0 ? 4096U : hb->capacity * 2U;
-        while (new_cap < hb->length + length) new_cap *= 2U;
+    const size_t needed = hb->length + length;
+    if (needed > hb->capacity) {
+        size_t new_cap = hb->capacity == 0 ? 4096U : hb->capacity;
+        while (new_cap < needed) {
+            if (new_cap > max_hdr_bytes / 2U) {
+                new_cap = max_hdr_bytes;
+                break;
+            }
+            new_cap *= 2U;
+        }
         unsigned char *nb = (unsigned char *)realloc(hb->data, new_cap);
         if (nb == NULL) {
             hb->exceeded = 1;
@@ -110,7 +118,7 @@ static size_t yaza_transport_header_write_v1(char *input, size_t size, size_t co
         hb->capacity = new_cap;
     }
     memcpy(hb->data + hb->length, input, length);
-    hb->length += length;
+    hb->length = needed;
     return length;
 }
 
@@ -222,6 +230,8 @@ int32_t yaza_net_v1_https_request(const YazaTextV1 *method, const YazaTextV1 *ur
     YAZA_CURL_SET(CURLOPT_URL, url_c);
     YAZA_CURL_SET(CURLOPT_PROTOCOLS_STR, "https");
     YAZA_CURL_SET(CURLOPT_FOLLOWLOCATION, 0L);
+    YAZA_CURL_SET(CURLOPT_PROXY, "");
+    YAZA_CURL_SET(CURLOPT_NOPROXY, "*");
     YAZA_CURL_SET(CURLOPT_OPENSOCKETFUNCTION, yaza_transport_ssrf_opensocket_v1);
     YAZA_CURL_SET(CURLOPT_OPENSOCKETDATA, &ssrf_guard);
     YAZA_CURL_SET(CURLOPT_SSLVERSION, (long)CURL_SSLVERSION_TLSv1_2);
@@ -484,15 +494,44 @@ int32_t yaza_net_v1_http_client_request(const YazaTextV1 *method, const YazaText
         while (pos < total && setup == CURLE_OK) {
             size_t eol = pos;
             while (eol < total && headers_text->data[eol] != '\n' && headers_text->data[eol] != '\r') {
-                if (headers_text->data[eol] == '\0') { setup = CURLE_BAD_FUNCTION_ARGUMENT; break; }
+                unsigned char ch = headers_text->data[eol];
+                if (ch == '\0' || (ch < 0x20U && ch != '\t') || ch == 0x7FU) {
+                    setup = CURLE_BAD_FUNCTION_ARGUMENT;
+                    break;
+                }
                 eol++;
             }
             if (setup != CURLE_OK) break;
+            if (eol < total && headers_text->data[eol] == '\r') {
+                if (eol + 1 >= total || headers_text->data[eol + 1] != '\n') {
+                    setup = CURLE_BAD_FUNCTION_ARGUMENT;
+                    break;
+                }
+            }
             if (eol > pos) {
                 size_t llen = eol - pos;
+                const unsigned char *lp = headers_text->data + pos;
+                const unsigned char *col = (const unsigned char *)memchr(lp, ':', llen);
+                if (col == NULL || col == lp) {
+                    setup = CURLE_BAD_FUNCTION_ARGUMENT;
+                    break;
+                }
+                for (const unsigned char *np = lp; np < col; np++) {
+                    unsigned char c = *np;
+                    int ok_tchar = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+                        (c >= '0' && c <= '9') || c == '!' || c == '#' || c == '$' ||
+                        c == '%' || c == '&' || c == '\'' || c == '*' || c == '+' ||
+                        c == '-' || c == '.' || c == '^' || c == '_' || c == '`' ||
+                        c == '|' || c == '~';
+                    if (!ok_tchar) {
+                        setup = CURLE_BAD_FUNCTION_ARGUMENT;
+                        break;
+                    }
+                }
+                if (setup != CURLE_OK) break;
                 char *line = (char *)malloc(llen + 1);
                 if (line == NULL) { setup = CURLE_OUT_OF_MEMORY; break; }
-                memcpy(line, headers_text->data + pos, llen);
+                memcpy(line, lp, llen);
                 line[llen] = '\0';
                 struct curl_slist *next = curl_slist_append(req_headers, line);
                 yaza_rt_v1_secure_zero(line, llen + 1);
@@ -501,7 +540,11 @@ int32_t yaza_net_v1_http_client_request(const YazaTextV1 *method, const YazaText
                 req_headers = next;
             }
             pos = eol;
-            while (pos < total && (headers_text->data[pos] == '\r' || headers_text->data[pos] == '\n')) pos++;
+            if (pos < total && headers_text->data[pos] == '\r' && pos + 1 < total && headers_text->data[pos + 1] == '\n') {
+                pos += 2;
+            } else if (pos < total && headers_text->data[pos] == '\n') {
+                pos += 1;
+            }
         }
     }
 
@@ -509,6 +552,10 @@ int32_t yaza_net_v1_http_client_request(const YazaTextV1 *method, const YazaText
     YAZA_HC_SET(CURLOPT_URL, url_c);
     YAZA_HC_SET(CURLOPT_PROTOCOLS_STR, allow_http_proto ? "http,https" : "https");
     YAZA_HC_SET(CURLOPT_FOLLOWLOCATION, 0L);
+    if (!allow_private_net) {
+        YAZA_HC_SET(CURLOPT_PROXY, "");
+        YAZA_HC_SET(CURLOPT_NOPROXY, "*");
+    }
     YAZA_HC_SET(CURLOPT_OPENSOCKETFUNCTION, yaza_transport_ssrf_opensocket_v1);
     YAZA_HC_SET(CURLOPT_OPENSOCKETDATA, &ssrf_guard);
     if (is_https) {

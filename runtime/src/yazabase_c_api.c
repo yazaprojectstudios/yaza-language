@@ -335,6 +335,8 @@ static int ydb_inproc_call_locked(yazabase_t *db, int64_t op, int64_t sid, int64
     return YAZABASE_OK;
 }
 
+#include <limits.h>
+
 static int ydb_decode_binary_to_result(const uint8_t *buf, size_t len, int64_t affected,
                                        yazabase_result_t **out_result) {
     yazabase_result_t *res = (yazabase_result_t *)calloc(1, sizeof(yazabase_result_t));
@@ -346,6 +348,10 @@ static int ydb_decode_binary_to_result(const uint8_t *buf, size_t len, int64_t a
     }
     uint32_t col_count = read_u32_le(buf);
     uint32_t row_count = read_u32_le(buf + 4);
+    if (col_count > (uint32_t)INT_MAX || row_count > (uint32_t)INT_MAX) {
+        yazabase_free_result(res);
+        return YAZABASE_CORRUPT;
+    }
     size_t pos = 8;
     res->col_count = (int)col_count;
     res->row_count = (int)row_count;
@@ -353,10 +359,10 @@ static int ydb_decode_binary_to_result(const uint8_t *buf, size_t len, int64_t a
         res->col_names = (char **)calloc(col_count, sizeof(char *));
         if (!res->col_names) { yazabase_free_result(res); return YAZABASE_NOMEM; }
         for (uint32_t c = 0; c < col_count; c++) {
-            if (pos + 4 > len) { yazabase_free_result(res); return YAZABASE_CORRUPT; }
+            if (len - pos < 4) { yazabase_free_result(res); return YAZABASE_CORRUPT; }
             uint32_t nlen = read_u32_le(buf + pos);
             pos += 4;
-            if (pos + nlen > len) { yazabase_free_result(res); return YAZABASE_CORRUPT; }
+            if ((size_t)nlen > len - pos) { yazabase_free_result(res); return YAZABASE_CORRUPT; }
             res->col_names[c] = (char *)malloc((size_t)nlen + 1);
             if (!res->col_names[c]) { yazabase_free_result(res); return YAZABASE_NOMEM; }
             if (nlen > 0) memcpy(res->col_names[c], buf + pos, nlen);
@@ -378,7 +384,7 @@ static int ydb_decode_binary_to_result(const uint8_t *buf, size_t len, int64_t a
                 if (tag == 0) {
                     res->null_flags[r][c] = 1;
                 } else if (tag == 1) {
-                    if (pos + 8 > len) { yazabase_free_result(res); return YAZABASE_CORRUPT; }
+                    if (len - pos < 8) { yazabase_free_result(res); return YAZABASE_CORRUPT; }
                     int64_t v = read_i64_le(buf + pos);
                     pos += 8;
                     char tmp[64];
@@ -387,7 +393,7 @@ static int ydb_decode_binary_to_result(const uint8_t *buf, size_t len, int64_t a
                     if (!res->cells[r][c]) { yazabase_free_result(res); return YAZABASE_NOMEM; }
                     strcpy(res->cells[r][c], tmp);
                 } else if (tag == 2) {
-                    if (pos + 8 > len) { yazabase_free_result(res); return YAZABASE_CORRUPT; }
+                    if (len - pos < 8) { yazabase_free_result(res); return YAZABASE_CORRUPT; }
                     double d = read_f64_le(buf + pos);
                     pos += 8;
                     char tmp[64];
@@ -396,10 +402,10 @@ static int ydb_decode_binary_to_result(const uint8_t *buf, size_t len, int64_t a
                     if (!res->cells[r][c]) { yazabase_free_result(res); return YAZABASE_NOMEM; }
                     strcpy(res->cells[r][c], tmp);
                 } else if (tag == 3) {
-                    if (pos + 4 > len) { yazabase_free_result(res); return YAZABASE_CORRUPT; }
+                    if (len - pos < 4) { yazabase_free_result(res); return YAZABASE_CORRUPT; }
                     uint32_t vlen = read_u32_le(buf + pos);
                     pos += 4;
-                    if (pos + vlen > len) { yazabase_free_result(res); return YAZABASE_CORRUPT; }
+                    if ((size_t)vlen > len - pos) { yazabase_free_result(res); return YAZABASE_CORRUPT; }
                     res->cells[r][c] = (char *)malloc((size_t)vlen + 1);
                     if (!res->cells[r][c]) { yazabase_free_result(res); return YAZABASE_NOMEM; }
                     if (vlen > 0) memcpy(res->cells[r][c], buf + pos, vlen);
@@ -428,21 +434,25 @@ static void stmt_free_col_names(yazabase_stmt_t *stmt) {
 
 static int stmt_ensure_col_scratch(yazabase_stmt_t *stmt, int col_count) {
     if (col_count <= 0) return 1;
-    if ((size_t)col_count > stmt->col_offsets_cap) {
-        size_t *no = (size_t *)realloc(stmt->col_offsets, (size_t)col_count * sizeof(size_t));
+    size_t need = (size_t)col_count;
+    if (need > SIZE_MAX / sizeof(size_t) || need > SIZE_MAX / sizeof(char *)) return 0;
+    if (need > stmt->col_offsets_cap) {
+        size_t *no = (size_t *)realloc(stmt->col_offsets, need * sizeof(size_t));
         if (!no) return 0;
         stmt->col_offsets = no;
-        char **nt = (char **)realloc(stmt->col_text_buf, (size_t)col_count * sizeof(char *));
+        char **nt = (char **)realloc(stmt->col_text_buf, need * sizeof(char *));
         if (!nt) return 0;
-        size_t *nc = (size_t *)realloc(stmt->col_text_cap, (size_t)col_count * sizeof(size_t));
+        stmt->col_text_buf = nt;
+        for (size_t i = stmt->col_offsets_cap; i < need; i++) {
+            stmt->col_text_buf[i] = NULL;
+        }
+        size_t *nc = (size_t *)realloc(stmt->col_text_cap, need * sizeof(size_t));
         if (!nc) return 0;
-        for (size_t i = stmt->col_offsets_cap; i < (size_t)col_count; i++) {
-            nt[i] = NULL;
+        for (size_t i = stmt->col_offsets_cap; i < need; i++) {
             nc[i] = 0;
         }
-        stmt->col_text_buf = nt;
         stmt->col_text_cap = nc;
-        stmt->col_offsets_cap = (size_t)col_count;
+        stmt->col_offsets_cap = need;
     }
     return 1;
 }
@@ -456,6 +466,7 @@ static int stmt_index_result_buf(yazabase_stmt_t *stmt) {
     size_t len = stmt->result_len;
     uint32_t col_count = read_u32_le(buf);
     uint32_t row_count = read_u32_le(buf + 4);
+    if (col_count > (uint32_t)INT_MAX || row_count > (uint32_t)INT_MAX) return YAZABASE_CORRUPT;
     size_t pos = 8;
     if (col_count > 0) {
         stmt->col_names = (char **)calloc(col_count, sizeof(char *));
@@ -463,10 +474,10 @@ static int stmt_index_result_buf(yazabase_stmt_t *stmt) {
         stmt->col_count = (int)col_count;
         if (!stmt_ensure_col_scratch(stmt, (int)col_count)) return YAZABASE_NOMEM;
         for (uint32_t c = 0; c < col_count; c++) {
-            if (pos + 4 > len) return YAZABASE_CORRUPT;
+            if (len - pos < 4) return YAZABASE_CORRUPT;
             uint32_t nlen = read_u32_le(buf + pos);
             pos += 4;
-            if (pos + nlen > len) return YAZABASE_CORRUPT;
+            if ((size_t)nlen > len - pos) return YAZABASE_CORRUPT;
             stmt->col_names[c] = (char *)malloc((size_t)nlen + 1);
             if (!stmt->col_names[c]) return YAZABASE_NOMEM;
             if (nlen > 0) memcpy(stmt->col_names[c], buf + pos, nlen);
@@ -474,6 +485,7 @@ static int stmt_index_result_buf(yazabase_stmt_t *stmt) {
             pos += nlen;
         }
     }
+    if ((size_t)row_count > SIZE_MAX / sizeof(size_t)) return YAZABASE_NOMEM;
     if (row_count > stmt->row_offsets_cap) {
         size_t *ro = (size_t *)realloc(stmt->row_offsets, (size_t)row_count * sizeof(size_t));
         if (!ro) return YAZABASE_NOMEM;
@@ -488,13 +500,13 @@ static int stmt_index_result_buf(yazabase_stmt_t *stmt) {
             if (tag == 0) {
                 /* nothing */
             } else if (tag == 1 || tag == 2) {
-                if (pos + 8 > len) return YAZABASE_CORRUPT;
+                if (len - pos < 8) return YAZABASE_CORRUPT;
                 pos += 8;
             } else if (tag == 3) {
-                if (pos + 4 > len) return YAZABASE_CORRUPT;
+                if (len - pos < 4) return YAZABASE_CORRUPT;
                 uint32_t vlen = read_u32_le(buf + pos);
                 pos += 4;
-                if (pos + vlen > len) return YAZABASE_CORRUPT;
+                if ((size_t)vlen > len - pos) return YAZABASE_CORRUPT;
                 pos += vlen;
             } else {
                 return YAZABASE_CORRUPT;
@@ -562,11 +574,11 @@ static int ydb_dl_ensure(void) {
     pthread_mutex_lock(&g_dl_lock);
     if (!g_dl.attempted) {
         g_dl.attempted = 1;
-#if defined(__APPLE__)
-        void *h = dlopen("libyazabase_inproc.dylib", RTLD_LAZY | RTLD_LOCAL);
-#else
-        void *h = dlopen("libyazabase_inproc.so", RTLD_LAZY | RTLD_LOCAL);
-#endif
+        void *h = NULL;
+        const char *explicit_lib = getenv("YAZABASE_INPROC_LIB");
+        if (explicit_lib != NULL && explicit_lib[0] == '/') {
+            h = dlopen(explicit_lib, RTLD_LAZY | RTLD_LOCAL);
+        }
         if (h) {
             *(void **)&g_dl.open = dlsym(h, "yazabase_open");
             *(void **)&g_dl.close = dlsym(h, "yazabase_close");
@@ -647,19 +659,8 @@ int yazabase_open(const char *dir_path, const char *db_name, yazabase_t **out_db
     if (ydb_dl_ensure()) {
         return g_dl.open(dir_path, db_name, out_db);
     }
-    yazabase_t *db = (yazabase_t *)calloc(1, sizeof(yazabase_t));
-    if (!db) return YAZABASE_NOMEM;
-    const int dir_len = snprintf(db->dir, sizeof(db->dir), "%s", dir_path);
-    const int name_len = snprintf(db->name, sizeof(db->name), "%s", db_name);
-    if (dir_len < 0 || (size_t)dir_len >= sizeof(db->dir) ||
-        name_len < 0 || (size_t)name_len >= sizeof(db->name)) {
-        free(db);
-        return YAZABASE_MISUSE;
-    }
-    snprintf(db->last_error, sizeof(db->last_error), "%s",
-             "in-process engine libyazabase_inproc not loaded; link libyazabase_inproc or place it on library path");
-    *out_db = db;
-    return YAZABASE_OK;
+    *out_db = NULL;
+    return YAZABASE_ERROR;
 #endif
 }
 

@@ -5,6 +5,7 @@
 use "std/crypto/hash"
 use "std/crypto/password"
 use "std/convert"
+use "std/fs"
 use "std/time"
 
 shape YazaBaseConnection:
@@ -99,9 +100,33 @@ fn yazabase_set_credentials(db_dir: Text, username: Text, new_password: Text) ->
     let hash_result: Result[Text, Text] = yazabase_credential_hash(new_password)
     if not result_is_ok(hash_result): return err("YazaBase: could not derive password verifier: " + result_unwrap_error(hash_result))
     let cred_path: Text = db_dir + "/.yaza_credentials"
+    let tmp_path: Text = db_dir + "/.yaza_credentials.tmp"
     let content: Text = "username=" + username + "\nhash=" + result_unwrap(hash_result) + "\n"
-    if file_write(cred_path, content) != 0:
+    let root_res: Result[Number, Text] = root_open(db_dir)
+    if not result_is_ok(root_res):
+        return err("YazaBase: failed to open db_dir safely: " + result_unwrap_error(root_res))
+    let rfd: Number = result_unwrap(root_res)
+    let _rm_old: Result[Boolean, Text] = remove(rfd, ".yaza_credentials.tmp")
+    let f_res: Result[Number, Text] = create_exclusive(rfd, ".yaza_credentials.tmp")
+    if not result_is_ok(f_res):
+        let _cr: Result[Boolean, Text] = close(rfd)
+        return err("YazaBase: failed to create credential temp file: " + result_unwrap_error(f_res))
+    let cfd: Number = result_unwrap(f_res)
+    let cbytes: Bytes = bytes_from_text(content)
+    let wr_res: Result[Number, Text] = write_exact(cfd, 0, cbytes)
+    let _sy: Result[Boolean, Text] = sync(cfd)
+    let _cf: Result[Boolean, Text] = close(cfd)
+    if not result_is_ok(wr_res) or result_unwrap(wr_res) != bytes_length(cbytes):
+        let _rm_fail: Result[Boolean, Text] = remove(rfd, ".yaza_credentials.tmp")
+        let _cr2: Result[Boolean, Text] = close(rfd)
         return err("YazaBase: failed to write credential file at " + cred_path)
+    let ren_res: Result[Boolean, Text] = rename(rfd, ".yaza_credentials.tmp", ".yaza_credentials")
+    if not result_is_ok(ren_res):
+        let _rm_tmp: Result[Boolean, Text] = remove(rfd, ".yaza_credentials.tmp")
+        let _cr3: Result[Boolean, Text] = close(rfd)
+        return err("YazaBase: failed to finalize credential file at " + tmp_path)
+    let _sd: Result[Boolean, Text] = sync_directory(rfd)
+    let _cr3: Result[Boolean, Text] = close(rfd)
     return ok(true)
 
 fn yazabase_cred_cache_key(db_dir: Text, username: Text, password: Text, stored_hash: Text) -> Text:
@@ -123,9 +148,9 @@ fn yazabase_verify_credentials(db_dir: Text, username: Text, password: Text) -> 
             set stored_hash = text_slice(line, 5, text_length(line) - 5)
         set i = i + 1
     if stored_user == "" or stored_hash == "": return false
-    if username != stored_user: return false
+    let user_match: Boolean = bytes_equal_constant_time(bytes_from_text(username), bytes_from_text(stored_user))
     let cache_key: Text = yazabase_cred_cache_key(db_dir, username, password, stored_hash)
-    if native_yb_cred_cache_check(cache_key):
+    if user_match and native_yb_cred_cache_check(cache_key):
         return true
     var verified_ok: Boolean = false
     if text_starts_with(stored_hash, "$argon2id$"):
@@ -134,9 +159,10 @@ fn yazabase_verify_credentials(db_dir: Text, username: Text, password: Text) -> 
             set verified_ok = result_unwrap(verify_result)
     else:
         set verified_ok = yazabase_verify_legacy_pbkdf2(password, stored_hash)
-    if verified_ok:
+    if user_match and verified_ok:
         let _cached: Boolean = native_yb_cred_cache_put(cache_key)
-    return verified_ok
+        return true
+    return false
 
 fn yazabase_db_name_is_safe(name: Text) -> Boolean:
     let len: Number = text_length(name)
@@ -254,24 +280,62 @@ fn yazabase_run_sql_out(conn: YazaBaseConnection, sql: Text, typed_params: TextL
             break
     var attempt: Number = 0
     while attempt < 25:
-        let out_path: Text = conn.db_dir + "/.yb_sql_" + number_text(time_now_monotonic_ns()) + "_" + yazabase_rand_hex_u32() + "_" + number_text(attempt) + ".tmp"
-        let args: TextList = text_list()
-        list_push(args, "sql")
-        list_push(args, "--csv-out")
-        list_push(args, out_path)
-        list_push(args, conn.db_dir)
-        list_push(args, conn.db_name)
-        list_push(args, sql)
+        let nonce: Text = number_text(time_now_monotonic_ns()) + "_" + yazabase_rand_hex_u32() + "_" + number_text(attempt)
+        let in_name: Text = ".yb_in_" + nonce + ".tmp"
+        let out_name: Text = ".yb_sql_" + nonce + ".tmp"
+        let in_path: Text = conn.db_dir + "/" + in_name
+        let out_path: Text = conn.db_dir + "/" + out_name
+        let req_lines: TextList = text_list()
+        let sql_hex_res: Result[Text, Text] = convert_try_hex_encode(bytes_from_text(sql))
+        if not result_is_ok(sql_hex_res):
+            return err("YazaBase: failed to encode SQL payload: " + result_unwrap_error(sql_hex_res))
+        list_push(req_lines, result_unwrap(sql_hex_res))
         var i: Number = 0
         while i < list_count(typed_params):
-            list_push(args, "--param")
-            list_push(args, list_get(typed_params, i))
+            let p_hex_res: Result[Text, Text] = convert_try_hex_encode(bytes_from_text(list_get(typed_params, i)))
+            if not result_is_ok(p_hex_res):
+                return err("YazaBase: failed to encode parameter payload: " + result_unwrap_error(p_hex_res))
+            list_push(req_lines, result_unwrap(p_hex_res))
             set i = i + 1
+        let root_res: Result[Number, Text] = root_open(conn.db_dir)
+        if not result_is_ok(root_res):
+            return err("YazaBase: failed to open db_dir safely: " + result_unwrap_error(root_res))
+        let rfd: Number = result_unwrap(root_res)
+        let in_f_res: Result[Number, Text] = create_exclusive(rfd, in_name)
+        if not result_is_ok(in_f_res):
+            let _cr: Result[Boolean, Text] = close(rfd)
+            return err("YazaBase: failed to create private SQL input file: " + result_unwrap_error(in_f_res))
+        let in_fd: Number = result_unwrap(in_f_res)
+        let in_bytes: Bytes = bytes_from_text(text_join(req_lines, "\n") + "\n")
+        let wr_res: Result[Number, Text] = write_exact(in_fd, 0, in_bytes)
+        let _ci: Result[Boolean, Text] = close(in_fd)
+        if not result_is_ok(wr_res) or result_unwrap(wr_res) != bytes_length(in_bytes):
+            let _rm_in: Result[Boolean, Text] = remove(rfd, in_name)
+            let _cr2: Result[Boolean, Text] = close(rfd)
+            return err("YazaBase: failed to write private SQL input file")
+        let args: TextList = text_list()
+        list_push(args, "sql")
+        list_push(args, "--csv-out-in-file")
+        list_push(args, out_path)
+        list_push(args, in_path)
+        list_push(args, conn.db_dir)
+        list_push(args, conn.db_name)
         let status: Number = process(conn.binary_path, args)
+        let _rm_in2: Result[Boolean, Text] = remove(rfd, in_name)
         var payload: Text = ""
-        if file_exists(out_path):
-            set payload = file_read(out_path)
-            let _rm: Number = file_remove(out_path)
+        let out_f_res: Result[Number, Text] = open_read(rfd, out_name)
+        if result_is_ok(out_f_res):
+            let out_fd: Number = result_unwrap(out_f_res)
+            let osz_res: Result[Number, Text] = file_size(out_fd)
+            if result_is_ok(osz_res) and result_unwrap(osz_res) > 0:
+                let ob_res: Result[Bytes, Text] = read_exact(out_fd, 0, result_unwrap(osz_res))
+                if result_is_ok(ob_res):
+                    let ot_res: Result[Text, Text] = bytes_try_to_text(result_unwrap(ob_res))
+                    if result_is_ok(ot_res):
+                        set payload = result_unwrap(ot_res)
+            let _co: Result[Boolean, Text] = close(out_fd)
+        let _rm_out: Result[Boolean, Text] = remove(rfd, out_name)
+        let _cr3: Result[Boolean, Text] = close(rfd)
         if text_starts_with(payload, "ERR:"):
             let err_msg: Text = text_slice(payload, 4, text_length(payload) - 4)
             if text_find(err_msg, "locked") >= 0 and attempt + 1 < 25:

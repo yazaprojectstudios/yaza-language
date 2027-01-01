@@ -60,7 +60,7 @@ shape YazaDbPgTcpFrameV1:
     payload: Bytes
 
 fn yaza_db_pg_default_config_v1(bind_host: Text, bind_port: Number, database_name: Text) -> YazaDbPgServerConfigV1:
-    return YazaDbPgServerConfigV1(bind_host, bind_port, "trust", "yaza", "", false, database_name)
+    return YazaDbPgServerConfigV1(bind_host, bind_port, "scram-sha-256", "yaza", "", false, database_name)
 
 fn yaza_db_pg_hex_digit_v1(nibble: Number) -> Number:
     if nibble < 10: return 48 + nibble
@@ -322,13 +322,19 @@ fn yaza_db_pg_server_verify_scram_sha256_v1(conn: Number, user: Text, config: Ya
         set ai = ai + 1
     if text_length(cf_nonce) < 8 or text_length(cf_nonce) > 256:
         return err("PG SCRAM client nonce invalid")
+    var ni: Number = 0
+    while ni < text_length(cf_nonce):
+        let nb: Number = text_byte(cf_nonce, ni)
+        if nb < 33 or nb > 126 or nb == 44:
+            return err("PG SCRAM client nonce contains invalid character")
+        set ni = ni + 1
 
     let srv_rand: Bytes = secure_random_bytes_try(18)?
     let srv_nonce_part: Text = pg_scram_base64_encode(srv_rand)?
     let salt: Bytes = secure_random_bytes_try(16)?
     let salt_b64: Text = pg_scram_base64_encode(salt)?
     let combined_nonce: Text = cf_nonce + srv_nonce_part
-    let iterations: Number = 4096
+    let iterations: Number = 100000
     let server_first: Text = "r=" + combined_nonce + ",s=" + salt_b64 + ",i=" + number_text(iterations)
 
     let cont_frame: Bytes = yaza_db_pg_encode_auth_sasl_continue_v1(server_first)?
@@ -381,8 +387,10 @@ fn yaza_db_pg_server_verify_scram_sha256_v1(conn: Number, user: Text, config: Ya
     let _zw8: Number = bytes_zeroize(client_sig)
     let _zw9: Number = bytes_zeroize(cand_ck)
     let _zw10: Number = bytes_zeroize(cand_stored)
+    let _zw11: Number = bytes_zeroize(client_proof)
+    let _zw12: Number = bytes_zeroize(auth_msg_bytes)
 
-    let user_ok: Boolean = config.expected_user == "" or (user == config.expected_user and (cf_user == "" or cf_user == config.expected_user))
+    let user_ok: Boolean = config.expected_user != "" and user == config.expected_user and cf_user == config.expected_user
     if not user_ok or not proof_ok:
         let auth_err: Bytes = yaza_db_pg_encode_error_frame_v1("28P01", "SCRAM-SHA-256 authentication failed for user \"" + user + "\"")?
         let _we: Result[Boolean, Text] = yaza_db_pg_send_exact_v1(conn, auth_err)
@@ -491,10 +499,16 @@ fn yaza_db_pg_encode_command_complete_v1(tag: Text) -> Result[Bytes, Text]:
 
 fn yaza_db_pg_sql_is_write_v1(source: Text) -> Boolean:
     let lex_res: Result[List[YazaSqlTokenV1], Text] = yaza_sql_lex_v1(source)
-    if not result_is_ok(lex_res): return false
+    if not result_is_ok(lex_res): return true
     let tokens: List[YazaSqlTokenV1] = result_unwrap(lex_res)
-    if list_count(tokens) < 2: return false
-    return yaza_sql_v2_is_keyword(source, tokens, 0, "INSERT") or yaza_sql_v2_is_keyword(source, tokens, 0, "UPDATE") or yaza_sql_v2_is_keyword(source, tokens, 0, "DELETE") or yaza_sql_v2_is_keyword(source, tokens, 0, "CREATE") or yaza_sql_v2_is_keyword(source, tokens, 0, "DROP") or yaza_sql_v2_is_keyword(source, tokens, 0, "ALTER") or yaza_sql_v2_is_keyword(source, tokens, 0, "BEGIN") or yaza_sql_v2_is_keyword(source, tokens, 0, "START")
+    let tcount: Number = list_count(tokens)
+    if tcount == 0: return false
+    var i: Number = 0
+    while i < tcount:
+        if yaza_sql_v2_is_keyword(source, tokens, i, "INSERT") or yaza_sql_v2_is_keyword(source, tokens, i, "UPDATE") or yaza_sql_v2_is_keyword(source, tokens, i, "DELETE") or yaza_sql_v2_is_keyword(source, tokens, i, "CREATE") or yaza_sql_v2_is_keyword(source, tokens, i, "DROP") or yaza_sql_v2_is_keyword(source, tokens, i, "ALTER") or yaza_sql_v2_is_keyword(source, tokens, i, "BEGIN") or yaza_sql_v2_is_keyword(source, tokens, i, "START") or yaza_sql_v2_is_keyword(source, tokens, i, "TRUNCATE") or yaza_sql_v2_is_keyword(source, tokens, i, "COPY") or yaza_sql_v2_is_keyword(source, tokens, i, "CALL") or yaza_sql_v2_is_keyword(source, tokens, i, "VACUUM") or yaza_sql_v2_is_keyword(source, tokens, i, "REINDEX") or yaza_sql_v2_is_keyword(source, tokens, i, "GRANT") or yaza_sql_v2_is_keyword(source, tokens, i, "REVOKE") or yaza_sql_v2_is_keyword(source, tokens, i, "LOCK") or yaza_sql_v2_is_keyword(source, tokens, i, "SET"):
+            return true
+        set i = i + 1
+    return false
 
 fn yaza_db_pg_read_cstring_at_v1(buf: Bytes, offset: Number) -> Result[TextList, Text]:
     let out_res: Result[TextList, Text] = text_list_try_new()
@@ -808,19 +822,26 @@ fn yaza_db_pg_server_handle_startup_v1(conn: Number, session: YazaDbSessionV1, c
         let p_body: Bytes = yaza_db_pg_read_exact_v1(conn, p_len - 4, 5000)?
         let pw_parts: TextList = yaza_db_pg_read_cstring_at_v1(p_body, 0)?
         let given_pw: Text = list_get(pw_parts, 0)
-        let user_ok: Boolean = config.expected_user == "" or user == config.expected_user
+        let user_ok: Boolean = config.expected_user != "" and user == config.expected_user
         let pw_ok: Boolean = bytes_equal_constant_time(bytes_from_text(given_pw), bytes_from_text(config.expected_password))
         if not user_ok or not pw_ok:
             let auth_err: Bytes = yaza_db_pg_encode_error_frame_v1("28P01", "password authentication failed for user \"" + user + "\"")?
             let _w_err: Result[Boolean, Text] = yaza_db_pg_send_exact_v1(conn, auth_err)
             return err("PG password authentication failed")
+    elif config.auth_mode == "trust":
+        if not yaza_db_pg_is_loopback_host_v1(config.bind_host):
+            return err("PG trust auth_mode is restricted to loopback binds")
+    else:
+        return err("PG unsupported auth_mode: " + config.auth_mode)
 
     var resp: Bytes = yaza_db_pg_encode_auth_ok_v1()?
-    let ps1: Bytes = yaza_db_pg_encode_param_status_v1("server_version", "16.0 (YazaBase 1.6.4)")?
+    let ps1: Bytes = yaza_db_pg_encode_param_status_v1("server_version", "16.0 (YazaBase 1.6.5)")?
     let ps2: Bytes = yaza_db_pg_encode_param_status_v1("client_encoding", "UTF8")?
     let ps3: Bytes = yaza_db_pg_encode_param_status_v1("server_encoding", "UTF8")?
     let ps4: Bytes = yaza_db_pg_encode_param_status_v1("standard_conforming_strings", "on")?
-    let bkd: Bytes = yaza_db_pg_encode_backend_key_v1(1001, 424242)?
+    let sk_bytes: Bytes = secure_random_bytes_try(4)?
+    let sk_val: Number = yaza_db_pg_read_u32_be_v1(sk_bytes, 0)?
+    let bkd: Bytes = yaza_db_pg_encode_backend_key_v1(1001, sk_val)?
     let rfq: Bytes = yaza_db_pg_encode_ready_frame_v1(session)?
     set resp = bytes_concat(resp, ps1)
     set resp = bytes_concat(resp, ps2)
@@ -1026,7 +1047,7 @@ fn yaza_db_pg_server_process_framed_message_v1(conn: Number, state: YazaDbPgConn
         set off = off + 2
 
         let payload_len: Number = bytes_length(payload)
-        if off + fmt_count * 2 > payload_len or param_count > 1024:
+        if off > payload_len or param_count > 1024:
             let err_f: Bytes = yaza_db_pg_encode_error_frame_v1("08P01", "malformed PG Bind message bounds")?
             let _w: Boolean = yaza_db_pg_send_exact_v1(conn, err_f)?
             return ok(YazaDbPgStepOutcomeV1(cur_state, true, false))
@@ -1086,6 +1107,10 @@ fn yaza_db_pg_server_process_framed_message_v1(conn: Number, state: YazaDbPgConn
         return ok(YazaDbPgStepOutcomeV1(next_s, true, false))
 
     if tag == 68:
+        if bytes_length(payload) < 2:
+            let err_f: Bytes = yaza_db_pg_encode_error_frame_v1("08P01", "malformed PG Describe message")?
+            let _w: Boolean = yaza_db_pg_send_exact_v1(conn, err_f)?
+            return ok(YazaDbPgStepOutcomeV1(cur_state, true, false))
         let target_b: Number = bytes_get(payload, 0)
         let name_parts: TextList = yaza_db_pg_read_cstring_at_v1(payload, 1)?
         let target_name: Text = list_get(name_parts, 0)
@@ -1146,6 +1171,10 @@ fn yaza_db_pg_server_process_framed_message_v1(conn: Number, state: YazaDbPgConn
         return ok(YazaDbPgStepOutcomeV1(next_s, true, next_s.closed))
 
     if tag == 67:
+        if bytes_length(payload) < 2:
+            let err_f: Bytes = yaza_db_pg_encode_error_frame_v1("08P01", "malformed PG Close message")?
+            let _w: Boolean = yaza_db_pg_send_exact_v1(conn, err_f)?
+            return ok(YazaDbPgStepOutcomeV1(cur_state, true, false))
         let target_b: Number = bytes_get(payload, 0)
         let name_parts: TextList = yaza_db_pg_read_cstring_at_v1(payload, 1)?
         let target_name: Text = list_get(name_parts, 0)
@@ -1359,6 +1388,8 @@ fn yaza_db_pg_server_handle_connection_v1(conn: Number, session: YazaDbSessionV1
     return yaza_db_pg_server_handle_connection_with_scratch_v1(conn, session, config, scratch)
 
 fn yaza_db_pg_server_serve_v1(session: YazaDbSessionV1, config: YazaDbPgServerConfigV1, max_connections: Number) -> Result[YazaDbSessionV1, Text]:
+    if config.auth_mode != "scram-sha-256" and config.auth_mode != "password" and config.auth_mode != "trust":
+        return err("PG unsupported auth_mode '" + config.auth_mode + "'")
     if not yaza_db_pg_is_loopback_host_v1(config.bind_host):
         if config.auth_mode == "trust" or config.expected_password == "":
             return err("refusing non-loopback PG bind '" + config.bind_host + "' without password/SCRAM authentication")

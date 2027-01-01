@@ -312,12 +312,14 @@ fn multipart_stream_bytes_to_hex(data: Bytes) -> Text:
 
 fn multipart_stream_to_vfs(conn: Number, content_type: Text, content_length: Number, root_fd: Number, initial_bytes: Bytes, max_file_bytes: Number, timeout_ms: Number) -> Result[MultipartStreamResult, Text]:
     let boundary: Text = multipart_clean_boundary(content_type)
-    if text_length(boundary) == 0:
-        return err("multipart stream: missing boundary parameter")
+    if text_length(boundary) == 0 or text_length(boundary) > 70:
+        return err("multipart stream: missing or invalid boundary parameter")
     if content_length < 0 or max_file_bytes < 1:
         return err("multipart stream: invalid content_length or max_file_bytes")
     if root_fd < 0:
         return err("multipart stream: invalid VFS root handle")
+    let max_parts: Number = 128
+    var part_count: Number = 0
     let open_delim: Bytes = bytes_from_text("--" + boundary)
     let part_delim: Bytes = bytes_from_text("\r\n--" + boundary)
     let hdr_sep: Bytes = bytes_from_text("\r\n\r\n")
@@ -398,19 +400,18 @@ fn multipart_stream_to_vfs(conn: Number, content_type: Text, content_length: Num
                     let ln: Text = text_trim(list_get(hlines, li))
                     let low: Text = multipart_ascii_lower(ln)
                     if text_starts_with(low, "content-disposition:"):
-                        let nm_idx: Number = text_find(ln, "name=\"")
-                        if nm_idx >= 0:
-                            let rest: Text = text_slice(ln, nm_idx + 6, text_length(ln) - (nm_idx + 6))
-                            let q: Number = text_find(rest, "\"")
-                            if q >= 0: set cur_field = text_slice(rest, 0, q)
-                        let fn_idx: Number = text_find(ln, "filename=\"")
-                        if fn_idx >= 0:
-                            let rest2: Text = text_slice(ln, fn_idx + 10, text_length(ln) - (fn_idx + 10))
-                            let q2: Number = text_find(rest2, "\"")
-                            if q2 >= 0: set cur_filename = text_slice(rest2, 0, q2)
+                        let parsed_name: Text = http_find_disp_param_value(ln, "name")
+                        if parsed_name != "":
+                            set cur_field = parsed_name
+                        let parsed_fn: Text = http_find_disp_param_value(ln, "filename")
+                        if parsed_fn != "":
+                            set cur_filename = parsed_fn
                     elif text_starts_with(low, "content-type:"):
                         set cur_ctype = text_trim(text_slice(ln, 13, text_length(ln) - 13))
                     set li = li + 1
+                set part_count = part_count + 1
+                if part_count > max_parts:
+                    return err("multipart stream: too many parts")
                 set buf = bytes_slice(buf, hpos + 4, bytes_length(buf) - (hpos + 4))
                 set in_part = true
                 set cur_written = 0
@@ -419,8 +420,12 @@ fn multipart_stream_to_vfs(conn: Number, content_type: Text, content_length: Num
                     set in_file = true
                     set file_seq = file_seq + 1
                     let clean_name: Text = multipart_sanitize_filename(cur_filename)
-                    set cur_stored = "stream_" + number_text(file_seq) + "_" + clean_name
-                    let _rm_old: Result[Boolean, Text] = remove(root_fd, cur_stored)
+                    set cur_filename = clean_name
+                    let rand_res: Result[Bytes, Text] = secure_random_bytes_try(8)
+                    if not result_is_ok(rand_res):
+                        return err("multipart stream: CSPRNG unavailable for upload filename")
+                    let nonce_hex: Text = multipart_stream_bytes_to_hex(result_unwrap(rand_res))
+                    set cur_stored = "stream_" + nonce_hex + "_" + number_text(file_seq) + "_" + clean_name
                     let f_res: Result[Number, Text] = create_exclusive(root_fd, cur_stored)
                     if not result_is_ok(f_res):
                         return err("multipart stream: failed to create VFS file: " + result_unwrap_error(f_res))
@@ -451,12 +456,15 @@ fn multipart_stream_to_vfs(conn: Number, content_type: Text, content_length: Num
                                 return err("multipart stream: VFS write failed")
                             set cur_written = cur_written + dpos
                         else:
+                            if bytes_length(cur_field_buf) + dpos > 1048576:
+                                return err("multipart stream: text field exceeds 1 MiB")
                             set cur_field_buf = bytes_concat(cur_field_buf, seg)
                     if in_file:
                         let _sy: Result[Boolean, Text] = sync(cur_fd)
                         let _cf5: Result[Boolean, Text] = close(cur_fd)
                         set cur_fd = -1
                         var sha_hex: Text = ""
+                        var verified_ctype: Text = "application/octet-stream"
                         if cur_written <= 16777216:
                             let rfd_res: Result[Number, Text] = open_read(root_fd, cur_stored)
                             if result_is_ok(rfd_res):
@@ -464,8 +472,22 @@ fn multipart_stream_to_vfs(conn: Number, content_type: Text, content_length: Num
                                 let all_res: Result[Bytes, Text] = read_exact(rfd, 0, cur_written)
                                 let _cr_h: Result[Boolean, Text] = close(rfd)
                                 if result_is_ok(all_res):
-                                    set sha_hex = multipart_stream_bytes_to_hex(crypto_sha256(result_unwrap(all_res)))
-                        list_push(files, MultipartStreamFile(cur_field, cur_filename, cur_ctype, cur_stored, cur_written, sha_hex))
+                                    let all_bytes: Bytes = result_unwrap(all_res)
+                                    set sha_hex = multipart_stream_bytes_to_hex(crypto_sha256(all_bytes))
+                                    let sniffed: Option[Text] = multipart_sniff_mime(all_bytes, cur_filename)
+                                    if option_is_some(sniffed):
+                                        set verified_ctype = option_unwrap(sniffed)
+                        else:
+                            let rfd_res2: Result[Number, Text] = open_read(root_fd, cur_stored)
+                            if result_is_ok(rfd_res2):
+                                let rfd2: Number = result_unwrap(rfd_res2)
+                                let head_res: Result[Bytes, Text] = read_exact(rfd2, 0, 64)
+                                let _cr_h2: Result[Boolean, Text] = close(rfd2)
+                                if result_is_ok(head_res):
+                                    let sniffed2: Option[Text] = multipart_sniff_mime(result_unwrap(head_res), cur_filename)
+                                    if option_is_some(sniffed2):
+                                        set verified_ctype = option_unwrap(sniffed2)
+                        list_push(files, MultipartStreamFile(cur_field, cur_filename, verified_ctype, cur_stored, cur_written, sha_hex))
                     elif text_length(cur_field) > 0:
                         let ftxt_res: Result[Text, Text] = bytes_try_to_text(cur_field_buf)
                         if result_is_ok(ftxt_res):

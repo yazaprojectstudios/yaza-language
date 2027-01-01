@@ -3192,8 +3192,14 @@ int32_t yaza_crypto_v1_argon2id_verify(const unsigned char *password, uint64_t p
         return 0;
     }
 #if defined(YAZA_RT_V1_WITH_ARGON2)
-    return argon2id_verify((const char *)encoded_hash->data,
+    char hash_buf[257];
+    if (encoded_hash->length > 256ULL) return 0;
+    memcpy(hash_buf, encoded_hash->data, (size_t)encoded_hash->length);
+    hash_buf[encoded_hash->length] = '\0';
+    int ok = argon2id_verify(hash_buf,
         password != NULL ? password : (const unsigned char *)"", (size_t)password_length) == ARGON2_OK;
+    yaza_rt_v1_secure_zero(hash_buf, sizeof(hash_buf));
+    return ok;
 #else
     return 0;
 #endif
@@ -8684,6 +8690,40 @@ int32_t yaza_net_v1_sockaddr_is_reserved(const void *sockaddr_ptr) {
                              ((uint32_t)b[4] << 8) | (uint32_t)b[5];
             if (yaza_net_v1_ipv4_is_reserved(v6to4)) return 1;
         }
+        /* 64:ff9b::/96 (RFC 6052 NAT64 well-known prefix) & 64:ff9b:1::/48 (RFC 8215 NAT64 local-use) */
+        if (b[0] == 0x00U && b[1] == 0x64U && b[2] == 0xFFU && b[3] == 0x9BU) {
+            if (b[4] == 0x00U && b[5] == 0x01U) return 1;
+            int nat64_wk = 1;
+            for (int i = 4; i < 12; i++) {
+                if (b[i] != 0U) { nat64_wk = 0; break; }
+            }
+            if (nat64_wk) {
+                uint32_t nat64_ip = ((uint32_t)b[12] << 24) | ((uint32_t)b[13] << 16) |
+                                    ((uint32_t)b[14] << 8) | (uint32_t)b[15];
+                if (yaza_net_v1_ipv4_is_reserved(nat64_ip)) return 1;
+            }
+        }
+        /* ::ffff:0:0:0/96 (RFC 2765 SIIT IPv4-translated) */
+        if (b[0] == 0U && b[1] == 0U && b[2] == 0U && b[3] == 0U &&
+            b[4] == 0U && b[5] == 0U && b[6] == 0U && b[7] == 0U &&
+            b[8] == 0xFFU && b[9] == 0xFFU && b[10] == 0U && b[11] == 0U) {
+            uint32_t siit_ip = ((uint32_t)b[12] << 24) | ((uint32_t)b[13] << 16) |
+                               ((uint32_t)b[14] << 8) | (uint32_t)b[15];
+            return yaza_net_v1_ipv4_is_reserved(siit_ip);
+        }
+        /* 2001::/32 (RFC 4380 Teredo tunneling) */
+        if (b[0] == 0x20U && b[1] == 0x01U && b[2] == 0x00U && b[3] == 0x00U) {
+            return 1;
+        }
+        /* 100::/64 (RFC 6666 discard-only), 2001:10::/28 & 2001:20::/28 (ORCHID/ORCHIDv2) */
+        if (b[0] == 0x01U && b[1] == 0x00U && b[2] == 0U && b[3] == 0U &&
+            b[4] == 0U && b[5] == 0U && b[6] == 0U && b[7] == 0U) {
+            return 1;
+        }
+        if (b[0] == 0x20U && b[1] == 0x01U && b[2] == 0x00U &&
+            ((b[3] & 0xF0U) == 0x10U || (b[3] & 0xF0U) == 0x20U)) {
+            return 1;
+        }
         /* fc00::/7 ULA, fe80::/10 Link-local, fec0::/10 Site-local, ff00::/8 Multicast, 2001:db8::/32 Doc */
         if ((b[0] & 0xFEU) == 0xFCU) return 1;
         if (b[0] == 0xFEU && (b[1] & 0xC0U) == 0x80U) return 1;
@@ -11536,6 +11576,7 @@ int32_t yaza_rt_v1_http_wants_close(const unsigned char *data, uint64_t length) 
     if (first_len > 0 && data[first_len - 1U] == '\r') first_len--;
     int is_http_10 = (first_len >= 8U && memcmp(data + first_len - 8U, "HTTP/1.0", 8U) == 0);
 
+    int saw_keep_alive = 0;
     size_t pos = crlf ? (size_t)(crlf - data) + 1U : hend;
     while (pos < hend) {
         const unsigned char *nl = (const unsigned char *)memchr(data + pos, '\n', hend - pos);
@@ -11550,12 +11591,21 @@ int32_t yaza_rt_v1_http_wants_close(const unsigned char *data, uint64_t length) 
                 size_t vstart = 0;
                 size_t vlen = yaza_rt_v1_trim_bounds(colon + 1, llen - (size_t)(colon - (data + pos)) - 1U, &vstart);
                 const unsigned char *vp = colon + 1 + vstart;
-                if (yaza_rt_v1_ascii_ci_eq(vp, vlen, "close", 5U)) return 1;
-                if (yaza_rt_v1_ascii_ci_eq(vp, vlen, "keep-alive", 10U)) return 0;
+                size_t tp = 0;
+                while (tp < vlen) {
+                    const unsigned char *comma = (const unsigned char *)memchr(vp + tp, ',', vlen - tp);
+                    size_t tok_end = comma ? (size_t)(comma - vp) : vlen;
+                    size_t ts = 0;
+                    size_t tlen = yaza_rt_v1_trim_bounds(vp + tp, tok_end - tp, &ts);
+                    if (tlen == 5U && yaza_rt_v1_ascii_ci_eq(vp + tp + ts, 5U, "close", 5U)) return 1;
+                    if (tlen == 10U && yaza_rt_v1_ascii_ci_eq(vp + tp + ts, 10U, "keep-alive", 10U)) saw_keep_alive = 1;
+                    tp = comma ? (tok_end + 1U) : vlen;
+                }
             }
         }
         pos = nl ? (size_t)(nl - data) + 1U : hend;
     }
+    if (saw_keep_alive) return 0;
     return is_http_10 ? 1 : 0;
 }
 
@@ -11657,6 +11707,7 @@ int32_t yaza_rt_v1_http_parse_meta(const YazaBytesV1 *raw, int64_t require_compl
     size_t rng_len = 0U;
 
     int saw_host = 0, saw_ct = 0, saw_auth = 0, saw_xrid = 0, saw_cl = 0;
+    int saw_csrf = 0, saw_rng = 0;
     int64_t content_length = 0;
 
     size_t pos = (line_end < hend) ? (line_end + 2U) : hend;
@@ -11769,11 +11820,13 @@ int32_t yaza_rt_v1_http_parse_meta(const YazaBytesV1 *raw, int64_t require_compl
         } else if (klen == 15U && yaza_rt_v1_ascii_ci_eq(line, 15U, "x-yaza-fragment", 15U)) {
             if (frag_len == 0U) { frag_p = vp; frag_len = vlen; }
         } else if (klen == 12U && yaza_rt_v1_ascii_ci_eq(line, 12U, "x-csrf-token", 12U)) {
-            if (csrf_len == 0U) { csrf_p = vp; csrf_len = vlen; }
+            if (saw_csrf) { free(accept_alloc); free(cookie_alloc); *out_error = (char *)"Duplicate X-CSRF-Token header"; return 0; }
+            saw_csrf = 1; csrf_p = vp; csrf_len = vlen;
         } else if (klen == 13U && yaza_rt_v1_ascii_ci_eq(line, 13U, "if-none-match", 13U)) {
             if (inm_len == 0U) { inm_p = vp; inm_len = vlen; }
         } else if (klen == 5U && yaza_rt_v1_ascii_ci_eq(line, 5U, "range", 5U)) {
-            if (rng_len == 0U) { rng_p = vp; rng_len = vlen; }
+            if (saw_rng) { free(accept_alloc); free(cookie_alloc); *out_error = (char *)"Duplicate Range header"; return 0; }
+            saw_rng = 1; rng_p = vp; rng_len = vlen;
         } else if (klen == 17U && yaza_rt_v1_ascii_ci_eq(line, 17U, "transfer-encoding", 17U)) {
             free(accept_alloc); free(cookie_alloc);
             *out_error = (char *)"Transfer-Encoding is not supported; use Content-Length";
@@ -11847,14 +11900,6 @@ static int yaza_rt_v1_header_is_clean(const unsigned char *s, size_t len) {
         if (s[i] < 32U || s[i] == 127U) return 0;
     }
     return 1;
-}
-
-static int yaza_rt_v1_mem_has_sub(const unsigned char *hay, size_t hlen, const char *needle, size_t nlen) {
-    if (hlen < nlen) return 0;
-    for (size_t i = 0; i + nlen <= hlen; i++) {
-        if (memcmp(hay + i, needle, nlen) == 0) return 1;
-    }
-    return 0;
 }
 
 static const char *yaza_rt_v1_status_fallback(int64_t code) {
@@ -11948,9 +11993,39 @@ void yaza_rt_v1_http_format_wire(
         "Access-Control-Allow-Methods: GET, POST, PUT, DELETE, PATCH, OPTIONS, HEAD\r\n"
         "Access-Control-Allow-Headers: Content-Type, Authorization, Accept, X-Request-Id, Idempotency-Key\r\n";
 
-    size_t est = 32U + code_l + st_l + (has_no_body ? 0U : (40U + ct_l + cl_l + (size_t)body_len))
+    size_t ex_extra_crlf = 0;
+    int has_retry_after = 0;
+    if (ex_l > 0U) {
+        size_t ep = 0;
+        while (ep < ex_l) {
+            const unsigned char *nl = (const unsigned char *)memchr(ex_p + ep, '\n', ex_l - ep);
+            size_t eol = nl ? (size_t)(nl - ex_p) : ex_l;
+            size_t rl = eol - ep;
+            if (rl > 0U && ex_p[ep + rl - 1U] == '\r') rl--;
+            else ex_extra_crlf += (nl ? 1U : 2U);
+            if (rl > 0U && yaza_rt_v1_header_is_clean(ex_p + ep, rl)) {
+                const unsigned char *col = (const unsigned char *)memchr(ex_p + ep, ':', rl);
+                if (col != NULL && col > ex_p + ep) {
+                    size_t nk = (size_t)(col - (ex_p + ep));
+                    if (nk == 11U && yaza_rt_v1_ascii_ci_eq(ex_p + ep, 11U, "retry-after", 11U)) {
+                        has_retry_after = 1;
+                    }
+                }
+            }
+            ep = nl ? (eol + 1U) : ex_l;
+        }
+    }
+    size_t body_sz = has_no_body ? 0U : (size_t)body_len;
+    size_t fixed_est = 32U + code_l + st_l + (has_no_body ? 0U : (40U + ct_l + cl_l))
         + (orig_l ? (40U + orig_l + sizeof(cors_fixed)) : 0U)
-        + sizeof(sec_hdrs) + 32U + ex_l + (xrid_l ? (18U + xrid_l) : 0U) + 96U;
+        + sizeof(sec_hdrs) + 32U + (xrid_l ? (18U + xrid_l) : 0U) + 96U;
+    if (ex_l > SIZE_MAX - fixed_est || ex_extra_crlf > SIZE_MAX - (fixed_est + ex_l) ||
+        body_sz > SIZE_MAX - (fixed_est + ex_l + ex_extra_crlf)) {
+        out_bytes->data = NULL;
+        out_bytes->length = 0ULL;
+        return;
+    }
+    size_t est = fixed_est + ex_l + ex_extra_crlf + body_sz;
     unsigned char *out = (unsigned char *)yaza_rt_v1_alloc((uint64_t)est);
     size_t pos = 0;
 
@@ -11975,8 +12050,7 @@ void yaza_rt_v1_http_format_wire(
         memcpy(out + pos, cors_fixed, sizeof(cors_fixed) - 1U); pos += sizeof(cors_fixed) - 1U;
     }
     memcpy(out + pos, sec_hdrs, sizeof(sec_hdrs) - 1U); pos += sizeof(sec_hdrs) - 1U;
-    if ((status_code == 429 || status_code == 503) &&
-        (ex_l == 0U || !yaza_rt_v1_mem_has_sub(ex_p, ex_l, "Retry-After:", 12U))) {
+    if ((status_code == 429 || status_code == 503) && !has_retry_after) {
         memcpy(out + pos, "Retry-After: 1\r\n", 16U); pos += 16U;
     }
     if (ex_l > 0U) {
@@ -11989,8 +12063,41 @@ void yaza_rt_v1_http_format_wire(
             if (rl > 0U && yaza_rt_v1_header_is_clean(ex_p + ep, rl)) {
                 const unsigned char *col = (const unsigned char *)memchr(ex_p + ep, ':', rl);
                 if (col != NULL && col > ex_p + ep) {
-                    memcpy(out + pos, ex_p + ep, rl); pos += rl;
-                    out[pos++] = '\r'; out[pos++] = '\n';
+                    const unsigned char *np = ex_p + ep;
+                    size_t nk = (size_t)(col - np);
+                    int valid_name = (nk > 0U);
+                    for (size_t ni = 0; ni < nk; ni++) {
+                        unsigned char c = np[ni];
+                        int ok_tchar = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+                            (c >= '0' && c <= '9') || c == '!' || c == '#' || c == '$' ||
+                            c == '%' || c == '&' || c == '\'' || c == '*' || c == '+' ||
+                            c == '-' || c == '.' || c == '^' || c == '_' || c == '`' ||
+                            c == '|' || c == '~';
+                        if (!ok_tchar) { valid_name = 0; break; }
+                    }
+                    int reserved = 0;
+                    if (valid_name) {
+                        if ((nk == 14U && yaza_rt_v1_ascii_ci_eq(np, nk, "content-length", 14U)) ||
+                            (nk == 17U && yaza_rt_v1_ascii_ci_eq(np, nk, "transfer-encoding", 17U)) ||
+                            (nk == 10U && yaza_rt_v1_ascii_ci_eq(np, nk, "connection", 10U)) ||
+                            (nk == 10U && yaza_rt_v1_ascii_ci_eq(np, nk, "keep-alive", 10U)) ||
+                            (nk == 7U && yaza_rt_v1_ascii_ci_eq(np, nk, "trailer", 7U)) ||
+                            (nk == 2U && yaza_rt_v1_ascii_ci_eq(np, nk, "te", 2U)) ||
+                            (nk == 7U && yaza_rt_v1_ascii_ci_eq(np, nk, "upgrade", 7U)) ||
+                            (nk == 12U && yaza_rt_v1_ascii_ci_eq(np, nk, "content-type", 12U)) ||
+                            (nk == 23U && yaza_rt_v1_ascii_ci_eq(np, nk, "content-security-policy", 23U)) ||
+                            (nk == 22U && yaza_rt_v1_ascii_ci_eq(np, nk, "x-content-type-options", 22U)) ||
+                            (nk == 15U && yaza_rt_v1_ascii_ci_eq(np, nk, "x-frame-options", 15U)) ||
+                            (nk == 13U && yaza_rt_v1_ascii_ci_eq(np, nk, "cache-control", 13U)) ||
+                            (nk == 27U && yaza_rt_v1_ascii_ci_eq(np, nk, "access-control-allow-origin", 27U)) ||
+                            (nk == 12U && yaza_rt_v1_ascii_ci_eq(np, nk, "x-request-id", 12U))) {
+                            reserved = 1;
+                        }
+                    }
+                    if (valid_name && !reserved && pos + rl + 2U <= est) {
+                        memcpy(out + pos, np, rl); pos += rl;
+                        out[pos++] = '\r'; out[pos++] = '\n';
+                    }
                 }
             }
             ep = nl ? (eol + 1U) : ex_l;

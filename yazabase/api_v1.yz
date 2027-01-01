@@ -11,6 +11,7 @@ use "std/server"
 use "std/json"
 use "std/ybif"
 use "std/ywt"
+use "std/rate_limit"
 use "std/time"
 use "std/db/yazabase"
 use "std/config/api_config"
@@ -32,10 +33,13 @@ fn yaza_api_response_conflict_json(code: Text, message: Text) -> HttpResponse:
 
 fn yaza_api_effective_node_role_v1() -> Text:
     let r: Text = text_trim(env_get("YAZABASE_NODE_ROLE"))
+    if r == "" or r == "primary": return "primary"
     if r == "replica": return "replica"
-    return "primary"
+    # Fail closed to replica on unrecognized node role configuration
+    return "replica"
 
 fn yaza_api_parse_group_commit_items_v1(body_text: Text) -> Result[List[YazaDbGroupCommitItemV1], Text]:
+    let max_statements: Number = 256
     let items_res: Result[List[YazaDbGroupCommitItemV1], Text] = list_try_new()
     let items: List[YazaDbGroupCommitItemV1] = items_res?
     let trimmed: Text = text_trim(body_text)
@@ -56,6 +60,8 @@ fn yaza_api_parse_group_commit_items_v1(body_text: Text) -> Result[List[YazaDbGr
             elif b == 44:
                 set i = i + 1
             elif b == 34:
+                if list_count(items) >= max_statements:
+                    return err("YDBv1 group commit exceeds maximum statement count (256)")
                 let str_end: Number = json_scan_string_end(trimmed, i)
                 if str_end < 0: return err("YDBv1 group commit JSON string is unterminated")
                 let unesc: Option[Text] = json_unescape_slice(trimmed, i + 1, str_end)
@@ -70,6 +76,8 @@ fn yaza_api_parse_group_commit_items_v1(body_text: Text) -> Result[List[YazaDbGr
     while li < list_count(lines):
         let line: Text = text_trim(list_get(lines, li))
         if line != "":
+            if list_count(items) >= max_statements:
+                return err("YDBv1 group commit exceeds maximum statement count (256)")
             let _p: Boolean = list_try_push(items, YazaDbGroupCommitItemV1(line, List[YazaSqlValueV1]()))
         set li = li + 1
     return ok(items)
@@ -406,8 +414,12 @@ fn yaza_api_route_request_state_with_role_v1(session: YazaDbSessionV1, root_path
             return ok(YazaApiSessionResponseV1(session, http_response_unauthorized("invalid database username or password", true)))
         let now_s: Number = time_now_unix_ms() / 1000
         let exp_s: Number = now_s + 3600
-        let token: Text = ywt_create_with_role(sub, "yazabase", "admin", exp_s, auth_secret)
-        return ok(YazaApiSessionResponseV1(session, http_response_ok_json("{\"token\":\"" + token + "\",\"sub\":\"" + json_escape_text(sub) + "\",\"expires_in\":3600}")))
+        let admin_user: Text = text_trim(env_get("YAZABASE_ADMIN_USER"))
+        var role: Text = "reader"
+        if admin_user != "" and sub == admin_user:
+            set role = "admin"
+        let token: Text = ywt_create_with_role(sub, "yazabase", role, exp_s, auth_secret)
+        return ok(YazaApiSessionResponseV1(session, http_response_ok_json("{\"token\":\"" + token + "\",\"sub\":\"" + json_escape_text(sub) + "\",\"role\":\"" + role + "\",\"expires_in\":3600}")))
 
     # Protected sample endpoint
     if request.path == "/api/v1/protected":
@@ -490,15 +502,23 @@ fn yaza_api_route_request_state_with_role_v1(session: YazaDbSessionV1, root_path
             let rec_json: Text = "{\"table\":\"" + json_escape_text(table_name) + "\",\"columns\":" + json_array(col_names) + ",\"row\":" + yaza_api_row_json(list_get(qres.rows, 0)) + "}"
             return ok(YazaApiSessionResponseV1(outcome.session, http_response_ok_json(rec_json)))
 
-        # 2. DELETE /api/v1/tables/<table_name>/<id> - Delete Record
+        # 2. DELETE /api/v1/tables/<table_name>/<id> - Delete Record (admin required, parameterized)
         if record_id != "" and request.method == "DELETE":
+            let admin_err_d: Option[HttpResponse] = yaza_api_verify_admin_auth(request, auth_secret)
+            if option_is_some(admin_err_d):
+                return ok(YazaApiSessionResponseV1(session, option_unwrap(admin_err_d)))
             if node_role == "replica":
                 return ok(YazaApiSessionResponseV1(session, yaza_api_response_conflict_json("READ_ONLY_REPLICA", "cannot DELETE on a read-only replica node")))
             let id_parsed2: Result[Number, Text] = number_try_parse(record_id)
             if not result_is_ok(id_parsed2):
                 return ok(YazaApiSessionResponseV1(session, http_response_bad_request("record id must be an integer", true)))
-            let del_sql: Text = "DELETE FROM " + table_name + " WHERE id = " + number_text(result_unwrap(id_parsed2)) + ";"
-            let outcome: YazaApiSqlOutcomeV1 = yaza_api_execute_sql(session, root_path, db_name, del_sql)
+            let del_id_res: Result[YazaSqlValueV1, Text] = yaza_sql_value_integer_v1(4, result_unwrap(id_parsed2))
+            if not result_is_ok(del_id_res):
+                return ok(YazaApiSessionResponseV1(session, http_response_bad_request("invalid integer record id", true)))
+            let del_params: List[YazaSqlValueV1] = List[YazaSqlValueV1]()
+            let _dp: Boolean = list_try_push(del_params, result_unwrap(del_id_res))
+            let del_sql: Text = "DELETE FROM " + table_name + " WHERE id = $1;"
+            let outcome: YazaApiSqlOutcomeV1 = yaza_api_execute_sql_with_params(session, root_path, db_name, del_sql, del_params)
             if outcome.error_message != "":
                 return ok(YazaApiSessionResponseV1(outcome.session, http_response_bad_request(outcome.error_message, true)))
             let stmt: YazaDbSqlStatementResultV1 = option_unwrap(outcome.statement)
@@ -507,8 +527,11 @@ fn yaza_api_route_request_state_with_role_v1(session: YazaDbSessionV1, root_path
                 set aff = option_unwrap(stmt.write_commit).affected_rows
             return ok(YazaApiSessionResponseV1(outcome.session, http_response_ok_json("{\"status\":\"deleted\",\"table\":\"" + json_escape_text(table_name) + "\",\"id\":\"" + json_escape_text(record_id) + "\",\"affected_rows\":" + number_text(aff) + "}")))
 
-        # 3. PUT /api/v1/tables/<table_name>/<id> - Update Record
+        # 3. PUT /api/v1/tables/<table_name>/<id> - Update Record (admin required, fail-closed validation)
         if record_id != "" and (request.method == "PUT" or request.method == "PATCH"):
+            let admin_err_u: Option[HttpResponse] = yaza_api_verify_admin_auth(request, auth_secret)
+            if option_is_some(admin_err_u):
+                return ok(YazaApiSessionResponseV1(session, option_unwrap(admin_err_u)))
             if node_role == "replica":
                 return ok(YazaApiSessionResponseV1(session, yaza_api_response_conflict_json("READ_ONLY_REPLICA", "cannot UPDATE on a read-only replica node")))
             let id_parsed3: Result[Number, Text] = number_try_parse(record_id)
@@ -518,11 +541,15 @@ fn yaza_api_route_request_state_with_role_v1(session: YazaDbSessionV1, root_path
             if text_starts_with(request.body_text, "{"):
                 let set_opt: Option[Text] = json_extract_string(request.body_text, "set")
                 if option_is_some(set_opt): set set_clause = option_unwrap(set_opt)
-            if set_clause == "": set set_clause = text_trim(request.body_text)
-            if set_clause == "" or text_find(set_clause, ";") >= 0:
-                return ok(YazaApiSessionResponseV1(session, http_response_bad_request("update requires a single valid 'set' clause in body", true)))
-            let update_sql: Text = "UPDATE " + table_name + " SET " + set_clause + " WHERE id = " + number_text(result_unwrap(id_parsed3)) + ";"
-            let outcome: YazaApiSqlOutcomeV1 = yaza_api_execute_sql(session, root_path, db_name, update_sql)
+            if set_clause == "" or text_find(set_clause, ";") >= 0 or text_find(set_clause, "--") >= 0 or text_find(set_clause, "/*") >= 0 or text_find(set_clause, "*/") >= 0:
+                return ok(YazaApiSessionResponseV1(session, http_response_bad_request("update requires a safe JSON 'set' clause without comments or semicolons", true)))
+            let upd_id_res: Result[YazaSqlValueV1, Text] = yaza_sql_value_integer_v1(4, result_unwrap(id_parsed3))
+            if not result_is_ok(upd_id_res):
+                return ok(YazaApiSessionResponseV1(session, http_response_bad_request("invalid integer record id", true)))
+            let upd_params: List[YazaSqlValueV1] = List[YazaSqlValueV1]()
+            let _up: Boolean = list_try_push(upd_params, result_unwrap(upd_id_res))
+            let update_sql: Text = "UPDATE " + table_name + " SET " + set_clause + " WHERE id = $1;"
+            let outcome: YazaApiSqlOutcomeV1 = yaza_api_execute_sql_with_params(session, root_path, db_name, update_sql, upd_params)
             if outcome.error_message != "":
                 return ok(YazaApiSessionResponseV1(outcome.session, http_response_bad_request(outcome.error_message, true)))
             let stmt: YazaDbSqlStatementResultV1 = option_unwrap(outcome.statement)
@@ -531,9 +558,11 @@ fn yaza_api_route_request_state_with_role_v1(session: YazaDbSessionV1, root_path
                 set aff = option_unwrap(stmt.write_commit).affected_rows
             return ok(YazaApiSessionResponseV1(outcome.session, http_response_ok_json("{\"status\":\"updated\",\"table\":\"" + json_escape_text(table_name) + "\",\"id\":\"" + json_escape_text(record_id) + "\",\"affected_rows\":" + number_text(aff) + "}")))
 
-        # 4. GET /api/v1/tables/<table_name> - Query Table Rows with pagination
+        # 4. GET /api/v1/tables/<table_name> - Query Table Rows with bounded pagination
         if record_id == "" and request.method == "GET":
-            let limit: Number = http_query_param_number(request.query, "limit", 100)
+            var limit: Number = http_query_param_number(request.query, "limit", 100)
+            if limit < 1: set limit = 1
+            if limit > 1000: set limit = 1000
             let q_sql: Text = "SELECT * FROM " + table_name + " LIMIT " + number_text(limit) + ";"
             let outcome: YazaApiSqlOutcomeV1 = yaza_api_execute_sql(session, root_path, db_name, q_sql)
             if outcome.error_message != "":
@@ -542,37 +571,42 @@ fn yaza_api_route_request_state_with_role_v1(session: YazaDbSessionV1, root_path
             let qres: YazaSqlQueryResultV1 = option_unwrap(stmt.query_result)
             return ok(YazaApiSessionResponseV1(outcome.session, http_response_ok_json(yaza_api_select_json(qres))))
 
-        # 5. POST /api/v1/tables/<table_name> - Insert Record
+        # 5. POST /api/v1/tables/<table_name> - Insert Record (admin required, no raw SQL branch)
         if record_id == "" and request.method == "POST":
+            let admin_err_p: Option[HttpResponse] = yaza_api_verify_admin_auth(request, auth_secret)
+            if option_is_some(admin_err_p):
+                return ok(YazaApiSessionResponseV1(session, option_unwrap(admin_err_p)))
             if node_role == "replica":
                 return ok(YazaApiSessionResponseV1(session, yaza_api_response_conflict_json("READ_ONLY_REPLICA", "cannot INSERT on a read-only replica node")))
+            if not text_starts_with(request.body_text, "{"):
+                return ok(YazaApiSessionResponseV1(session, http_response_bad_request("INSERT requires a JSON payload with 'values' (and optional 'columns')", true)))
+            let vals_opt: Option[Text] = json_extract_string(request.body_text, "values")
+            if not option_is_some(vals_opt):
+                return ok(YazaApiSessionResponseV1(session, http_response_bad_request("INSERT requires JSON field 'values'; raw SQL is disallowed on /api/v1/tables/*", true)))
+            let vals: Text = text_trim(option_unwrap(vals_opt))
+            if vals == "" or text_find(vals, ";") >= 0 or text_find(vals, "--") >= 0 or text_find(vals, "/*") >= 0 or text_find(vals, "*/") >= 0:
+                return ok(YazaApiSessionResponseV1(session, http_response_bad_request("invalid INSERT values clause", true)))
+            var vals_clause: Text = vals
+            if not text_starts_with(vals_clause, "("):
+                set vals_clause = "(" + vals_clause + ")"
             var insert_sql: Text = ""
-            if text_starts_with(request.body_text, "{"):
-                let vals_opt: Option[Text] = json_extract_string(request.body_text, "values")
-                let cols_opt: Option[Text] = json_extract_string(request.body_text, "columns")
-                if option_is_some(vals_opt):
-                    let vals: Text = option_unwrap(vals_opt)
-                    var vals_clause: Text = vals
-                    if not text_starts_with(vals_clause, "("):
-                        set vals_clause = "(" + vals_clause + ")"
-                    if option_is_some(cols_opt):
-                        var cols: Text = option_unwrap(cols_opt)
-                        if not text_starts_with(cols, "("):
-                            set cols = "(" + cols + ")"
-                        set insert_sql = "INSERT INTO " + table_name + " " + cols + " VALUES " + vals_clause + ";"
-                    else:
-                        set insert_sql = "INSERT INTO " + table_name + " VALUES " + vals_clause + ";"
-                else:
-                    let sql_opt: Option[Text] = json_extract_string(request.body_text, "sql")
-                    if option_is_some(sql_opt):
-                        set insert_sql = option_unwrap(sql_opt)
-                    else:
-                        set insert_sql = "INSERT INTO " + table_name + " VALUES (" + text_trim(request.body_text) + ");"
+            let cols_opt: Option[Text] = json_extract_string(request.body_text, "columns")
+            if option_is_some(cols_opt):
+                var cols_raw: Text = text_trim(option_unwrap(cols_opt))
+                if text_starts_with(cols_raw, "(") and text_ends_with(cols_raw, ")"):
+                    set cols_raw = text_slice(cols_raw, 1, text_length(cols_raw) - 2)
+                let col_parts: TextList = text_split(cols_raw, ",")
+                var ci: Number = 0
+                let clean_cols: TextList = text_list()
+                while ci < list_count(col_parts):
+                    let cname: Text = text_trim(list_get(col_parts, ci))
+                    if not yaza_api_valid_sql_ident(cname):
+                        return ok(YazaApiSessionResponseV1(session, http_response_bad_request("invalid SQL column identifier", true)))
+                    list_push(clean_cols, cname)
+                    set ci = ci + 1
+                set insert_sql = "INSERT INTO " + table_name + " (" + text_join(clean_cols, ", ") + ") VALUES " + vals_clause + ";"
             else:
-                var trimmed: Text = text_trim(request.body_text)
-                if not text_starts_with(trimmed, "("):
-                    set trimmed = "(" + trimmed + ")"
-                set insert_sql = "INSERT INTO " + table_name + " VALUES " + trimmed + ";"
+                set insert_sql = "INSERT INTO " + table_name + " VALUES " + vals_clause + ";"
 
             let outcome: YazaApiSqlOutcomeV1 = yaza_api_execute_sql(session, root_path, db_name, insert_sql)
             if outcome.error_message != "":
@@ -889,6 +923,16 @@ fn yaza_api_extract_sql_from_request_v1(request: HttpRequest) -> Text:
         return request.body_text
     return text_trim(request.body_text)
 
+fn yaza_api_sql_has_multi_stmt_v1(sql: Text, tokens: List[YazaSqlTokenV1]) -> Boolean:
+    let n: Number = list_count(tokens)
+    var i: Number = 0
+    while i + 1 < n:
+        let tok: YazaSqlTokenV1 = list_get(tokens, i)
+        if tok.end_byte - tok.start_byte == 1 and text_byte(sql, tok.start_byte) == 59:
+            return true
+        set i = i + 1
+    return false
+
 fn yaza_api_sql_is_tx_control_v1(sql: Text) -> Boolean:
     let lex_res: Result[List[YazaSqlTokenV1], Text] = yaza_sql_lex_v1(sql)
     if not result_is_ok(lex_res):
@@ -896,6 +940,8 @@ fn yaza_api_sql_is_tx_control_v1(sql: Text) -> Boolean:
     let tokens: List[YazaSqlTokenV1] = result_unwrap(lex_res)
     if list_count(tokens) < 1:
         return false
+    if yaza_api_sql_has_multi_stmt_v1(sql, tokens):
+        return true
     return yaza_sql_v2_is_keyword(sql, tokens, 0, "BEGIN") or yaza_sql_v2_is_keyword(sql, tokens, 0, "START") or yaza_sql_v2_is_keyword(sql, tokens, 0, "COMMIT") or yaza_sql_v2_is_keyword(sql, tokens, 0, "ROLLBACK") or yaza_sql_v2_is_keyword(sql, tokens, 0, "SAVEPOINT") or yaza_sql_v2_is_keyword(sql, tokens, 0, "RELEASE")
 
 fn yaza_api_sql_is_scoped_readonly_v1(sql: Text) -> Boolean:
@@ -904,6 +950,8 @@ fn yaza_api_sql_is_scoped_readonly_v1(sql: Text) -> Boolean:
         return false
     let tokens: List[YazaSqlTokenV1] = result_unwrap(lex_res)
     if list_count(tokens) < 1:
+        return false
+    if yaza_api_sql_has_multi_stmt_v1(sql, tokens):
         return false
     if yaza_sql_v2_is_keyword(sql, tokens, 0, "INSERT") or yaza_sql_v2_is_keyword(sql, tokens, 0, "UPDATE") or yaza_sql_v2_is_keyword(sql, tokens, 0, "DELETE") or yaza_sql_v2_is_keyword(sql, tokens, 0, "CREATE") or yaza_sql_v2_is_keyword(sql, tokens, 0, "DROP") or yaza_sql_v2_is_keyword(sql, tokens, 0, "ALTER") or yaza_sql_v2_is_keyword(sql, tokens, 0, "BEGIN") or yaza_sql_v2_is_keyword(sql, tokens, 0, "START") or yaza_sql_v2_is_keyword(sql, tokens, 0, "COMMIT") or yaza_sql_v2_is_keyword(sql, tokens, 0, "ROLLBACK") or yaza_sql_v2_is_keyword(sql, tokens, 0, "SAVEPOINT") or yaza_sql_v2_is_keyword(sql, tokens, 0, "RELEASE"):
         return false
@@ -931,7 +979,7 @@ fn yaza_api_sql_is_autocommit_dml_v1(sql: Text) -> Boolean:
         return false
     return yaza_sql_v2_is_keyword(sql, tokens, 0, "INSERT") or yaza_sql_v2_is_keyword(sql, tokens, 0, "UPDATE") or yaza_sql_v2_is_keyword(sql, tokens, 0, "DELETE")
 
-fn yaza_api_try_scoped_http_request_v1(req_id_num: Number, session: YazaDbSessionV1, root_path: Text, db_name: Text, auth_secret: Text, state: YazaApiServerStateV1, node_role: Text, cors_origin: Text, warm_sqls: TextList, total_warms: Number) -> Number:
+fn yaza_api_try_scoped_http_request_v1(req_id_num: Number, session: YazaDbSessionV1, root_path: Text, db_name: Text, auth_secret: Text, state: YazaApiServerStateV1, node_role: Text, cors_origin: Text, warm_sqls: TextList, total_warms: Number, auth_limiter: RateLimiter) -> Number:
     # Returns 1 when handled completely inside a bounded child arena (0 bytes retained),
     # or 0 when the outer loop must execute it to update session caches or writes.
     var handled: Number = 0
@@ -959,6 +1007,23 @@ fn yaza_api_try_scoped_http_request_v1(req_id_num: Number, session: YazaDbSessio
                     let err_r3: HttpResponse = http_response_not_acceptable("requested format in Accept header is not supported by API policy", true)
                     let _wr3: Result[Boolean, Text] = server_req_respond(req_id_num, http_format_response_with_cors(err_r3, effective_req_id, not wants_close, cors_origin), wants_close)
                     set handled = 1
+                elif req.path == "/api/v1/auth/token" and req.method == "POST":
+                    let client_ip: Text = server_req_client_ip_from_config(req_id_num, raw_bytes, state.config)
+                    let rl_key: Text = rate_limiter_key_ip_route(client_ip, "/api/v1/auth/token")
+                    let rl_dec: RateLimitDecision = rate_limiter_allow(auth_limiter, rl_key)
+                    if not rl_dec.allowed:
+                        let rl_err: HttpResponse = HttpResponse(429, "Too Many Requests", "application/json", bytes_from_text("{\"error\":{\"code\":\"RATE_LIMITED\",\"message\":\"too many authentication requests\",\"status\":429,\"retry_after_sec\":" + number_text(rl_dec.retry_after_sec) + "}}"))
+                        let _wr_rl: Result[Boolean, Text] = server_req_respond(req_id_num, http_format_response_with_cors(rl_err, effective_req_id, not wants_close, cors_origin), wants_close)
+                        set handled = 1
+                    else:
+                        let routed_rl_res: Result[YazaApiSessionResponseV1, Text] = yaza_api_route_request_state_with_role_v1(session, root_path, db_name, req, auth_secret, state, node_role)
+                        var rl_resp: HttpResponse = http_response_internal_error("internal error", true)
+                        if result_is_ok(routed_rl_res):
+                            set rl_resp = result_unwrap(routed_rl_res).response
+                        else:
+                            set rl_resp = http_response_internal_error(result_unwrap_error(routed_rl_res), true)
+                        let _wr_rl2: Result[Boolean, Text] = server_req_respond(req_id_num, http_format_response_with_cors(rl_resp, effective_req_id, not wants_close, cors_origin), wants_close)
+                        set handled = 1
                 else:
                     var can_scope: Boolean = yaza_api_path_is_stateless_v1(req.method, req.path)
                     if not can_scope and not option_is_some(session.explicit_tx) and req.path == "/api/v1/sql" and req.method == "POST":
@@ -999,6 +1064,7 @@ fn yaza_api_serve_loop_config_session(session: YazaDbSessionV1, root_path: Text,
     var current_session: YazaDbSessionV1 = session
     var current_state: YazaApiServerStateV1 = yaza_api_server_state_with_config(config)
     let cors_origin: Text = env_get("YAZABASE_CORS_ORIGIN")
+    let auth_limiter: RateLimiter = rate_limiter_create(10, 1, 65536)?
     var warm_sqls: TextList = text_list()
     var total_warms: Number = 0
     while (max_requests <= 0 or current_state.req_count < max_requests) and not async_shutdown_requested():
@@ -1011,7 +1077,7 @@ fn yaza_api_serve_loop_config_session(session: YazaDbSessionV1, root_path: Text,
         if req_id_num == 0:
             continue
         set current_state.req_count = current_state.req_count + 1
-        if yaza_api_try_scoped_http_request_v1(req_id_num, current_session, root_path, db_name, auth_secret, current_state, node_role, cors_origin, warm_sqls, total_warms) == 1:
+        if yaza_api_try_scoped_http_request_v1(req_id_num, current_session, root_path, db_name, auth_secret, current_state, node_role, cors_origin, warm_sqls, total_warms, auth_limiter) == 1:
             continue
         if current_session.is_open and not option_is_some(current_session.explicit_tx) and not current_session.wal.write_buffered:
             if yaza_db_session_has_dirty_overlay_v1(current_session):
